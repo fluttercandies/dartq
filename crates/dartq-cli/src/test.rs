@@ -1944,6 +1944,7 @@ fn execute(plan: &Plan) -> io::Result<u8> {
                         closed: true,
                         clean: false,
                         proven: false,
+                        narrow: false,
                     };
                     settle(index, block, true, &mut slots, &mut cache)?;
                 }
@@ -1976,6 +1977,7 @@ fn execute(plan: &Plan) -> io::Result<u8> {
                     closed: true,
                     clean: false,
                     proven: false,
+                    narrow: false,
                 };
                 settle(index, block, true, &mut slots, &mut cache)?;
             } else {
@@ -3211,6 +3213,7 @@ mod tests {
             closed: true,
             clean: false,
             proven: false,
+            narrow: false,
         };
         assert!(complete(&block));
         let cut = SuiteBlock {
@@ -3219,6 +3222,7 @@ mod tests {
             closed: true,
             clean: false,
             proven: false,
+            narrow: false,
         };
         assert!(!complete(&cut), "a started test never finished");
         let mut late = ok.clone();

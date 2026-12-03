@@ -295,6 +295,18 @@ pub struct Hosted {
     /// function enclosing one reports the suite unclean, and it reruns
     /// under the stock tool.
     pub launch: Vec<Guard>,
+    /// The location reads of [`crate::Cache::ambient`]: a tester that
+    /// compiled a function enclosing one reports the suite not narrow, and
+    /// its outcome keys on the whole package.
+    pub ambient: Vec<Guard>,
+    /// Touches of state every engine of a tester shares ([`Hosting::shared`]):
+    /// a tester that compiled a function enclosing one retires after the
+    /// suite — the suite itself ran on state no earlier suite had touched.
+    pub shared: Vec<Guard>,
+    /// The library URIs whose code can call a native function the closure
+    /// declares ([`Hosting::natives`]): a tester that compiled any function
+    /// of one retires after the suite, the same way.
+    pub natives: Vec<String>,
 }
 
 /// The entry point of one chunk: the fixed tester part, the chunk's
@@ -874,6 +886,22 @@ pub fn execute<'a>(plan: &Plan<'a>, cfg: &crate::ExecConfig) -> Result<Outcome, 
             })
             .collect()
     };
+    // Suites of one package mostly reach the same native libraries: each
+    // distinct URI list once.
+    let mut natives: Vec<&[String]> = Vec::new();
+    let native_set = |uris: &'a [String], natives: &mut Vec<&'a [String]>| -> i64 {
+        if uris.is_empty() {
+            return -1;
+        }
+        let at = natives
+            .iter()
+            .position(|known| *known == uris)
+            .unwrap_or_else(|| {
+                natives.push(uris);
+                natives.len() - 1
+            });
+        i64::try_from(at).unwrap_or(-1)
+    };
     let mut run_rows = Vec::with_capacity(rows.len());
     for (chunk, members) in chunks.iter().enumerate() {
         for (local, &row) in members.iter().enumerate() {
@@ -891,6 +919,9 @@ pub fn execute<'a>(plan: &Plan<'a>, cfg: &crate::ExecConfig) -> Result<Outcome, 
                 suite.shard_total,
                 site_list(&suite.guards, &mut sites),
                 site_list(&suite.launch, &mut sites),
+                site_list(&suite.ambient, &mut sites),
+                site_list(&suite.shared, &mut sites),
+                native_set(&suite.natives, &mut natives),
             ]));
         }
     }
@@ -920,6 +951,7 @@ pub fn execute<'a>(plan: &Plan<'a>, cfg: &crate::ExecConfig) -> Result<Outcome, 
         "concurrency": plan.concurrency.max(1),
         "suites": run_rows,
         "sites": sites,
+        "natives": natives,
         "args": args,
     });
     let config_path = dir.join("run.json");
@@ -1143,8 +1175,6 @@ pub fn seed_test_cache(recipe: &Recipe, root: &Path) {
 pub enum Placement {
     /// In a tester shared with other suites of its chunk.
     Shared,
-    /// In a tester of its own ([`crate::deps::FileFacts::engine_shared`]).
-    Fresh,
     /// Under the stock tool: its import closure cannot be read with
     /// certainty, so no [`Hosting::launch`] list could be complete.
     Stock,
@@ -1162,6 +1192,11 @@ pub struct Hosting {
     /// closure and its `flutter_test_config.dart`'s: a grouped run that
     /// executed one is no verdict (the suite reruns under the stock tool).
     pub launch: Vec<Guard>,
+    /// The process-shared state touches ([`crate::deps::SiteKind::Shared`])
+    /// of the same closure, and the URIs of every library that can call a
+    /// native function it reaches (see [`Hosted::natives`]).
+    pub shared: Vec<Guard>,
+    pub natives: Vec<String>,
 }
 
 /// Place every suite (absolute paths) by its import closure and its
@@ -1194,6 +1229,8 @@ pub fn place(
                 placement: Placement::Stock,
                 shardable: false,
                 launch: Vec::new(),
+                shared: Vec::new(),
+                natives: Vec::new(),
             };
             suites.len()
         ]
@@ -1226,9 +1263,11 @@ pub fn place(
     // Breadth-first over the closure, one frontier read in parallel.
     #[derive(Default)]
     struct Node {
-        deps: Vec<u32>,
+        deps: Vec<(u32, crate::deps::Directive)>,
         launch: Vec<crate::deps::Site>,
-        shared: bool,
+        shared: Vec<crate::deps::Site>,
+        /// Imports `dart:ffi`: may declare native functions.
+        native: bool,
         untrusted: bool,
         shardable: bool,
     }
@@ -1257,7 +1296,10 @@ pub fn place(
         let paths = std::mem::take(&mut frontier);
         let read: Vec<(
             PathBuf,
-            Option<(std::sync::Arc<crate::deps::FileFacts>, Option<Vec<PathBuf>>)>,
+            Option<(
+                std::sync::Arc<crate::deps::FileFacts>,
+                Option<Vec<(PathBuf, crate::deps::Directive)>>,
+            )>,
         )> = paths
             .clone()
             .into_iter()
@@ -1267,15 +1309,19 @@ pub fn place(
                 let Some(facts) = facts else {
                     return (path, None);
                 };
-                let deps: Option<Vec<PathBuf>> = facts
+                let deps = facts
                     .uris
                     .iter()
-                    .map(|uri| crate::cache::resolve_uri(&path, uri, &lib_dirs))
-                    .collect::<Option<Vec<Option<PathBuf>>>>()
+                    .zip(&facts.directives)
+                    .map(|(uri, &directive)| {
+                        crate::cache::resolve_uri(&path, uri, &lib_dirs)
+                            .map(|dep| dep.map(|dep| (dep, directive)))
+                    })
+                    .collect::<Option<Vec<_>>>()
                     .map(|deps| {
                         deps.into_iter()
                             .flatten()
-                            .filter(|dep| !in_framework(dep))
+                            .filter(|(dep, _)| !in_framework(dep))
                             .collect()
                     });
                 (path, Some((facts, deps)))
@@ -1292,9 +1338,13 @@ pub fn place(
                 .sites_of(crate::deps::SiteKind::Launch)
                 .copied()
                 .collect();
-            nodes[id].shared = facts.engine_shared;
+            nodes[id].shared = facts
+                .sites_of(crate::deps::SiteKind::Shared)
+                .copied()
+                .collect();
+            nodes[id].native = facts.uris.iter().any(|uri| uri == "dart:ffi");
             nodes[id].shardable = facts.shardable;
-            for dep in deps {
+            for (dep, directive) in deps {
                 let next = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                 let dep_id = *ids.entry(dep.clone()).or_insert_with(|| {
                     frontier.push(dep.clone());
@@ -1304,10 +1354,68 @@ pub fn place(
                     nodes.push(Node::default());
                     path_of.push(dep);
                 }
-                nodes[id].deps.push(dep_id);
+                nodes[id].deps.push((dep_id, directive));
             }
         }
     }
+
+    // The libraries whose code can call a native function a `dart:ffi`
+    // library declares: that library (with its parts) and every library
+    // importing it or a library that re-exports it. Native functions have
+    // no source range in a tester's report, so a suite reaching one is
+    // proven clear of native code only when none of these libraries has a
+    // compiled function (see `Hosted::natives`).
+    let count = nodes.len();
+    let mut importers: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut exporters: Vec<Vec<u32>> = vec![Vec::new(); count];
+    let mut owner: Vec<u32> = (0..count).map(|id| id as u32).collect();
+    for (id, node) in nodes.iter().enumerate() {
+        for &(dep, directive) in &node.deps {
+            match directive {
+                crate::deps::Directive::Import => importers[dep as usize].push(id as u32),
+                crate::deps::Directive::Export => exporters[dep as usize].push(id as u32),
+                crate::deps::Directive::Part => owner[dep as usize] = id as u32,
+            }
+        }
+    }
+    let libs: Vec<(String, PathBuf)> = packages
+        .iter()
+        .map(|package| (package.name.clone(), package.lib_dir.clone()))
+        .collect();
+    let mut callers: FxHashMap<u32, std::sync::Arc<Vec<String>>> = FxHashMap::default();
+    let mut callers_of = |library: u32| -> std::sync::Arc<Vec<String>> {
+        callers
+            .entry(library)
+            .or_insert_with(|| {
+                let mut seen = vec![false; count];
+                let mut stack = vec![library];
+                let mut found = vec![library];
+                while let Some(id) = stack.pop() {
+                    if std::mem::replace(&mut seen[id as usize], true) {
+                        continue;
+                    }
+                    found.extend(importers[id as usize].iter().map(|&i| owner[i as usize]));
+                    stack.extend(&exporters[id as usize]);
+                }
+                // A library spelled with escapes cannot be named exactly:
+                // the empty prefix names every library instead.
+                let mut uris: Vec<String> = found
+                    .into_iter()
+                    .flat_map(|id| {
+                        let uris = script_uris(&path_of[id as usize], &libs);
+                        if uris.is_empty() {
+                            vec![String::new()]
+                        } else {
+                            uris
+                        }
+                    })
+                    .collect();
+                uris.sort_unstable();
+                uris.dedup();
+                std::sync::Arc::new(uris)
+            })
+            .clone()
+    };
 
     // Each suite's engine runs its closure and its config's.
     let mut mark = vec![u32::MAX; nodes.len()];
@@ -1321,34 +1429,40 @@ pub fn place(
                 .chain(config)
                 .map(|path| ids[path])
                 .collect();
-            let (mut untrusted, mut shared) = (false, false);
-            let mut launch = Vec::new();
+            let mut untrusted = false;
+            let (mut launch, mut shared) = (Vec::new(), Vec::new());
+            let mut natives: Vec<String> = Vec::new();
             while let Some(id) = stack.pop() {
                 if std::mem::replace(&mut mark[id as usize], generation) == generation {
                     continue;
                 }
                 let node = &nodes[id as usize];
                 untrusted |= node.untrusted;
-                shared |= node.shared;
-                launch.extend(node.launch.iter().map(|&site| Guard {
+                let at = |site: &crate::deps::Site| Guard {
                     path: path_of[id as usize].clone(),
-                    site,
-                }));
-                stack.extend(&node.deps);
+                    site: *site,
+                };
+                launch.extend(node.launch.iter().map(at));
+                shared.extend(node.shared.iter().map(at));
+                if node.native {
+                    natives.extend(callers_of(owner[id as usize]).iter().cloned());
+                }
+                stack.extend(node.deps.iter().map(|&(dep, _)| dep));
             }
-            let placement = if untrusted {
-                Placement::Stock
-            } else if shared {
-                Placement::Fresh
-            } else {
-                Placement::Shared
-            };
+            natives.sort_unstable();
+            natives.dedup();
             Hosting {
-                placement,
+                placement: if untrusted {
+                    Placement::Stock
+                } else {
+                    Placement::Shared
+                },
                 // `shardable` is the suite file's own attestation — it never
-                // propagates over the closure like `shared` does.
+                // propagates over the closure.
                 shardable: nodes[ids[suite] as usize].shardable,
                 launch,
+                shared,
+                natives,
             }
         })
         .collect())
@@ -1830,6 +1944,9 @@ mod tests {
             shard_total: 1,
             guards: Vec::new(),
             launch: Vec::new(),
+            ambient: Vec::new(),
+            shared: Vec::new(),
+            natives: Vec::new(),
         };
         let wrapped = Hosted {
             path: PathBuf::from("/p/test/w/x_test.dart"),
@@ -1839,6 +1956,9 @@ mod tests {
             shard_total: 1,
             guards: Vec::new(),
             launch: Vec::new(),
+            ambient: Vec::new(),
+            shared: Vec::new(),
+            natives: Vec::new(),
         };
         let src = chunk_entry(3, &[(0, &plain), (2, &wrapped)]);
         assert!(src.contains("import 'file:///p/test/a%20b_test.dart' as s0;"));
@@ -1849,6 +1969,52 @@ mod tests {
         // Imports precede every declaration.
         let first_decl = src.find("@Native").expect("declarations");
         assert!(src.find("as s2;").expect("import") < first_decl);
+    }
+
+    /// Native code is guarded by the libraries that can call it: the
+    /// declaring library and every importer of it or of a library that
+    /// re-exports it — not the re-exporter itself, nor libraries further
+    /// out that see none of its names.
+    #[test]
+    fn natives_name_the_libraries_that_can_call_them() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(&path, text).expect("write");
+            path
+        };
+        write(
+            ".dart_tool/package_config.json",
+            r#"{"configVersion":2,"packages":[{"name":"p","rootUri":"../","packageUri":"lib/"}]}"#,
+        );
+        write(
+            "lib/native.dart",
+            "import 'dart:ffi';\npart 'native_part.dart';\n",
+        );
+        write("lib/native_part.dart", "part of 'native.dart';\n");
+        write("lib/wrap.dart", "export 'native.dart';\n");
+        write("lib/user.dart", "import 'wrap.dart';\n");
+        write("lib/outer.dart", "import 'user.dart';\n");
+        let suite = write(
+            "test/a_test.dart",
+            "import 'package:p/outer.dart';\nvoid main() {}",
+        );
+        let plain = write("test/b_test.dart", "void main() {}");
+        let hostings = place(&root, &[suite, plain], &mut read_facts).expect("placed");
+        let uri = |rel: &str| format!("package:p/{rel}");
+        let natives = &hostings[0].natives;
+        assert!(natives.contains(&uri("native.dart")));
+        assert!(natives.contains(&uri("user.dart")));
+        assert!(natives.contains(&format!("file://{}", root.join("lib/user.dart").display())));
+        assert!(!natives.contains(&uri("wrap.dart")));
+        assert!(!natives.contains(&uri("outer.dart")));
+        assert!(
+            !natives.contains(&uri("native_part.dart")),
+            "a part is its library"
+        );
+        assert!(hostings[1].natives.is_empty());
     }
 
     #[test]
@@ -1891,10 +2057,17 @@ mod tests {
             placements,
             [
                 Placement::Shared,
-                Placement::Fresh,
+                Placement::Shared,
                 Placement::Shared,
                 Placement::Stock
             ]
+        );
+        // Process-shared state is a guard on its site, not a tester of
+        // its own: a tester that ran it retires after the suite.
+        assert_eq!(hostings[1].shared.len(), 1);
+        assert_eq!(
+            hostings[1].shared[0].site.kind,
+            crate::deps::SiteKind::Shared
         );
         // A launch read is hosted, guarded on its site: the run proves it
         // unexecuted or reruns the suite under the stock tool.
@@ -2007,6 +2180,9 @@ mod tests {
             shard_total: 1,
             guards: Vec::new(),
             launch: Vec::new(),
+            ambient: Vec::new(),
+            shared: Vec::new(),
+            natives: Vec::new(),
         };
         let a = wrapped("/p/test/one/a_test.dart", &one);
         let b = wrapped("/p/test/one/b_test.dart", &one);
@@ -2079,7 +2255,7 @@ mod tests {
             .collect();
         assert_eq!(
             placements,
-            [Placement::Fresh, Placement::Stock, Placement::Shared]
+            [Placement::Shared, Placement::Stock, Placement::Shared]
         );
     }
 
@@ -2110,6 +2286,9 @@ mod tests {
                 shard_total: 1,
                 guards: Vec::new(),
                 launch: Vec::new(),
+                ambient: Vec::new(),
+                shared: Vec::new(),
+                natives: Vec::new(),
             },
             Hosted {
                 path: PathBuf::from("/p/test/b_test.dart"),
@@ -2119,6 +2298,9 @@ mod tests {
                 shard_total: 1,
                 guards: Vec::new(),
                 launch: Vec::new(),
+                ambient: Vec::new(),
+                shared: Vec::new(),
+                natives: Vec::new(),
             },
         ];
         let plan = Plan {
@@ -2227,6 +2409,9 @@ mod tests {
             shard_total: 1,
             guards: Vec::new(),
             launch: Vec::new(),
+            ambient: Vec::new(),
+            shared: Vec::new(),
+            natives: Vec::new(),
         }];
         let plan = Plan {
             root: tmp.path(),
@@ -2301,6 +2486,9 @@ mod tests {
             shard_total: 1,
             guards: Vec::new(),
             launch: Vec::new(),
+            ambient: Vec::new(),
+            shared: Vec::new(),
+            natives: Vec::new(),
         }];
         let plan = Plan {
             root: tmp.path(),

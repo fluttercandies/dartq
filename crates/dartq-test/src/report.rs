@@ -1761,6 +1761,7 @@ pub fn merge_shards(a: SuiteBlock, b: SuiteBlock) -> SuiteBlock {
         closed: a.closed && b.closed,
         clean: a.clean && b.clean,
         proven: a.proven && b.proven,
+        narrow: a.narrow && b.narrow,
     }
 }
 

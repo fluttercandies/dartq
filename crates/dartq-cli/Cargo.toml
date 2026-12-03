@@ -35,6 +35,8 @@ dartq-engine = { workspace = true }
 # Pub-native plugin discovery (the fix/assists launcher) resolves declared
 # plugin packages against the parsed package_config.json.
 dartq-pub = { workspace = true }
+# `dartq test`'s resolution record digests the inputs `pub get` reads.
+blake3 = { workspace = true }
 # The daemon face's dartq.yaml context assembly (#1086) loads each
 # declared context's SDK snapshot at the shell edge (the CLI owns SDK
 # discovery; the daemon is shell only).

@@ -28,6 +28,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result) is recorded under its key, and a later grouped run of the same
   inputs reporting the very same outcome is final instead of rerunning
   under the stock tool. Failures are still never replayed.
+- test (flutter): location reads (`Directory.current`, `Platform.script`,
+  `Uri.base`, `Process.*`…) are guarded too. A suite reaching one keys on
+  its own closure and literals, and a run proving none of them ran stores
+  under that narrow key; a run that may have read one stores under the
+  whole-package key as before. A red outcome confirms under the narrow key
+  only beside a grouped run proven narrow.
+- test (flutter): touches of state a tester's engines share (`FontLoader`,
+  `loadFontFromList`, `IsolateNameServer`, `Directory.current =`) and
+  native code (no function compiled in any library that declares or can
+  call a `dart:ffi` native, by import or re-export) no longer give a suite
+  a tester of its own: a tester that ran one retires after the suite, which
+  itself ran on state no earlier suite had touched.
+- test (flutter): a stale resolution runs the tool's `pub get` (printed as
+  the tool prints it) instead of handing the whole run to the tool, and a
+  `pub get` whose inputs are byte for byte the ones the previous one left
+  is skipped.
 
 ### Changed
 
@@ -35,12 +51,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package whichever subset it runs, so a run of unchanged code adopts
   the previous kernels (and runs even a single suite grouped); kernels
   key on the result cache's code digests instead of a second closure
-  read; placement reads the cache's stamps; the stamp index keeps every
-  file stamped in a run across the post-run re-key; the compile recipe
+  read; placement reads the cache's stamps and walks each suite's
+  `flutter_test_config.dart` closure too; the compile recipe
   ignores the variables result keys ignore (the tester gets their
   current values) and no longer re-probes every run when every build
   hook is a pub-cache package's and its installed assets are unchanged;
   red suites' durations rank the dispatch order too.
+
+### Fixed
+
+- test: a pub workspace member's keys no longer follow the paths its
+  workspace's `pubspec.yaml`, `pubspec.lock` and `package_config.json` name
+  (`lib/`, member directories): every suite keyed on every file of its
+  package, so any edit reran them all.
+- test: the stamp index keeps every file stamped in a run, not only those
+  the post-run re-key stamped again.
 
 - analyze (official path): the plugin sidecar. On a workspace whose
   context-root `analysis_options.yaml` configures new-style `plugins:`,

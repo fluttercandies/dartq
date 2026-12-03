@@ -31,6 +31,9 @@ pub struct FileFacts {
     /// alternative included (the cache cannot know which one the
     /// toolchain picks, so all of them are inputs).
     pub uris: Vec<String>,
+    /// The directive of each of [`Self::uris`], aligned with it. (No serde
+    /// default, like `engine_shared`.)
+    pub directives: Vec<Directive>,
     /// The directive header could not be read with certainty.
     pub opaque: bool,
     /// Names the process location or spawns processes (`Directory.current`,
@@ -156,6 +159,14 @@ pub struct FileFacts {
     pub sites: Vec<Site>,
 }
 
+/// Which directive names one of [`FileFacts::uris`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Directive {
+    Import,
+    Export,
+    Part,
+}
+
 /// One call site of [`FileFacts::sites`]: the position of the read's
 /// first token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,6 +191,15 @@ pub enum SiteKind {
     /// differs under the grouped runner, so a suite that executes one is
     /// rerun under the stock tool.
     Launch,
+    /// A read of the process location ([`FileFacts::ambient`]), after
+    /// which the code may read any file of the package: only a run that
+    /// executed none keys without the whole package.
+    Ambient,
+    /// A touch of state every engine of a `flutter_tester` process shares
+    /// ([`FileFacts::engine_shared`]: the font collection, the isolate name
+    /// server, the working directory): a tester that ran one hosts no
+    /// later suite.
+    Shared,
 }
 
 /// One read or marker that can refuse a suite (see [`FileFacts::triggers`]).
@@ -342,8 +362,14 @@ pub fn facts(bytes: &[u8]) -> FileFacts {
     let line = |offset: usize| lines.byte_to_line_col(offset as u32).0;
     let mut out = FileFacts::default();
     let mut uri_offsets = Vec::new();
-    out.opaque =
-        read_directives(source, &scanned.tokens, &mut out.uris, &mut uri_offsets).is_none();
+    out.opaque = read_directives(
+        source,
+        &scanned.tokens,
+        &mut out.uris,
+        &mut out.directives,
+        &mut uri_offsets,
+    )
+    .is_none();
     read_runtime_inputs(source, &scanned.tokens, &line, &mut out);
     for (uri, &offset) in out.uris.iter().zip(&uri_offsets) {
         let package = uri
@@ -624,6 +650,7 @@ fn read_directives(
     source: &str,
     tokens: &TokenTable,
     uris: &mut Vec<String>,
+    directives: &mut Vec<Directive>,
     offsets: &mut Vec<usize>,
 ) -> Option<()> {
     let slice = tokens.as_slice();
@@ -633,8 +660,15 @@ fn read_directives(
             TokenKind::ScriptTag => index + 1,
             TokenKind::At => skip_annotation(tokens, index),
             TokenKind::Keyword(Keyword::Library) => skip_to_semicolon(tokens, index)?,
-            TokenKind::Keyword(Keyword::Import | Keyword::Export | Keyword::Part) => {
-                read_directive(source, tokens, index, uris, offsets)?
+            TokenKind::Keyword(keyword @ (Keyword::Import | Keyword::Export | Keyword::Part)) => {
+                let next = read_directive(source, tokens, index, uris, offsets)?;
+                let directive = match keyword {
+                    Keyword::Import => Directive::Import,
+                    Keyword::Export => Directive::Export,
+                    _ => Directive::Part,
+                };
+                directives.resize(uris.len(), directive);
+                next
             }
             _ => return Some(()),
         };
@@ -795,10 +829,13 @@ fn read_runtime_inputs(
                 if isolate_member == Some("spawnUri") {
                     sites.push(site(SiteKind::Drift));
                 }
-                out.engine_shared |= matches!(
+                if matches!(
                     lexeme,
                     "FontLoader" | "loadFontFromList" | "IsolateNameServer"
-                );
+                ) {
+                    out.engine_shared = true;
+                    sites.push(site(SiteKind::Shared));
+                }
                 // Constructors and top-level reads of drifting sources
                 // (`HttpClient()`, dart:io's `stdin` getter). A named
                 // argument or a declaration of the same name is not a read.
@@ -862,6 +899,7 @@ fn read_runtime_inputs(
                         "current" => {
                             out.ambient = true;
                             out.located = true;
+                            sites.push(site(SiteKind::Ambient));
                             continue;
                         }
                         "absolute" | "relative" | "canonicalize"
@@ -922,12 +960,20 @@ fn read_runtime_inputs(
                     trigger(TriggerKind::Drift, format!("{lexeme}.{member}"));
                 }
                 // `Directory.current = …` moves every engine's directory.
-                out.engine_shared |= (lexeme, member) == ("Directory", "current")
-                    && kind(index + 3) == Some(TokenKind::Eq);
+                if (lexeme, member) == ("Directory", "current")
+                    && kind(index + 3) == Some(TokenKind::Eq)
+                {
+                    out.engine_shared = true;
+                    sites.push(site(SiteKind::Shared));
+                }
                 match (lexeme, member) {
-                    ("Process", _) | ("Directory", "current") => out.ambient = true,
+                    ("Process", _) | ("Directory", "current") => {
+                        out.ambient = true;
+                        sites.push(site(SiteKind::Ambient));
+                    }
                     (prefix, "current") if path_imports.prefixes.contains(&prefix) => {
                         out.ambient = true;
+                        sites.push(site(SiteKind::Ambient));
                     }
                     ("Platform", "packageConfig" | "resolvedExecutable")
                     | ("Uri", "base")
@@ -937,7 +983,10 @@ fn read_runtime_inputs(
                         | "packageConfigSync"
                         | "resolvePackageUri"
                         | "resolvePackageUriSync",
-                    ) => out.ambient = true,
+                    ) => {
+                        out.ambient = true;
+                        sites.push(site(SiteKind::Ambient));
+                    }
                     (prefix, "absolute" | "relative" | "canonicalize")
                         if path_imports.prefixes.contains(&prefix) =>
                     {
@@ -948,6 +997,7 @@ fn read_runtime_inputs(
                         out.launch = true;
                         out.ambient = true;
                         sites.push(site(SiteKind::Launch));
+                        sites.push(site(SiteKind::Ambient));
                     }
                     _ => {}
                 }
@@ -992,7 +1042,7 @@ fn read_runtime_inputs(
             column: *column,
         });
     }
-    sites.sort_unstable_by_key(|site| (site.line, site.column));
+    sites.sort_unstable_by_key(|site| (site.line, site.column, site.kind as u8));
     sites.dedup();
     out.sites = sites;
     out.triggers
@@ -1668,9 +1718,12 @@ void main() {
             sites,
             [
                 (SiteKind::Drift, 3, 10),
+                (SiteKind::Ambient, 3, 10),
                 (SiteKind::Drift, 3, 33),
+                (SiteKind::Ambient, 3, 33),
                 (SiteKind::Drift, 4, 1),
                 (SiteKind::Launch, 5, 7),
+                (SiteKind::Ambient, 5, 7),
                 (SiteKind::Http, 6, 1),
             ]
         );

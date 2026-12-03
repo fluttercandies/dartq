@@ -376,6 +376,7 @@ dependencies = [
 name = "dartq-cli"
 version = "0.1.30"
 dependencies = [
+ "blake3",
  "clap",
  "dartq-analyzer-host",
  "dartq-bcache",

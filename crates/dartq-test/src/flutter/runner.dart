@@ -26,7 +26,13 @@
 // function is still uncompiled never ran; anything else — a compiled
 // function, a site no function encloses, an unanswered query — leaves the
 // suite unproven. A launch guard (`Platform.script`) that may have run
-// makes the suite unclean instead. The isolate group's compiled code
+// makes the suite unclean instead, and a location read (`Directory.current`,
+// `Platform.script`…) that may have run makes it `"narrow":false`: its
+// outcome then keys on every file of the package. A touch of state the
+// tester's engines share (fonts, the isolate name server, the working
+// directory, native code — no function of the libraries that can call it
+// compiled) only retires the tester: the suite itself ran on state no
+// earlier suite of it had touched. The isolate group's compiled code
 // outlives each suite, so a tester that compiled a guarded function
 // retires: every suite it hosts is checked against code only it and the
 // suites before it could have compiled, all of which were proven clean.
@@ -57,7 +63,7 @@ const String _marker = '\u0001dartq.settled ';
 
 class _Suite {
   _Suite(this.id, this.path, this.chunk, this.local, this.fresh, this.shardIndex, this.shardTotal,
-      this.guards, this.launch);
+      this.guards, this.launch, this.ambient, this.shared, this.natives);
   final int id;
   final String path;
   final int chunk;
@@ -76,9 +82,19 @@ class _Suite {
   final int shardIndex;
   final int shardTotal;
 
-  /// Indices into [_Host.sites]: the cache guards, and the launch reads.
+  /// Indices into [_Host.sites]: the cache guards, the launch reads, and
+  /// the location reads.
   final List<int> guards;
   final List<int> launch;
+  final List<int> ambient;
+
+  /// Touches of process-shared state ([_Host.sites]), and the libraries
+  /// whose code can call native functions ([_Host.natives], `-1`: none).
+  final List<int> shared;
+  final int natives;
+
+  bool get guarded =>
+      guards.isNotEmpty || launch.isNotEmpty || ambient.isNotEmpty || shared.isNotEmpty || natives >= 0;
 }
 
 /// One guarded call site: the script URIs its file may load under (empty:
@@ -202,6 +218,19 @@ class _Service {
     return (lo + 1, offset - starts[lo] + 1);
   }
 
+  /// Whether any function of the libraries `uris` names was compiled.
+  Future<bool> compiledIn(List<String> uris) async {
+    await _load();
+    final Map<String, Object?> report = await call('getSourceReport', <String, Object?>{
+      'isolateId': _isolate,
+      'reports': <String>['Coverage'],
+      'forceCompile': false,
+      'libraryFilters': uris,
+    });
+    return (report['ranges']! as List<Object?>)
+        .any((Object? range) => (range! as Map<String, Object?>)['compiled'] == true);
+  }
+
   /// Which of `sites` may have run: every site not proven unexecuted.
   Future<Set<int>> ran(List<_Site> all, Iterable<int> sites) async {
     await _load();
@@ -294,11 +323,19 @@ class _Host {
       _Site((row[0]! as List<Object?>).cast<String>(), row[1]! as int, row[2]! as int),
   ];
 
+  late final List<List<String>> natives = <List<String>>[
+    for (final Object? uris in (config['natives'] as List<Object?>?) ?? const <Object?>[])
+      (uris! as List<Object?>).cast<String>(),
+  ];
+
   /// Chunks hosting a guarded suite: their testers run a VM service.
   final Set<int> guarded = <int>{};
 
   /// Suites whose cache guards were not all proven unexecuted.
   final Set<int> unproven = <int>{};
+
+  /// Suites whose location reads were not all proven unexecuted.
+  final Set<int> wide = <int>{};
 
   final Map<String, _Suite> suites = <String, _Suite>{};
   final List<_Suite> byId = <_Suite>[];
@@ -416,6 +453,7 @@ class _Host {
       'path': byId[id].path,
       'clean': !dirty.contains(id),
       'proven': !unproven.contains(id),
+      'narrow': !wide.contains(id),
     }));
   }
 }
@@ -600,20 +638,26 @@ class _Tester {
   /// its compiled code would taint every later suite guarding the same
   /// site, which a fresh tester proves on its own.
   Future<void> _check(_Suite suite) async {
-    if (suite.guards.isEmpty && suite.launch.isEmpty) return;
-    final Set<int> wanted = <int>{...suite.guards, ...suite.launch};
+    if (!suite.guarded) return;
+    final Set<int> wanted = <int>{...suite.guards, ...suite.launch, ...suite.ambient, ...suite.shared};
     Set<int> ran;
+    bool native;
     try {
       final Future<_Service>? service = _service;
       if (service == null) throw StateError('no VM service');
       ran = await (await service).ran(host.sites, wanted);
+      native = suite.natives >= 0 && await (await service).compiledIn(host.natives[suite.natives]);
     } catch (_) {
       ran = wanted;
+      native = true;
     }
-    if (ran.isEmpty) return;
+    if (ran.isEmpty && !native) return;
+    // The suite ran on state no earlier suite of this tester had touched;
+    // a later one would not.
     retire = true;
     if (suite.guards.any(ran.contains)) host.unproven.add(suite.id);
     if (suite.launch.any(ran.contains)) host.dirty.add(suite.id);
+    if (suite.ambient.any(ran.contains)) host.wide.add(suite.id);
   }
 
   /// The tester's streams ended: the suite in flight, if any, lost output.
@@ -791,8 +835,11 @@ Future<void> main(List<String> args) async {
       row.length > 5 ? row[5]! as int : 1,
       row.length > 6 ? (row[6]! as List<Object?>).cast<int>() : const <int>[],
       row.length > 7 ? (row[7]! as List<Object?>).cast<int>() : const <int>[],
+      row.length > 8 ? (row[8]! as List<Object?>).cast<int>() : const <int>[],
+      row.length > 9 ? (row[9]! as List<Object?>).cast<int>() : const <int>[],
+      row.length > 10 ? row[10]! as int : -1,
     );
-    if (suite.guards.isNotEmpty || suite.launch.isNotEmpty) host.guarded.add(suite.chunk);
+    if (suite.guarded) host.guarded.add(suite.chunk);
     host.suites[suite.path] = suite;
     host.byId.add(suite);
   }

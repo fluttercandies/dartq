@@ -363,6 +363,19 @@ pub struct Cache {
     /// Per-suite digest of what compiling it reads (see
     /// [`Self::code_digests`]).
     code_digests: Vec<Option<String>>,
+    /// Per-suite location-read guards and the key a run that executed one
+    /// stores under (see [`Self::wide_keys`]).
+    ambient: Vec<Vec<Guard>>,
+    wide: Vec<Option<String>>,
+}
+
+/// One keyed suite of a [`Cache::keys`] call.
+struct Keyed {
+    key: String,
+    wide: Option<String>,
+    code: String,
+    guards: Vec<Guard>,
+    ambient: Vec<Guard>,
 }
 
 /// What a suite's run decided, test by test: each test's name, result
@@ -455,6 +468,8 @@ impl Cache {
             guarded: FxHashSet::default(),
             confirms: FxHashMap::default(),
             code_digests: Vec::new(),
+            ambient: Vec::new(),
+            wide: Vec::new(),
         }
     }
 
@@ -615,6 +630,7 @@ impl Cache {
                 let mut wrapped_code = Vec::new();
                 let mut wrapped_data = FxHashSet::default();
                 let mut wrapped_guards = Vec::new();
+                let mut wrapped_ambient = Vec::new();
                 let mut pinned = false;
                 let mut shield = runner.flutter;
                 let wrapper = wrappers.get(index_in_run);
@@ -633,6 +649,7 @@ impl Cache {
                     wrapped_code.extend(wrapped.code);
                     wrapped_data.extend(wrapped.data);
                     wrapped_guards.extend(wrapped.guards);
+                    wrapped_ambient.extend(wrapped.ambient);
                     pinned |= wrapped.pinned;
                     shield &= !wrapped.overrides;
                 }
@@ -650,6 +667,7 @@ impl Cache {
                 inputs.code.extend(wrapped_code);
                 inputs.data.extend(wrapped_data);
                 inputs.guards.extend(wrapped_guards);
+                inputs.ambient.extend(wrapped_ambient);
                 inputs.pinned |= pinned;
                 if let Some((_, absent)) = wrapper {
                     // A wrapper candidate's absence and the pubspec's
@@ -668,7 +686,14 @@ impl Cache {
             })
             .collect();
         self.stamps.stamp(paths.paths.clone())?;
-        self.follow_data_refs(&mut inputs, &index, &package_ids, &mut paths, &mut memo)?;
+        self.follow_data_refs(
+            &mut inputs,
+            &index,
+            &package_ids,
+            &dense.base_inputs,
+            &mut paths,
+            &mut memo,
+        )?;
         let rank = paths.byte_order_ranks();
         let interned_paths = &paths.paths;
 
@@ -699,16 +724,119 @@ impl Cache {
             .collect();
         let root = &self.root;
         let env_digest = LazyDigest::new();
-        let keyed: Vec<Result<(String, String, Vec<Guard>), RefusalDetail>> = inputs
+        let guard_list = |mut sites: Vec<(u32, Site)>| -> Vec<Guard> {
+            sites.sort_unstable_by_key(|&(path, site)| (path, site.line, site.column));
+            sites.dedup();
+            sites
+                .into_iter()
+                .map(|(path, site)| Guard {
+                    path: interned_paths[path as usize].clone(),
+                    site,
+                })
+                .collect()
+        };
+        // The key over one input set (sorted, deduplicated), its data-role
+        // subset, and the environment its closure reads.
+        let key_of = |ids: &[u32],
+                      data: &FxHashSet<u32>,
+                      pinned: bool,
+                      suite: &Path|
+         -> Result<String, RefusalDetail> {
+            // The environment's suite half: the names this suite's
+            // closure reads by literal key, each keyed with its
+            // current value. An unnamable environment read's outcome
+            // depends on the reading file's tier: the suite's own
+            // package refuses (any variable could reach a verdict),
+            // a dependency package keys the whole current environment
+            // instead, and the toolchain tier stays exempt — the
+            // tester binding aliasing the whole `Platform.environment`
+            // map as its default is the tool's plumbing (the tool
+            // builds the tester's environment; no dartq-side value
+            // names it), not a suite author's read. Without the
+            // toolchain exemption every flutter suite on earth
+            // refuses, `flutter_test`'s `_binding_io.dart` in the
+            // closure.
+            let mut env_names: Vec<&str> = Vec::new();
+            let mut env_opaque_own = false;
+            let mut env_opaque_file = None;
+            let mut env_opaque_dep = false;
+            for &id in ids {
+                let Some((file_facts, tier)) = dense.env_facts(id) else {
+                    continue;
+                };
+                match tier {
+                    Tier::Toolchain => {}
+                    Tier::Own => {
+                        env_opaque_own |= file_facts.env_opaque();
+                        if env_opaque_file.is_none() && file_facts.env_opaque() {
+                            env_opaque_file = Some(id);
+                        }
+                    }
+                    Tier::Dependency => env_opaque_dep |= file_facts.env_opaque(),
+                }
+                env_names.extend(file_facts.env_reads.iter().map(String::as_str));
+            }
+            // The closure walk refuses an own-package opaque read it
+            // reaches through imports, with its chain; this catches the
+            // rest (a graph file the suite names only by path literal).
+            if env_opaque_own {
+                let file = env_opaque_file.map(|id| interned_paths[id as usize].clone());
+                return Err(RefusalDetail::at(
+                    Refusal::EnvOpaque,
+                    file,
+                    vec!["Platform.environment (unnamed key)".to_owned()],
+                ));
+            }
+            env_names.sort_unstable();
+            env_names.dedup();
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(base.as_bytes());
+            hasher.update(&[u8::from(pinned)]);
+            if pinned {
+                hash_path(&mut hasher, root);
+            }
+            hash_path(&mut hasher, &portable(root, suite));
+            for id in ids {
+                if let Some((code, data_leaf)) = &leaves[*id as usize] {
+                    // A file the suite reads as data keys on its raw
+                    // bytes; everything else on the significant content
+                    // a Dart source signs.
+                    hasher.update(if data.contains(id) { data_leaf } else { code });
+                }
+            }
+            hasher.update(&(env_names.len() as u64).to_le_bytes());
+            for name in env_names {
+                hasher.update(&(name.len() as u64).to_le_bytes());
+                hasher.update(name.as_bytes());
+                let value = std::env::var_os(name);
+                hasher.update(&[u8::from(value.is_some())]);
+                if let Some(value) = value {
+                    let bytes = value.as_encoded_bytes();
+                    hasher.update(&(bytes.len() as u64).to_le_bytes());
+                    hasher.update(bytes);
+                }
+            }
+            // A dependency package's whole-map read can observe any
+            // variable: fold the whole current environment's digest
+            // into the key. An environment change re-keys the suite
+            // and it runs again; an identical environment replays —
+            // the read can observe nothing the key does not cover.
+            if env_opaque_dep {
+                hasher.update(&env_digest.get());
+            }
+            Ok(hasher.finalize().to_hex().to_string())
+        };
+        let keyed: Vec<Result<Keyed, RefusalDetail>> = inputs
             .into_par_iter()
             .zip(suites.par_iter())
             .map(|(inputs, suite)| {
                 let SuiteInputs {
                     mut ids,
                     mut code,
-                    data,
+                    mut data,
                     pinned,
-                    mut guards,
+                    guards,
+                    ambient,
                     ..
                 } = inputs?;
                 // What a compiler reads for the suite: its closure's
@@ -725,119 +853,59 @@ impl Cache {
                         compiled.update(&[0; 32]);
                     }
                 }
-                let compiled = compiled.finalize().to_hex().to_string();
-                guards.sort_unstable_by_key(|&(path, site)| (path, site.line, site.column));
-                guards.dedup();
-                let guards: Vec<Guard> = guards
-                    .into_iter()
-                    .map(|(path, site)| Guard {
-                        path: interned_paths[path as usize].clone(),
-                        site,
-                    })
-                    .collect();
-                ids.sort_unstable_by_key(|&id| rank[id as usize]);
-                ids.dedup();
-                // The environment's suite half: the names this suite's
-                // closure reads by literal key, each keyed with its
-                // current value. An unnamable environment read's outcome
-                // depends on the reading file's tier: the suite's own
-                // package refuses (any variable could reach a verdict),
-                // a dependency package keys the whole current environment
-                // instead, and the toolchain tier stays exempt — the
-                // tester binding aliasing the whole `Platform.environment`
-                // map as its default is the tool's plumbing (the tool
-                // builds the tester's environment; no dartq-side value
-                // names it), not a suite author's read. Without the
-                // toolchain exemption every flutter suite on earth
-                // refuses, `flutter_test`'s `_binding_io.dart` in the
-                // closure.
-                let mut env_names: Vec<&str> = Vec::new();
-                let mut env_opaque_own = false;
-                let mut env_opaque_file = None;
-                let mut env_opaque_dep = false;
-                for &id in &ids {
-                    let Some((file_facts, tier)) = dense.env_facts(id) else {
-                        continue;
-                    };
-                    match tier {
-                        Tier::Toolchain => {}
-                        Tier::Own => {
-                            env_opaque_own |= file_facts.env_opaque();
-                            if env_opaque_file.is_none() && file_facts.env_opaque() {
-                                env_opaque_file = Some(id);
-                            }
-                        }
-                        Tier::Dependency => env_opaque_dep |= file_facts.env_opaque(),
-                    }
-                    env_names.extend(file_facts.env_reads.iter().map(String::as_str));
-                }
-                // The closure walk refuses an own-package opaque read it
-                // reaches through imports, with its chain; this catches the
-                // rest (a graph file the suite names only by path literal).
-                if env_opaque_own {
-                    let file = env_opaque_file.map(|id| interned_paths[id as usize].clone());
-                    return Err(RefusalDetail::at(
-                        Refusal::EnvOpaque,
-                        file,
-                        vec!["Platform.environment (unnamed key)".to_owned()],
-                    ));
-                }
-                env_names.sort_unstable();
-                env_names.dedup();
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(base.as_bytes());
-                hasher.update(&[u8::from(pinned)]);
-                if pinned {
-                    hash_path(&mut hasher, root);
-                }
-                hash_path(&mut hasher, &portable(root, suite));
-                for id in ids {
-                    if let Some((code, data_leaf)) = &leaves[id as usize] {
-                        // A file the suite reads as data keys on its raw
-                        // bytes; everything else on the significant content
-                        // a Dart source signs.
-                        hasher.update(if data.contains(&id) { data_leaf } else { code });
-                    }
-                }
-                hasher.update(&(env_names.len() as u64).to_le_bytes());
-                for name in env_names {
-                    hasher.update(&(name.len() as u64).to_le_bytes());
-                    hasher.update(name.as_bytes());
-                    let value = std::env::var_os(name);
-                    hasher.update(&[u8::from(value.is_some())]);
-                    if let Some(value) = value {
-                        let bytes = value.as_encoded_bytes();
-                        hasher.update(&(bytes.len() as u64).to_le_bytes());
-                        hasher.update(bytes);
-                    }
-                }
-                // A dependency package's whole-map read can observe any
-                // variable: fold the whole current environment's digest
-                // into the key. An environment change re-keys the suite
-                // and it runs again; an identical environment replays —
-                // the read can observe nothing the key does not cover.
-                if env_opaque_dep {
-                    hasher.update(&env_digest.get());
-                }
-                Ok((hasher.finalize().to_hex().to_string(), compiled, guards))
+                let sort = |ids: &mut Vec<u32>| {
+                    ids.sort_unstable_by_key(|&id| rank[id as usize]);
+                    ids.dedup();
+                };
+                sort(&mut ids);
+                let key = key_of(&ids, &data, pinned, suite)?;
+                // A run that executed a location read may have read any
+                // file of the package: its outcome keys on all of them,
+                // as raw bytes.
+                let wide = if ambient.is_empty() {
+                    None
+                } else {
+                    ids.extend_from_slice(&package_ids);
+                    sort(&mut ids);
+                    data.extend(package_ids.iter().copied());
+                    key_of(&ids, &data, pinned, suite).ok()
+                };
+                Ok(Keyed {
+                    key,
+                    wide,
+                    code: compiled.finalize().to_hex().to_string(),
+                    guards: guard_list(guards),
+                    ambient: guard_list(ambient),
+                })
             })
             .collect();
         let mut keys: Vec<Result<String, RefusalDetail>> = Vec::with_capacity(keyed.len());
         self.guards.clear();
+        self.ambient.clear();
+        self.wide.clear();
         self.guarded.clear();
         self.code_digests.clear();
         for keyed in keyed {
             match keyed {
-                Ok((key, compiled, guards)) => {
-                    if !guards.is_empty() {
-                        self.guarded.insert(key.clone());
+                Ok(keyed) => {
+                    if !keyed.guards.is_empty() || !keyed.ambient.is_empty() {
+                        self.guarded.insert(keyed.key.clone());
                     }
-                    self.guards.push(guards);
-                    self.code_digests.push(Some(compiled));
-                    keys.push(Ok(key));
+                    if let Some(wide) = &keyed.wide
+                        && !keyed.guards.is_empty()
+                    {
+                        self.guarded.insert(wide.clone());
+                    }
+                    self.guards.push(keyed.guards);
+                    self.ambient.push(keyed.ambient);
+                    self.wide.push(keyed.wide);
+                    self.code_digests.push(Some(keyed.code));
+                    keys.push(Ok(keyed.key));
                 }
                 Err(detail) => {
                     self.guards.push(Vec::new());
+                    self.ambient.push(Vec::new());
+                    self.wide.push(None);
                     self.code_digests.push(None);
                     keys.push(Err(detail));
                 }
@@ -877,6 +945,26 @@ impl Cache {
     #[must_use]
     pub fn code_digests(&self) -> &[Option<String>] {
         &self.code_digests
+    }
+
+    /// The location reads ([`SiteKind::Ambient`]) of each suite of the
+    /// last [`Self::keys`]/[`Self::rekey`] call, under guards. The key
+    /// [`Self::keys`] returns covers the files a suite's closure and
+    /// literals name; it stands for a run that executed none of these
+    /// reads, which [`Self::stage`] requires proven. A run that executed
+    /// one keys under [`Self::wide_keys`].
+    #[must_use]
+    pub fn ambient(&self) -> &[Vec<Guard>] {
+        &self.ambient
+    }
+
+    /// The key of each suite of the last call over its inputs and every
+    /// file of the package, as raw bytes: what a run that executed one of
+    /// its [`Self::ambient`] reads stores under (`None` where it has none,
+    /// or refused).
+    #[must_use]
+    pub fn wide_keys(&self) -> &[Option<String>] {
+        &self.wide
     }
 
     /// The [`Guard`]s of each suite of the last [`Self::keys`]/
@@ -962,7 +1050,12 @@ impl Cache {
                     facts
                         .sites
                         .iter()
-                        .filter(|site| site.kind != SiteKind::Launch)
+                        .filter(|site| {
+                            matches!(
+                                site.kind,
+                                SiteKind::Drift | SiteKind::Http | SiteKind::Clock
+                            )
+                        })
                         .map(|site| (path.clone(), *site)),
                 );
                 for dep_uri in &facts.uris {
@@ -1209,23 +1302,16 @@ impl Cache {
         inputs: &mut [Result<SuiteInputs, RefusalDetail>],
         index: &PathIndex,
         package: &[u32],
+        manifests: &[u32],
         paths: &mut Interner,
         memo: &mut FxHashMap<String, Vec<u32>>,
     ) -> io::Result<()> {
-        // The package-level manifests every key already covers name the
-        // package's layout (`lib/`, `../`, SDK constraints), not fixtures:
-        // following them would widen every suite to the whole package.
-        let manifests: FxHashSet<u32> = PACKAGE_INPUTS
-            .iter()
-            .map(|rel| self.root.join(rel))
-            .chain(
-                self.root
-                    .ancestors()
-                    .skip(1)
-                    .map(|dir| dir.join("analysis_options.yaml")),
-            )
-            .map(|path| paths.intern(&path))
-            .collect();
+        // The package-level manifests every key already covers (`manifests`:
+        // the package's and its pub workspace's resolution and options
+        // files) name the layout (`lib/`, `../`, a workspace's member
+        // directories, SDK constraints), not fixtures: following them
+        // would widen every suite to the whole package.
+        let manifests: FxHashSet<u32> = manifests.iter().copied().collect();
         let mut named_by: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         // Per-suite visited marks as generation stamps over the interned ids
         // (grown as new candidates are interned), so a closure walk never
@@ -1568,6 +1654,10 @@ struct SuiteInputs {
     /// the run must disprove before the outcome is cached (only under
     /// guards, see [`Dense::suite_inputs`]).
     guards: Vec<(u32, Site)>,
+    /// The location reads ([`SiteKind::Ambient`]) the closure holds under
+    /// guards: a run that executed none of them keys without the whole
+    /// package; one that did keys with it.
+    ambient: Vec<(u32, Site)>,
 }
 
 /// The import graph over dense ids: each file is interned once and its
@@ -1789,6 +1879,7 @@ impl Dense {
         let mut whole_package = false;
         let mut pinned = false;
         let mut guards: Vec<(u32, Site)> = Vec::new();
+        let mut ambient: Vec<(u32, Site)> = Vec::new();
         while let Some(node) = stack.pop() {
             let at = node;
             let node = node as usize;
@@ -1883,7 +1974,16 @@ impl Dense {
                 inputs.push(id);
                 data.insert(id);
             }
-            whole_package |= facts.ambient;
+            // Under guards a location read widens the key only when it
+            // ran: its sites stand as the narrow key's guards.
+            match hosted {
+                Some(_) => ambient.extend(
+                    facts
+                        .sites_of(SiteKind::Ambient)
+                        .map(|site| (self.path_of[node], *site)),
+                ),
+                None => whole_package |= facts.ambient,
+            }
             // Library code reads the paths its callers hand it; its own
             // string literals are separators, names and messages (`'.'`,
             // `'lib'`), not package reads, and its absolute-path derivations
@@ -1964,6 +2064,7 @@ impl Dense {
             pinned,
             overrides,
             guards,
+            ambient,
         })
     }
 
@@ -2989,6 +3090,49 @@ mod tests {
         );
     }
 
+    /// A pub workspace's resolution files name its members' directories
+    /// (`packages/fx`, `lib/`): like the package's own they are key inputs,
+    /// never manifests whose paths widen a suite to every file under them.
+    #[test]
+    fn workspace_manifests_name_no_fixtures() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().canonicalize().expect("canon");
+        let root = workspace.join("packages/fx");
+        let write = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, body).expect("write");
+        };
+        write(
+            &workspace.join("pubspec.yaml"),
+            "name: ws\nworkspace:\n  - packages/fx\n",
+        );
+        write(
+            &workspace.join(".dart_tool/package_config.json"),
+            r#"{"configVersion":2,"packages":[{"name":"fx","rootUri":"../packages/fx/","packageUri":"lib/","languageVersion":"3.5"}]}"#,
+        );
+        write(
+            &root.join(".dart_tool/pub/workspace_ref.json"),
+            r#"{"workspaceRoot":"../../../.."}"#,
+        );
+        write(
+            &root.join("pubspec.yaml"),
+            "name: fx\nresolution: workspace\n",
+        );
+        write(&root.join("test/a_test.dart"), "void main() {}\n");
+        write(&root.join("lib/unused.dart"), "int unused() => 1;\n");
+        let suites = vec![root.join("test/a_test.dart")];
+        let bin = root.join("pubspec.yaml");
+        let mut cache = Cache::with_store(&root, tmp.path().join("store"));
+        let first = cache.keys(&suites, runner(&bin)).expect("keys");
+        assert!(first[0].is_some());
+        write(&root.join("lib/unused.dart"), "int unused() => 2;\n");
+        assert_eq!(
+            cache.rekey(&suites, runner(&bin)).expect("keys"),
+            first,
+            "a file the suite never reaches keys nothing"
+        );
+    }
+
     /// A stock run's red outcome is published only for a verified key, and
     /// matches a later run reporting the same verdict per test whatever
     /// its timing.
@@ -3108,6 +3252,19 @@ void main() {}
         ];
         wanted.sort_by_key(|guard| (guard.path.clone(), guard.site.column));
         assert_eq!(guards, wanted);
+        // `Process.run` reads the process location too: the key returned
+        // stands for a run that executed it nowhere; one that did keys on
+        // the whole package.
+        assert_eq!(cache.ambient()[0].len(), 1);
+        let wide = cache.wide_keys()[0].clone().expect("wide");
+        assert_ne!(keys[0].as_deref(), Some(wide.as_str()));
+        std::fs::write(root.join("lib/other.dart"), "int other() => 9;\n").expect("write");
+        let again = cache.rekey(&suites, flutter).expect("keys");
+        assert_eq!(
+            again[0], keys[0],
+            "a file outside the closure keys nothing narrow"
+        );
+        assert_ne!(cache.wide_keys()[0].as_deref(), Some(wide.as_str()));
         assert_eq!(keys[1], None, "native code has no site to guard");
         assert_eq!(
             cache.refusal_details()[1]

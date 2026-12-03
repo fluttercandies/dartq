@@ -136,6 +136,11 @@ pub struct SuiteBlock {
     /// in its tester while the suite ran — the outcome reads no drifting
     /// state and may be cached. `false` for every other runner.
     pub proven: bool,
+    /// The grouped Flutter runner proved none of the suite's location
+    /// reads ([`crate::Cache::ambient`]) ran either: the outcome keys on
+    /// the suite's own inputs, not the whole package. `false` for every
+    /// other runner.
+    pub narrow: bool,
 }
 
 /// Output of a run that no suite owns.
@@ -497,6 +502,10 @@ fn parse_stream(
                             .get("proven")
                             .and_then(crate::event::Json::as_bool)
                             .unwrap_or(false);
+                        block.narrow = raw
+                            .get("narrow")
+                            .and_then(crate::event::Json::as_bool)
+                            .unwrap_or(false);
                     }
                     if let Some(sink) = sink
                         && let Some(block) = blocks[index].take()
@@ -522,6 +531,7 @@ fn parse_stream(
                     closed: false,
                     clean: false,
                     proven: false,
+                    narrow: false,
                 }));
             }
             _ => {

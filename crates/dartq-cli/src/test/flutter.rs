@@ -208,10 +208,12 @@ pub(super) fn run(args: &[String], inv: Invocation) -> u8 {
     let mut selections = selections.into_iter();
     suites.retain(|_| selections.next() != Some(dartq_test::select::Selection::Dropped));
     // The tool resolves packages before running unless they are up to date
-    // (and prints what it did); only an up-to-date resolution is
-    // reproduced here, so no shard ever resolves.
+    // (and prints what it did). A stale resolution is resolved here the
+    // same way, through the tool's own `pub get`, before any suite runs,
+    // so no shard ever resolves; one that fails is the tool's to report.
     if !inv.no_pub
         && let Some(reason) = stale_resolution(&root, &flutter)
+        && !resolve(&flutter, &root)
     {
         return delegate_with(&line, true, reason);
     }
@@ -464,6 +466,29 @@ fn execute(
         .as_ref()
         .map(|cache| cache.code_digests().to_vec())
         .unwrap_or_default();
+    let ambient: Vec<Vec<dartq_test::cache::Guard>> = cache
+        .as_ref()
+        .map(|cache| cache.ambient().to_vec())
+        .unwrap_or_default();
+    // The key a run that may have read any package file stores under: the
+    // wide key of a suite with location reads, else its only key. Stock
+    // runs and red outcomes always key here.
+    let stock_keys: Vec<Option<String>> = cache.as_ref().map_or_else(
+        || vec![None; keys.len()],
+        |cache| {
+            keys.iter()
+                .zip(cache.wide_keys())
+                .zip(cache.ambient())
+                .map(|((key, wide), ambient)| {
+                    if ambient.is_empty() {
+                        key.clone()
+                    } else {
+                        wide.clone()
+                    }
+                })
+                .collect()
+        },
+    );
 
     // Every suite path is absolute, so the tool always prints it.
     let opts = report::Options {
@@ -529,9 +554,12 @@ fn execute(
     // each parsed on its own core.
     let replayed: Vec<Option<Vec<Json>>> = keys
         .par_iter()
-        .map(|key| {
+        .zip(stock_keys.par_iter())
+        .map(|(key, stock_key)| {
+            let cache = cache.as_ref()?;
             key.as_deref()
-                .and_then(|key| cache.as_ref().and_then(|cache| cache.lookup(key)))
+                .and_then(|key| cache.lookup(key))
+                .or_else(|| stock_key.as_deref().and_then(|key| cache.lookup(key)))
         })
         .collect();
     let mut replayed_suites: Vec<PathBuf> = Vec::new();
@@ -584,7 +612,10 @@ fn execute(
     };
     emit(&mut slots, &mut outputs, &mut totals)?;
 
-    let mut staged: FxHashMap<usize, String> = FxHashMap::default();
+    let mut staged: FxHashMap<usize, Vec<String>> = FxHashMap::default();
+    // Red suites whose grouped run proved no location read ran: their stock
+    // outcome confirms under the narrow key too.
+    let mut narrow_reds: FxHashSet<usize> = FxHashSet::default();
     let mut tool_stderr = String::new();
     let index_of: FxHashMap<&Path, usize> = plan
         .suites
@@ -658,30 +689,39 @@ fn execute(
         if served > 0 {
             // The outcomes stock runs reported for these suites' current
             // inputs: a grouped red verdict matching one is final.
-            let confirmed: Vec<Option<dartq_test::cache::Outcome>> = keys
-                .iter()
-                .enumerate()
-                .map(|(index, key)| {
-                    let cache = cache.as_ref()?;
-                    let key = key.as_deref()?;
-                    running
-                        .contains(&index)
-                        .then(|| cache.confirmed(key))
-                        .flatten()
-                })
-                .collect();
+            // A narrow-keyed one stands only for a grouped run proven to
+            // read no location either.
+            let confirmed_of =
+                |keys: &[Option<String>]| -> Vec<Option<dartq_test::cache::Outcome>> {
+                    keys.iter()
+                        .enumerate()
+                        .map(|(index, key)| {
+                            let cache = cache.as_ref()?;
+                            let key = key.as_deref()?;
+                            running
+                                .contains(&index)
+                                .then(|| cache.confirmed(key))
+                                .flatten()
+                        })
+                        .collect()
+                };
+            let confirmed = Confirmed {
+                wide: confirmed_of(&stock_keys),
+                narrow: confirmed_of(&keys),
+            };
             let (stock_tx, stock_rx) = std::sync::mpsc::channel::<(usize, SuiteBlock)>();
             let mut stock_late = Vec::new();
             let drain_stock = |stats: &mut Stats,
                                slots: &mut Vec<Option<Vec<Json>>>,
-                               staged: &mut FxHashMap<usize, String>,
+                               staged: &mut FxHashMap<usize, Vec<String>>,
                                cache: &mut Option<dartq_test::Cache>|
              -> io::Result<()> {
                 while let Ok((index, block)) = stock_rx.try_recv() {
                     stats.ran += 1;
                     stage_stock(
                         cache.as_mut(),
-                        keys[index].as_deref(),
+                        stock_keys[index].as_deref(),
+                        None,
                         &block,
                         index,
                         staged,
@@ -741,8 +781,10 @@ fn execute(
                     &hosted_indices,
                     adopt_only,
                     &guards,
+                    &ambient,
                     &code_digests,
                     &confirmed,
+                    &mut narrow_reds,
                     &mut stock_late,
                     &mut |index, block| {
                         drain_stock(&mut stats, &mut slots, &mut staged, &mut cache)?;
@@ -751,12 +793,17 @@ fn execute(
                         // Stage only green verdicts — a sharded suite's red
                         // verdict is delivered too (it must not rerun stock),
                         // and a cached red would replay a failure as fact.
+                        // A run proven to read no location keys narrow.
+                        let key = if block.narrow {
+                            keys[index].as_deref()
+                        } else {
+                            stock_keys[index].as_deref()
+                        };
                         if tally(&block.events).green
-                            && let (Some(cache), Some(key)) =
-                                (cache.as_mut(), keys[index].as_deref())
+                            && let (Some(cache), Some(key)) = (cache.as_mut(), key)
                         {
                             cache.stage(key, &block.events, block.proven)?;
-                            staged.insert(index, key.to_owned());
+                            staged.entry(index).or_default().push(key.to_owned());
                         }
                         slots[index] = Some(block.events);
                         emit(&mut slots, &mut outputs, &mut totals)
@@ -811,9 +858,13 @@ fn execute(
             &mut |index, block| {
                 stats.ran += 1;
                 verdicts[index] = Some(SuiteVerdict::Stock);
+                let narrow = keys[index].as_deref().filter(|key| {
+                    narrow_reds.contains(&index) && Some(*key) != stock_keys[index].as_deref()
+                });
                 stage_stock(
                     cache.as_mut(),
-                    keys[index].as_deref(),
+                    stock_keys[index].as_deref(),
+                    narrow,
                     &block,
                     index,
                     &mut staged,
@@ -850,9 +901,12 @@ fn execute(
         let mut verified: FxHashSet<String> = FxHashSet::default();
         match cache.rekey(&files, runner) {
             Ok(after) => {
-                for (index, after) in indices.iter().zip(after) {
-                    if after.as_deref() == Some(staged[index].as_str()) {
-                        verified.insert(staged[index].clone());
+                let wide = cache.wide_keys();
+                for (n, (index, after)) in indices.iter().zip(after).enumerate() {
+                    for staged in &staged[index] {
+                        if after.as_deref() == Some(staged) || wide[n].as_deref() == Some(staged) {
+                            verified.insert(staged.clone());
+                        }
                     }
                 }
             }
@@ -989,6 +1043,73 @@ fn stale_resolution(root: &Path, flutter: &Path) -> Option<&'static str> {
     } else {
         Some("pubspec newer than lock/config — resolution stale (run flutter pub get)")
     }
+}
+
+/// Bring a stale resolution up to date as the tool does, through its own
+/// `pub get` in `root` (its output printed as the tool prints it before a
+/// run); `true` when the resolution is current. A `pub get` whose inputs
+/// are byte for byte the ones a previous `pub get` of this function left
+/// behind resolves nothing new — pub leaves an unchanged configuration's
+/// timestamps alone, so the staleness the tool reads from them outlives
+/// every such run — and is skipped.
+fn resolve(flutter: &Path, root: &Path) -> bool {
+    let record = dartq_test::cache::package_config_path(root)
+        .with_file_name("dartq")
+        .join("resolved");
+    let before = resolution_digest(root);
+    if before.is_some() && std::fs::read_to_string(&record).ok() == before {
+        return true;
+    }
+    let resolved = std::process::Command::new(flutter)
+        .args(["pub", "get"])
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if resolved && let Some(after) = resolution_digest(root) {
+        let _ = dartq_test::stamp::write_atomic(&record, after.as_bytes());
+    }
+    resolved
+}
+
+/// The digest of everything `pub get` resolves from and writes: every
+/// workspace package's `pubspec.yaml` and `pubspec_overrides.yaml`, the
+/// lock, the package configuration and graph, and the Flutter version
+/// stamp. `None` when the configuration is unreadable or names a package
+/// root that is gone (a pub cache entry deleted since).
+fn resolution_digest(root: &Path) -> Option<String> {
+    let config_path = dartq_test::cache::package_config_path(root);
+    let dart_tool = config_path.parent()?;
+    let workspace = dart_tool.parent()?;
+    let text = std::fs::read(&config_path).ok()?;
+    let config = dartq_pub::PackageConfig::parse(std::str::from_utf8(&text).ok()?).ok()?;
+    let packages = config.resolve(dart_tool).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&text);
+    let mut files = vec![
+        workspace.join("pubspec.lock"),
+        dart_tool.join("package_graph.json"),
+        dart_tool.join("version"),
+    ];
+    for package in &packages {
+        if !package.root.is_dir() {
+            return None;
+        }
+        if package.root.starts_with(workspace) {
+            files.push(package.root.join("pubspec.yaml"));
+            files.push(package.root.join("pubspec_overrides.yaml"));
+        }
+    }
+    files.sort_unstable();
+    files.dedup();
+    for file in files {
+        hasher.update(file.as_os_str().as_encoded_bytes());
+        match std::fs::read(&file) {
+            Ok(bytes) => hasher.update(&[1]).update(&bytes),
+            Err(_) => hasher.update(&[0]),
+        };
+    }
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 /// The Flutter SDK's framework version (`bin/cache/flutter.version.json`).
@@ -1320,12 +1441,14 @@ fn grouped_pass(
     run: &[usize],
     adopt_only: bool,
     guards: &[Vec<dartq_test::cache::Guard>],
+    ambient: &[Vec<dartq_test::cache::Guard>],
     code_digests: &[Option<String>],
-    confirmed: &[Option<dartq_test::cache::Outcome>],
+    confirmed: &Confirmed,
+    narrow_reds: &mut FxHashSet<usize>,
     stock: &mut Vec<usize>,
     on_block: &mut dyn FnMut(usize, SuiteBlock) -> io::Result<()>,
 ) -> io::Result<bool> {
-    use dartq_test::flutter::{Hosted, Placement};
+    use dartq_test::flutter::Hosted;
     let root = &plan.root;
     if std::env::var_os("DARTQ_TEST_NO_GROUP").is_some() {
         return Ok(false);
@@ -1442,11 +1565,14 @@ fn grouped_pass(
         hosted.push(Hosted {
             path: file.clone(),
             config,
-            fresh: hosting.placement == Placement::Fresh,
+            fresh: false,
             digest,
             shard_total,
             guards: guards.get(index).cloned().unwrap_or_default(),
             launch: hosting.launch,
+            ambient: ambient.get(index).cloned().unwrap_or_default(),
+            shared: hosting.shared,
+            natives: hosting.natives,
         });
         hosted_index.push(index);
     }
@@ -1598,15 +1724,20 @@ fn grouped_pass(
             if !verdict || no_verdict {
                 continue;
             }
-            if !tally(&block.events).green
-                && !sharded.contains(&index)
-                && confirmed.get(index).and_then(Option::as_ref)
-                    != Some(&dartq_test::cache::outcome(&block.events))
-            {
+            if !tally(&block.events).green && !sharded.contains(&index) {
                 // An unsharded suite with a red verdict reruns stock unless
                 // a stock run of the same inputs reported this very
                 // outcome: the grouped pass alone only ever proves green.
-                continue;
+                let outcome = Some(dartq_test::cache::outcome(&block.events));
+                let is = |known: &[Option<dartq_test::cache::Outcome>]| {
+                    known.get(index).cloned().flatten() == outcome
+                };
+                if !(is(&confirmed.wide) || block.narrow && is(&confirmed.narrow)) {
+                    if block.narrow {
+                        narrow_reds.insert(index);
+                    }
+                    continue;
+                }
             }
             // Red suites rank too: a confirmed red runs every time.
             if let Some(ms) = block_duration(&block.events) {
@@ -1639,15 +1770,26 @@ fn grouped_pass(
     Ok(true)
 }
 
+/// What stock runs reported for each red suite's inputs: under its stock
+/// key, and under its narrow key (valid only beside a grouped run proven
+/// to read no location).
+struct Confirmed {
+    wide: Vec<Option<dartq_test::cache::Outcome>>,
+    narrow: Vec<Option<dartq_test::cache::Outcome>>,
+}
+
 /// Stage what a stock run of suite `index` (keyed `key`) settled: a green
 /// complete block as a result entry, a red complete one as the outcome a
-/// later grouped run may confirm ([`dartq_test::Cache::confirm`]).
+/// later grouped run may confirm ([`dartq_test::Cache::confirm`]) — under
+/// `narrow` too when this run's grouped pass proved the suite reads no
+/// location, so its inputs are the narrow key's.
 fn stage_stock(
     cache: Option<&mut dartq_test::Cache>,
     key: Option<&str>,
+    narrow: Option<&str>,
     block: &SuiteBlock,
     index: usize,
-    staged: &mut FxHashMap<usize, String>,
+    staged: &mut FxHashMap<usize, Vec<String>>,
 ) -> io::Result<()> {
     let (Some(cache), Some(key)) = (cache, key) else {
         return Ok(());
@@ -1655,12 +1797,17 @@ fn stage_stock(
     if !complete(block) {
         return Ok(());
     }
+    let staged = staged.entry(index).or_default();
     if tally(&block.events).green {
         cache.stage(key, &block.events, false)?;
     } else {
-        cache.confirm(key, &block.events);
+        for key in std::iter::once(key).chain(narrow) {
+            cache.confirm(key, &block.events);
+            staged.push(key.to_owned());
+        }
+        return Ok(());
     }
-    staged.insert(index, key.to_owned());
+    staged.push(key.to_owned());
     Ok(())
 }
 
@@ -1790,6 +1937,38 @@ mod tests {
         let empty = tempfile::tempdir().expect("tmp");
         fs::create_dir_all(empty.path().join("test")).expect("dir");
         assert!(discover(empty.path(), &[]).is_none());
+    }
+
+    /// A resolution skips its `pub get` only while every input pub reads
+    /// is the one the previous `pub get` left; a member's pubspec edit or
+    /// a deleted package root needs pub again.
+    #[test]
+    fn resolution_digest_covers_what_pub_reads() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let pkg = root.join("pkg");
+        let dep = root.join("cache/dep");
+        fs::create_dir_all(pkg.join(".dart_tool")).expect("pkg");
+        fs::create_dir_all(&dep).expect("dep");
+        fs::write(pkg.join("pubspec.yaml"), "name: p").expect("pubspec");
+        fs::write(pkg.join("pubspec.lock"), "packages: {}").expect("lock");
+        fs::write(
+            pkg.join(".dart_tool/package_config.json"),
+            format!(
+                r#"{{"configVersion":2,"packages":[{{"name":"p","rootUri":"../","packageUri":"lib/"}},{{"name":"dep","rootUri":"file://{}/","packageUri":"lib/"}}],"generator":"pub"}}"#,
+                dep.display()
+            ),
+        )
+        .expect("config");
+        let first = resolution_digest(&pkg).expect("digest");
+        assert_eq!(resolution_digest(&pkg).as_deref(), Some(first.as_str()));
+        fs::write(pkg.join("pubspec.yaml"), "name: p\n").expect("pubspec");
+        let edited = resolution_digest(&pkg).expect("digest");
+        assert_ne!(edited, first, "a member pubspec edit needs pub");
+        fs::write(pkg.join("pubspec_overrides.yaml"), "x").expect("overrides");
+        assert_ne!(resolution_digest(&pkg).as_deref(), Some(edited.as_str()));
+        fs::remove_dir_all(&dep).expect("rm");
+        assert_eq!(resolution_digest(&pkg), None, "a gone package root needs pub");
     }
 
     #[test]
