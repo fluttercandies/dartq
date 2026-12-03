@@ -49,6 +49,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   down to 4 GiB, never a host in use); the daemons' disk budget pass
   collects them too.
 
+### Changed
+
+- analyze (official path): adding or deleting Dart files no longer
+  restarts the resident analysis server. Every Dart file under the
+  analysis roots carries a content overlay from the server's first roots
+  assignment, so the server's own file watcher never takes the
+  `AnalysisDriver.removeFile` path (which drops every file state and the
+  linked library context); additions push an add overlay, deletions
+  remove theirs past a 200 ms window for the server's watcher, and one
+  `busy → idle` cycle completes the ask, as for an edit. The start
+  overlays are checked once against the freshness baseline (a file read
+  under another stat is pushed again, a file the baseline does not track
+  leaves the overlays). Only an analyzer input change, or the deletion of
+  a file under the roots that holds no overlay (not UTF-8, or past the
+  256 MiB overlay budget), still restarts the server. On a large Flutter monorepo's
+  2,820-file package an addition or deletion answers in about
+  0.4–0.8 s instead of 13.6–17.1 s; parts, generated files, directories
+  and mixed rounds take the same path.
+- analyze (official path): the idle verification walk (at most every
+  5 min after 30 s idle) runs on its own thread beside the analysis
+  instead of ahead of it; a divergence restarts the server before the
+  answer.
+
+### Fixed
+
+- analyze (official path): the watch trust window is gone. A quiet
+  stream let a request answer from the journal without its cookie
+  round trip, so an edit saved just before the ask, its event still in
+  flight, was missing from that answer. Every journal request now waits
+  for its own cookies (about 10 ms).
+
 ## [0.1.30] - 2026-11-19
 
 ### Fixed

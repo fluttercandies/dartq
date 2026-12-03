@@ -3,9 +3,13 @@
 # plugin, `dartq analyze` (main server under the options overlay, the
 # plugin in the dartq-hosted PluginServer) reports the diagnostic set
 # `dart analyze` reports — cold, after an edit, after a file is added,
-# after one is deleted and after the plugin's own source changed (the
-# host rebuilds under its new key) — and the switch's off arm reports it
-# too, through the main server's own plugin.
+# after one is deleted, after a part file is added, after one round of
+# mixed additions, deletions and edits, after a directory is deleted
+# (all of those on the live servers, no restart), after a deletion the
+# live server cannot take in place (the restart fallback), and after the
+# plugin's own source changed (the host rebuilds under its new key) —
+# and the switch's off arm reports it too, through the main server's own
+# plugin.
 #
 # Needs the real Dart SDK on a verified line (3.12.x) and
 # analysis_server_plugin 0.3.14 in the pub cache (`dart pub get --offline`
@@ -31,6 +35,23 @@ PYEOF
 
 # sidecar_same ID_ORACLE ID_DARTQ DESCRIPTION — the two runs' row sets
 # are equal and non-empty.
+# sidecar_rebuilds — how many analyzer restarts for a tree change the
+# resident daemons logged.
+sidecar_rebuilds() {
+  cat "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log 2>/dev/null | grep -c "analyzer pid .* stopped (rebuild)"
+}
+
+# sidecar_kept DESCRIPTION — no analyzer restart for a tree change yet.
+sidecar_kept() {
+  local now
+  now="$(sidecar_rebuilds)"
+  if [ "$now" = 0 ]; then
+    ok "$1"
+  else
+    bad "$1" "analyzer restarts: $now"
+  fi
+}
+
 sidecar_same() {
   local oracle dartq
   oracle="$(sidecar_rows "$EVIDENCE/$1.out")"
@@ -43,7 +64,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, plugin edit, off, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, off, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -167,6 +188,57 @@ var fooC = 3;
   oracle sc-oracle-del
   dq sc-del "${env_dart[@]}"
   sidecar_same sc-oracle-del sc-del "delete: the same set"
+  # Additions and deletions run on the live servers.
+  sidecar_kept "add and delete keep the analyzer"
+
+  # A part its library already names: the library's missing-part error
+  # goes, the part's own rows (a plugin row among them) come.
+  wf "$ws/lib/l.dart" "part 'p.dart';
+var lValue = pValue;
+"
+  dq sc-partlib "${env_dart[@]}"
+  wf "$ws/lib/p.dart" "part of 'l.dart';
+var pValue = 1;
+var fooP = 2;
+"
+  oracle sc-oracle-part
+  dq sc-part "${env_dart[@]}"
+  sidecar_same sc-oracle-part sc-part "part add: the same set"
+
+  # One round of two additions (one in a new directory), one deletion and
+  # one edit; then the directory goes whole.
+  wf "$ws/lib/d/e.dart" "import '../c.dart';
+var fooE = cValue;
+"
+  wf "$ws/lib/c.dart" 'var cValue = 1;
+'
+  rm "$ws/lib/p.dart"
+  wf "$ws/lib/a.dart" 'var foo = 1;
+var foo3 = 3;
+'
+  oracle sc-oracle-mixed
+  dq sc-mixed "${env_dart[@]}"
+  sidecar_same sc-oracle-mixed sc-mixed "mixed additions, deletions and an edit: the same set"
+  rm -r "$ws/lib/d"
+  oracle sc-oracle-rmdir
+  dq sc-rmdir "${env_dart[@]}"
+  sidecar_same sc-oracle-rmdir sc-rmdir "directory delete: the same set"
+  sidecar_kept "parts, mixed rounds and directory deletes keep the analyzer"
+
+  # A file the server never got as an overlay (not UTF-8, so it reads it
+  # from disk): its deletion restarts the server, and the answer is still
+  # dart analyze's.
+  printf 'var latin = 1; // caf\xe9\n' >"$ws/lib/latin.dart"
+  dq sc-latin "${env_dart[@]}"
+  rm "$ws/lib/latin.dart"
+  oracle sc-oracle-latin
+  dq sc-latin-del "${env_dart[@]}"
+  sidecar_same sc-oracle-latin sc-latin-del "a deletion the server cannot take in place: the same set"
+  if [ "$(sidecar_rebuilds)" -gt 0 ]; then
+    ok "that deletion restarted the analyzer"
+  else
+    bad "that deletion restarted the analyzer" "no rebuild restart logged"
+  fi
 
   # A plugin source edit: the live host's key moves, so it is rebuilt and
   # re-runs the whole analysis (its rule's message changes) while the

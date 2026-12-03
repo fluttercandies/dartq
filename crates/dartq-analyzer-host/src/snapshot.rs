@@ -541,7 +541,7 @@ impl Snapshot {
 
     /// The entry `path` holds in the snapshot — `None` for a missing or
     /// non-regular file, the same absent the walk reports.
-    fn stat_of(&self, path: &Path) -> Option<Stat> {
+    pub(crate) fn stat_of(&self, path: &Path) -> Option<Stat> {
         self.0
             .binary_search_by(|entry| entry.path.as_ref().cmp(path))
             .ok()
@@ -836,6 +836,23 @@ impl Snapshot {
     }
 }
 
+/// Every `.dart` file the walk would record under `roots` (canonical
+/// directories), with its stat — the same dot-entry and symlink rules as
+/// [`Snapshot::take`], without the package roots and configs around them.
+pub(crate) fn dart_files(roots: &[PathBuf]) -> Vec<(PathBuf, Stat)> {
+    let visited = Mutex::new(FxHashSet::default());
+    let links = Mutex::new(Vec::new());
+    let mut entries = Vec::new();
+    for root in roots {
+        walk(root, root, &visited, &links, &mut entries);
+    }
+    entries
+        .into_iter()
+        .filter(|entry| is_dart(&entry.path))
+        .map(|entry| (entry.path.into_path_buf(), entry.stat))
+        .collect()
+}
+
 /// The walk `take` runs over a plan: `walk_all` over `plan.walked` (the
 /// roots plus their package roots), the nested-package scan for roots
 /// the snapshot's `.dart_tool` entries name, and the per-file stat of
@@ -1083,6 +1100,34 @@ fn lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dart_files_lists_the_walks_dart_files_with_their_stats() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonical");
+        for (file, text) in [
+            ("lib/a.dart", "var a;"),
+            ("lib/src/b.dart", "var b;"),
+            ("lib/notes.txt", "-"),
+            ("pubspec.yaml", "name: p"),
+            (".dart_tool/x.dart", "var x;"),
+            ("lib/.hidden/h.dart", "var h;"),
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::write(&path, text).expect("write");
+        }
+        let mut files = dart_files(std::slice::from_ref(&root));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let paths: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![root.join("lib/a.dart"), root.join("lib/src/b.dart")]
+        );
+        for (path, read) in &files {
+            assert_eq!(Some(*read), stat(path), "the stat the walk read");
+        }
+    }
 
     /// The diff over edits, additions, deletions, configuration changes,
     /// dot-directories and a path dependency outside the root.

@@ -1249,14 +1249,38 @@ impl Host {
         let diff = if cold_freshness_skip(self.server.is_some(), self.freshness.primed()) {
             Diff::default()
         } else {
-            self.freshness.check(&roots)
+            self.freshness.check_deferred(&roots)
         };
         self.ask_legs.freshness_ms =
             u64::try_from(checking.elapsed().as_millis()).unwrap_or(u64::MAX);
         // The sizing figure rides the walk the oracle already paid.
         self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
         self.note_degradation(client);
-        if diff.rebuild {
+        // The live server's share of this ask: the edited files, the Dart
+        // files that appeared or vanished, and any start overlay the
+        // baseline does not vouch for — one overlay push. Only an
+        // analyzer input, or a vanished file the server cannot take in
+        // place, still restarts it.
+        let mut moved = diff.moved.clone();
+        moved.sort();
+        moved.dedup();
+        let (mut edits, moves) = match self.server.as_mut() {
+            Some(server) if !diff.inputs => {
+                let mut edits = crate::server::read_overlays(&diff.changed);
+                if self.freshness.primed() {
+                    edits.extend(server.verify_overlays(self.freshness.snapshot()));
+                }
+                (edits, crate::server::read_overlays(&moved))
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        let rebuild = diff.inputs
+            || (!moved.is_empty()
+                && !self
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| server.absorbs(&moves)));
+        if rebuild {
             self.stop(Stop::Rebuild);
         } else if self.server.is_some() {
             // The plugin host's own inputs — plugin sources the walk
@@ -1270,9 +1294,9 @@ impl Host {
         let (brake, disk) = (&mut self.brake, &self.disk);
         let settling = Instant::now();
         let outcome = match self.server.as_mut() {
-            Some(server) if !diff.changed.is_empty() => {
+            Some(server) if !edits.is_empty() || !moves.is_empty() => {
                 // Incremental edit: never yield to the growth brake. This arm
-                // is reachable only with `diff.rebuild == false` (a rebuild
+                // is reachable only without a rebuild (a rebuild
                 // stops the server above, so `self.server` is `None` and the
                 // fresh-start arm below pays the brake instead). The brake
                 // exists to stop a cold/full analysis that is growing the
@@ -1284,9 +1308,9 @@ impl Host {
                 // admission, and the idle/pressure eviction arms are all
                 // untouched — this changes only the yield decision on the
                 // incremental-edit settle.
-                let overlays = crate::server::read_overlays(&diff.changed);
-                self.sidecar.edit(&overlays);
-                server.changed(&overlays, || {
+                self.sidecar.edit(&moved, &edits);
+                edits.extend(moves);
+                server.changed(&edits, || {
                     disk.tick();
                     incremental_settle_yields()
                 })
@@ -1320,7 +1344,7 @@ impl Host {
             Err(_) => {
                 // Restart once: a fresh server reads the tree as it is
                 // now, under the reason the restart answers to.
-                let why = if diff.rebuild {
+                let why = if rebuild {
                     Stop::Rebuild
                 } else if served {
                     Stop::Fault
@@ -1330,6 +1354,21 @@ impl Host {
                 self.forget(why);
                 self.start(&launch, client, why.as_str(), &diff)
             }
+        };
+        // The idle verification walk ran beside the analysis. A
+        // divergence means the journal missed a change the server never
+        // saw: a fresh server reads the tree as it is.
+        let outcome = match outcome {
+            Ok(()) if self.freshness.verified().is_some() => {
+                self.stop(Stop::Rebuild);
+                let diverged = Diff {
+                    rebuild: true,
+                    inputs: true,
+                    ..Diff::default()
+                };
+                self.start(&launch, client, Stop::Rebuild.as_str(), &diverged)
+            }
+            outcome => outcome,
         };
         match outcome {
             Ok(()) => {

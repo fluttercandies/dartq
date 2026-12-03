@@ -452,11 +452,13 @@ impl Sidecar {
         self.status = Some(format!("on (host {})", &key[..8]));
     }
 
-    /// Hands the main server's incremental edit to the live host, in the
-    /// background. A fresh host in flight needs none: it reads the tree
-    /// itself. An incremental job in flight is waited out first, so an
-    /// edit is never dropped; a host that is gone breaks the settle.
-    pub(crate) fn edit(&mut self, overlays: &[(PathBuf, Option<String>)]) {
+    /// Hands the main server's incremental change to the live host, in
+    /// the background: `moved` (sorted, deduplicated) the Dart files that
+    /// appeared or vanished, `overlays` the edits. A fresh host in flight
+    /// needs none: it reads the tree itself. An incremental job in flight
+    /// is waited out first, so a change is never dropped; a host that is
+    /// gone breaks the settle.
+    pub(crate) fn edit(&mut self, moved: &[PathBuf], overlays: &[(PathBuf, Option<String>)]) {
         if self.serving.is_none() || self.broken.is_some() {
             return;
         }
@@ -478,7 +480,7 @@ impl Sidecar {
             self.broken = Some("the plugin host is gone".into());
             return;
         };
-        self.job = Some(self.incremental(live, Vec::new(), overlays.to_vec()));
+        self.job = Some(self.incremental(live, moved.to_vec(), overlays.to_vec()));
     }
 
     /// Waits for the host work in flight and merges its rows into
@@ -1079,7 +1081,7 @@ mod tests {
         let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
         let decision = sidecar.decide(&roots, &sdk);
         serve(&mut sidecar, decision, &roots);
-        sidecar.edit(&[(root.join("ws/lib/a.dart"), Some("var a;".into()))]);
+        sidecar.edit(&[], &[(root.join("ws/lib/a.dart"), Some("var a;".into()))]);
         assert_eq!(sidecar.broken.as_deref(), Some("the plugin host is gone"));
     }
 }

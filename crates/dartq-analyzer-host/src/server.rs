@@ -7,16 +7,33 @@
 //!
 //! Between requests the child stays up. A stat diff ([`crate::snapshot`])
 //! tells the host what changed on disk; [`Server::changed`] hands Dart
-//! edits to the server as content overlays — the file's bytes as of the
-//! push as an `AddContentOverlay`, with a `RemoveContentOverlay` fallback
-//! for a file that cannot be read back (either one is a `changeFile` in
-//! the server), and
-//! Additions, deletions and configuration edits get a fresh server (the
-//! daemon restarts it): `analysis.reanalyze` rebuilds the contexts
-//! asynchronously after its response, and the server's own file watcher
-//! interleaves flushes and analysis cycles of its own, so no event marks
-//! the rebuilt analysis reliably. A fresh server is `dart analyze` by
-//! construction.
+//! edits, additions and deletions to the server as content overlays — the
+//! file's bytes as of the push as an `AddContentOverlay`, a
+//! `RemoveContentOverlay` for a file that vanished or cannot be read back
+//! (either one is a `changeFile` in every driver, which re-analyzes the
+//! file's importers, plus an `addFile` in the driver whose root analyzes
+//! the path), and the first idle past the request's response completes
+//! it (the response precedes the change's own busy status, so a watcher
+//! cycle that ended before it is not the change's analysis).
+//!
+//! Every Dart file under the analysis roots carries an overlay from the
+//! first roots assignment on ([`Server::protect`]). The reason is the
+//! server's own file watcher: a deletion it sees for a file without an
+//! overlay runs `AnalysisDriver.removeFile`, which drops every
+//! `FileState` and the linked library context — seconds of re-linking on
+//! a large workspace — while a deletion under an overlay is a plain
+//! `changeFile`, and the overlay's later removal re-analyzes exactly the
+//! files that referenced the path. The overlays hold the files' bytes as
+//! read under the stat the freshness baseline is checked against
+//! ([`Server::verify_overlays`]), so the server never analyzes content
+//! the daemon's diff cannot see change. A vanished file under the roots
+//! that holds no overlay (its read failed, or it lies past the overlay
+//! budget) is beyond this path: the daemon restarts the server.
+//! Configuration edits get a fresh server too: `analysis.reanalyze`
+//! rebuilds the contexts asynchronously after its response, and the
+//! server's own file watcher interleaves flushes and analysis cycles of
+//! its own, so no event marks the rebuilt analysis reliably. A fresh
+//! server is `dart analyze` by construction.
 //!
 //! A server also exists in a standby state between borrows:
 //! [`Server::spawn_and_connect`] leaves it spawned and connected with no
@@ -33,13 +50,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
-use rustc_hash::FxHashMap;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[cfg(unix)]
 use crate::face::{Face, FaceRenderer};
 use crate::report::{Report, Row, severity_rank};
+use crate::snapshot::Stat;
 use crate::support::{Sdk, Version};
 
 /// How long the server may take to announce itself.
@@ -49,16 +68,27 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// `analyze_result` restarts the server once, then the caller falls back.
 /// Generous: the largest monorepo's first analysis can take many minutes.
 const REQUEST_TIMEOUT: Duration = Duration::from_hours(1);
-/// After a request's response, how long a server that never reports
-/// `isAnalyzing: true` is given before the request counts as no work. The
-/// server queues the status event before it answers (the handlers run the
-/// file change or the context rebuild first), so the window only absorbs
-/// event-loop latency.
+/// After a request's response, how long a server that was idle and never
+/// reports `isAnalyzing: true` is given before the request counts as no
+/// work. An `updateContent` answers before its scheduler turns busy (the
+/// status event follows the response), so the window absorbs that
+/// event-loop latency; every probed change turned busy within it.
 const NO_WORK_GRACE: Duration = Duration::from_secs(2);
 /// The RSS sample cadence while an analysis runs.
 const RSS_POLL: Duration = Duration::from_secs(1);
 /// How long `server.shutdown` may take before the tree is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long after a Dart file's deletion the server's own file watcher may
+/// still deliver it. The overlay of a deleted file is removed only past
+/// this window: the watcher seeing the deletion while the overlay stands
+/// is a no-op `changeFile`, seeing it after the removal is the
+/// `removeFile` slow path (the results are the same either way). The
+/// watcher delivered within 40–120 ms in every probe on a 2,800-file
+/// package.
+const WATCHER_GRACE: Duration = Duration::from_millis(200);
+/// The most source bytes [`Server::protect`] overlays: a larger tree keeps
+/// the rest on disk, and deleting one of those restarts the server.
+const PROTECT_CAP: usize = 256 << 20;
 
 /// Why a server cannot answer. Every variant but [`Fault::Budget`],
 /// [`Fault::Memory`] and [`Fault::Yield`] sends the caller to a per-run
@@ -295,7 +325,9 @@ struct State {
     analyzing: bool,
     busy: u64,
     idle: u64,
-    responses: FxHashMap<u64, Result<(), String>>,
+    /// Each answered request's response, with the status counters as of
+    /// its place in the stream.
+    responses: FxHashMap<u64, Result<Mark, String>>,
     connected: Option<String>,
     fault: Option<String>,
     /// The error map's version: bumped on every pushed `analysis.errors`
@@ -316,12 +348,31 @@ struct Shared {
     changed: Condvar,
 }
 
-/// The status counters before a request, the baseline [`Server::settle`]
-/// waits past.
-#[derive(Clone, Copy)]
+/// The status counters at one point of the server's stream, the baseline
+/// [`Server::settle`] waits past.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Mark {
     busy: u64,
     idle: u64,
+    analyzing: bool,
+}
+
+impl State {
+    fn mark(&self) -> Mark {
+        Mark {
+            busy: self.busy,
+            idle: self.idle,
+            analyzing: self.analyzing,
+        }
+    }
+
+    /// Whether the analysis `mark` is the baseline of has ended: an idle
+    /// past it, or — when the server was idle at the mark and never
+    /// turned busy since — `quiet` long enough to count as no work.
+    fn settled(&self, mark: Mark, quiet: bool) -> bool {
+        !self.analyzing
+            && (self.idle > mark.idle || (!mark.analyzing && self.busy == mark.busy && quiet))
+    }
 }
 
 /// A live analysis server child.
@@ -347,6 +398,15 @@ pub struct Server {
     /// [`Server::set_roots`]; stale on a warm ask (the daemon reads it
     /// only when this ask ran a roots assignment).
     roots_legs: Option<(u64, u64)>,
+    /// The analysis roots' included set — the trees the server's own
+    /// file watcher covers.
+    included: Vec<PathBuf>,
+    /// The Dart files that carry an `AddContentOverlay`.
+    overlaid: FxHashSet<PathBuf>,
+    /// The overlays [`Server::protect`] pushed, each with the stat its
+    /// bytes were read under, until [`Server::verify_overlays`] checks
+    /// them against the freshness baseline.
+    unverified: Vec<(PathBuf, Stat)>,
 }
 
 impl Server {
@@ -419,6 +479,9 @@ impl Server {
             launch: launch.clone(),
             spawn_ms: 0,
             roots_legs: None,
+            included: Vec::new(),
+            overlaid: FxHashSet::default(),
+            unverified: Vec::new(),
         };
         server.await_connected(launch.sdk.version)?;
         server.spawn_ms = u64::try_from(spawned.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -519,7 +582,10 @@ impl Server {
                 json!({"files": {path.display().to_string(): {"type": "add", "content": content}}}),
             )?;
         }
-        let included: Vec<String> = analysis_included(roots)
+        self.included = analysis_included(roots);
+        self.protect()?;
+        let included: Vec<String> = self
+            .included
             .iter()
             .map(|root| root_spelling(root))
             .collect();
@@ -551,7 +617,10 @@ impl Server {
         roots: &[PathBuf],
         mut brake: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
-        let included: Vec<String> = analysis_included(roots)
+        self.included = analysis_included(roots);
+        self.protect()?;
+        let included: Vec<String> = self
+            .included
             .iter()
             .map(|root| root_spelling(root))
             .collect();
@@ -578,8 +647,70 @@ impl Server {
         Ok(())
     }
 
-    /// Hands changed Dart files to the server — their [`read_overlays`]
-    /// — and waits for the analysis.
+    /// Overlays every Dart file under the included roots that carries no
+    /// overlay yet, up to [`PROTECT_CAP`] bytes. A file read under a
+    /// moving stat, or not UTF-8, stays on disk.
+    fn protect(&mut self) -> Result<(), Fault> {
+        let files: Vec<(PathBuf, Stat)> = crate::snapshot::dart_files(&self.included)
+            .into_iter()
+            .filter(|(path, _)| !self.overlaid.contains(path))
+            .collect();
+        let read: Vec<(PathBuf, Stat, String)> = files
+            .into_par_iter()
+            .filter_map(|(path, stat)| {
+                let content = std::fs::read_to_string(&path).ok()?;
+                (crate::snapshot::stat(&path) == Some(stat)).then_some((path, stat, content))
+            })
+            .collect();
+        let mut bytes = 0;
+        let mut changes = serde_json::Map::new();
+        for (path, stat, content) in read {
+            bytes += content.len();
+            if bytes > PROTECT_CAP {
+                break;
+            }
+            changes.insert(
+                path.display().to_string(),
+                json!({"type": "add", "content": content}),
+            );
+            self.overlaid.insert(path.clone());
+            self.unverified.push((path, stat));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.call("analysis.updateContent", json!({ "files": changes }))
+            .map(drop)
+    }
+
+    /// The overlays [`Server::protect`] pushed whose bytes the freshness
+    /// baseline does not vouch for, as the overlays that replace them:
+    /// a file whose baseline stat differs from the one it was read under
+    /// is read again, and a file the baseline does not record drops its
+    /// overlay — no diff would ever report its edits. Checks each
+    /// overlay once.
+    pub(crate) fn verify_overlays(
+        &mut self,
+        baseline: &crate::snapshot::Snapshot,
+    ) -> Vec<(PathBuf, Option<String>)> {
+        stale_overlays(std::mem::take(&mut self.unverified), baseline)
+    }
+
+    /// Whether [`Server::changed`] can take `overlays` in place: every
+    /// vanished file under the included roots carries an overlay (see the
+    /// module docs).
+    #[must_use]
+    pub fn absorbs(&self, overlays: &[(PathBuf, Option<String>)]) -> bool {
+        absorbable(overlays, &self.overlaid, &self.included)
+    }
+
+    /// Whether the server's own file watcher covers `path`.
+    fn watched(&self, path: &Path) -> bool {
+        watched(&self.included, path)
+    }
+
+    /// Hands changed, added and vanished Dart files to the server — their
+    /// [`read_overlays`] — and waits for the analysis.
     ///
     /// # Errors
     ///
@@ -589,18 +720,55 @@ impl Server {
         overlays: &[(PathBuf, Option<String>)],
         mut brake: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
+        let vanished: Vec<&Path> = overlays
+            .iter()
+            .filter(|(path, content)| content.is_none() && !path.exists())
+            .map(|(path, _)| path.as_path())
+            .collect();
+        let pending = vanished
+            .iter()
+            .filter(|path| self.overlaid.contains(**path) && self.watched(path))
+            .filter_map(|path| watcher_pending(path))
+            .max();
+        if let Some(pending) = pending {
+            std::thread::sleep(pending);
+        }
         let changes: serde_json::Map<String, Value> = overlays
             .iter()
             .map(|(file, content)| {
                 let overlay = match content {
-                    Some(content) => json!({"type": "add", "content": content}),
-                    None => json!({"type": "remove"}),
+                    Some(content) => {
+                        self.overlaid.insert(file.clone());
+                        json!({"type": "add", "content": content})
+                    }
+                    None => {
+                        self.overlaid.remove(file);
+                        json!({"type": "remove"})
+                    }
                 };
                 (file.display().to_string(), overlay)
             })
             .collect();
-        let mark = self.mark();
-        self.call("analysis.updateContent", json!({"files": changes}))?;
+        // A vanished file's rows go now: the server re-analyzes a removed
+        // overlay's path as an empty file (or flushes it), never as the
+        // file it was.
+        if !vanished.is_empty() {
+            let mut state = self.shared.state.lock();
+            for path in vanished {
+                if state
+                    .files
+                    .remove(path.display().to_string().as_str())
+                    .is_some()
+                {
+                    state.epoch += 1;
+                }
+            }
+        }
+        // The server answers an `updateContent` before its scheduler
+        // turns busy on the change, so the baseline is the stream as of
+        // the response: a cycle its file watcher started and ended
+        // before that point is not this change's analysis.
+        let mark = self.call("analysis.updateContent", json!({"files": changes}))?;
         self.settle(mark, &mut brake)
     }
 
@@ -632,16 +800,10 @@ impl Server {
     /// [`Fault`] as in [`Server::start`].
     pub fn wait_idle(&mut self, mut brake: impl FnMut() -> bool) -> Result<(), Fault> {
         let mark = self.mark();
-        if !self.shared.state.lock().analyzing {
+        if !mark.analyzing {
             return Ok(());
         }
-        self.settle(
-            Mark {
-                busy: mark.busy,
-                idle: mark.idle,
-            },
-            &mut brake,
-        )
+        self.settle(mark, &mut brake)
     }
 
     /// dartdev's report over the current error map.
@@ -762,11 +924,7 @@ impl Server {
     }
 
     fn mark(&self) -> Mark {
-        let state = self.shared.state.lock();
-        Mark {
-            busy: state.busy,
-            idle: state.idle,
-        }
+        self.shared.state.lock().mark()
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, Fault> {
@@ -785,8 +943,9 @@ impl Server {
         Ok(id)
     }
 
-    /// Sends a request and waits for its response.
-    fn call(&mut self, method: &str, params: Value) -> Result<(), Fault> {
+    /// Sends a request and waits for its response; returns the status
+    /// counters as of the response's place in the stream.
+    fn call(&mut self, method: &str, params: Value) -> Result<Mark, Fault> {
         let id = self.send(method, params)?;
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let mut state = self.shared.state.lock();
@@ -826,10 +985,7 @@ impl Server {
             if let Some(fault) = &state.fault {
                 return Err(Fault::Server(fault.clone()));
             }
-            if !state.analyzing
-                && (state.idle > mark.idle
-                    || (state.busy == mark.busy && answered.elapsed() >= NO_WORK_GRACE))
-            {
+            if state.settled(mark, answered.elapsed() >= NO_WORK_GRACE) {
                 return Ok(());
             }
             if answered.elapsed() >= REQUEST_TIMEOUT {
@@ -873,6 +1029,56 @@ impl Drop for Server {
             self.kill();
         }
     }
+}
+
+fn watched(included: &[PathBuf], path: &Path) -> bool {
+    included.iter().any(|root| path.starts_with(root))
+}
+
+/// [`Server::absorbs`] over the server's overlay set and included roots.
+fn absorbable(
+    overlays: &[(PathBuf, Option<String>)],
+    overlaid: &FxHashSet<PathBuf>,
+    included: &[PathBuf],
+) -> bool {
+    overlays.iter().all(|(path, content)| {
+        content.is_some() || overlaid.contains(path) || !watched(included, path) || path.exists()
+    })
+}
+
+/// [`Server::verify_overlays`] over `unverified`.
+fn stale_overlays(
+    unverified: Vec<(PathBuf, Stat)>,
+    baseline: &crate::snapshot::Snapshot,
+) -> Vec<(PathBuf, Option<String>)> {
+    unverified
+        .into_iter()
+        .filter_map(|(path, stat)| match baseline.stat_of(&path) {
+            Some(now) if now == stat => None,
+            Some(_) => {
+                let content = std::fs::read_to_string(&path).ok();
+                Some((path, content))
+            }
+            None => Some((path, None)),
+        })
+        .collect()
+}
+
+/// How much of [`WATCHER_GRACE`] is left since `path` vanished — dated by
+/// the mtime of its nearest surviving ancestor directory, which the
+/// unlink (or the removal of the directory that held it) moved. `None`
+/// once the window has passed.
+fn watcher_pending(path: &Path) -> Option<Duration> {
+    let removed = path
+        .ancestors()
+        .skip(1)
+        .find_map(|dir| std::fs::metadata(dir).and_then(|meta| meta.modified()).ok())?;
+    let since = std::time::SystemTime::now()
+        .duration_since(removed)
+        .unwrap_or_default();
+    WATCHER_GRACE
+        .checked_sub(since)
+        .filter(|left| !left.is_zero())
 }
 
 #[cfg(unix)]
@@ -1731,7 +1937,7 @@ fn apply(state: &mut State, message: Message<'_>) {
                         .as_str()
                         .unwrap_or("request failed")
                         .to_owned()),
-                    None => Ok(()),
+                    None => Ok(state.mark()),
                 };
                 state.responses.insert(id, response);
             }
@@ -1795,7 +2001,14 @@ mod tests {
             &mut state,
             r#"{"id":"4","error":{"code":"X","message":"nope"}}"#,
         );
-        assert_eq!(state.responses[&3], Ok(()));
+        assert_eq!(
+            state.responses[&3],
+            Ok(Mark {
+                busy: 1,
+                idle: 1,
+                analyzing: false
+            })
+        );
         assert_eq!(state.responses[&4], Err("nope".into()));
         assert!(state.fault.is_none());
         feed(
@@ -1949,6 +2162,153 @@ mod tests {
         assert_eq!(second.location.start_line, None);
         assert_eq!(second.message, "lint me");
         assert_eq!(second.code, "L1");
+    }
+
+    /// A watcher cycle that starts and ends before an `updateContent`
+    /// response is not the change's analysis: the response's own place
+    /// in the stream is the baseline, and only an idle past it settles.
+    #[test]
+    fn a_change_settles_on_the_cycle_after_its_response() {
+        let mut state = State::default();
+        let before = state.mark();
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":true}}}"#,
+        );
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":false}}}"#,
+        );
+        feed(&mut state, r#"{"id":"7","result":{}}"#);
+        assert!(
+            state.settled(before, false),
+            "the pre-call baseline settles early"
+        );
+        let answered = state.responses[&7].clone().expect("answered");
+        assert!(
+            !state.settled(answered, false),
+            "the response's baseline waits"
+        );
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":true}}}"#,
+        );
+        assert!(!state.settled(answered, true), "busy never settles");
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":false}}}"#,
+        );
+        assert!(
+            state.settled(answered, false),
+            "the change's own cycle ended"
+        );
+        // A response inside a running cycle: the change joins it, and
+        // that cycle's idle ends both; quiet time alone never does.
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":true}}}"#,
+        );
+        feed(&mut state, r#"{"id":"8","result":{}}"#);
+        let joined = state.responses[&8].clone().expect("answered");
+        assert!(!state.settled(joined, true));
+        feed(
+            &mut state,
+            r#"{"event":"server.status","params":{"analysis":{"isAnalyzing":false}}}"#,
+        );
+        assert!(state.settled(joined, false));
+        // No cycle at all: the no-work grace.
+        feed(&mut state, r#"{"id":"9","result":{}}"#);
+        let quiet = state.responses[&9].clone().expect("answered");
+        assert!(!state.settled(quiet, false));
+        assert!(state.settled(quiet, true));
+    }
+
+    #[test]
+    fn a_vanished_file_is_taken_in_place_only_under_an_overlay_or_off_the_watch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("pkg");
+        let outside = dir.path().join("other/lib/o.dart");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&lib).expect("lib");
+        std::fs::write(lib.join("kept.dart"), "var kept;\n").expect("kept");
+        let included = vec![root.clone()];
+        let overlaid: FxHashSet<PathBuf> = [lib.join("a.dart")].into_iter().collect();
+        let take =
+            |overlays: &[(PathBuf, Option<String>)]| absorbable(overlays, &overlaid, &included);
+        assert!(
+            take(&[(lib.join("a.dart"), None)]),
+            "an overlaid vanished file"
+        );
+        assert!(
+            !take(&[(lib.join("a.dart"), None), (lib.join("b.dart"), None)]),
+            "a vanished file under the watch that holds no overlay"
+        );
+        assert!(take(&[(outside, None)]), "a vanished file off the watch");
+        assert!(
+            take(&[(lib.join("new.dart"), Some("var n;".into()))]),
+            "an addition"
+        );
+        assert!(
+            take(&[(lib.join("kept.dart"), None)]),
+            "an unreadable file that still exists"
+        );
+    }
+
+    #[test]
+    fn start_overlays_are_checked_once_against_the_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let lib = root.join("pkg/lib");
+        std::fs::create_dir_all(&lib).expect("lib");
+        let (same, moved, untracked) = (
+            lib.join("same.dart"),
+            lib.join("moved.dart"),
+            root.join("pkg/.hidden/u.dart"),
+        );
+        std::fs::create_dir_all(untracked.parent().expect("parent")).expect("hidden");
+        for file in [&same, &moved, &untracked] {
+            std::fs::write(file, "var v;\n").expect("write");
+        }
+        let unverified: Vec<(PathBuf, Stat)> = [&same, &moved, &untracked]
+            .into_iter()
+            .map(|file| (file.clone(), crate::snapshot::stat(file).expect("stat")))
+            .collect();
+        std::fs::write(&moved, "var moved = 1;\n").expect("rewrite");
+        let baseline =
+            crate::snapshot::Snapshot::take(&[root.join("pkg")], None, &root.join("sdk"));
+        let stale = stale_overlays(unverified, &baseline);
+        assert_eq!(
+            stale,
+            vec![(moved, Some("var moved = 1;\n".into())), (untracked, None),],
+            "the moved file reads again, the untracked one leaves the overlays"
+        );
+    }
+
+    #[test]
+    fn the_watcher_grace_dates_a_deletion_by_its_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("sub/gone.dart");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("sub");
+        std::fs::write(&file, "var g;\n").expect("write");
+        std::fs::remove_file(&file).expect("remove");
+        let left = watcher_pending(&file).expect("a fresh deletion waits");
+        assert!(left <= WATCHER_GRACE);
+        // A deletion past the window: the directory's mtime is old.
+        let old = std::time::SystemTime::now() - Duration::from_secs(5);
+        std::fs::File::open(file.parent().expect("parent"))
+            .and_then(|handle| handle.set_modified(old))
+            .expect("age the directory");
+        assert_eq!(
+            watcher_pending(&file),
+            None,
+            "an old deletion waits for nothing"
+        );
+        // A removed directory dates by its surviving parent.
+        std::fs::remove_dir(dir.path().join("sub")).expect("rmdir");
+        assert!(
+            watcher_pending(&file).is_some(),
+            "the parent's fresh mtime counts"
+        );
     }
 
     #[test]

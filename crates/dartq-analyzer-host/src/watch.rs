@@ -29,31 +29,12 @@
 //!   the watcher off for a bounded backoff, then re-arm — a transient
 //!   storm costs minutes of walking, never the daemon's life.
 //!
-//! * **Quiet turns — the health trust window.** The barrier is the
-//!   only multi-millisecond wait an otherwise idle daemon pays, and a
-//!   quiet tree pays it for nothing. Trust is earned by one proven
-//!   round trip: the stream's first cookie delivery observed after the
-//!   last arm or stream restart (a young stream is an unproven stream
-//!   until it delivers — no age clock warms it up, because every ask
-//!   re-checks the conditions that matter). With that delivery on
-//!   record, no strike pending, no straggler under evaluation, the
-//!   liveness proof fresh and the journal drained empty, a request
-//!   serves from the journal verdict alone: it still writes the next
-//!   cookies (their delivery, off the request path, is what the
-//!   following request's trust keys on) and still re-stats the
-//!   unwatched configs, but the fseventsd round trip leaves the answer
-//!   path. A missed wait bound is latency, not doubt — the straggler
-//!   it leaves behind adjudicates liveness (delivery clears, expiry
-//!   strikes), and the window re-opens the ask after it delivers
-//!   rather than re-earning a punctuality streak. An edit whose event
-//!   has delivered is in the journal and the full path serves it; an
-//!   edit still in flight defers until a cookie created after it
-//!   delivers — at most one ask on a stream that keeps up with the ask
-//!   cadence, and never longer than [`TRUST_WINDOW`] machinery allows,
-//!   since sustained trust requires a delivery inside that window. A
-//!   stream that silently stops delivering loses trust inside
-//!   [`TRUST_WINDOW`]: the barrier returns, and its timeout and strike
-//!   machinery with it.
+//! * **No answer without the barrier.** Every journal request waits
+//!   for its own cookies, however quiet the tree: an edit saved just
+//!   before the ask is an event still in flight, and only a cookie
+//!   created after it proves it delivered. The round trip costs a few
+//!   milliseconds; serving from the journal alone would answer that
+//!   ask from the tree before the edit.
 //!
 //! * **Fallbacks, all to the same walk.** `walk_required` is raised on
 //!   the stream's rescan flags (`FSEvents`
@@ -133,24 +114,11 @@ const COOKIE_TIMEOUTS: u32 = 3;
 /// The cool-off after an abandon: `COOL_OFF * 2^strikes` capped at
 /// [`COOL_OFF_MAX`]; the strike count clears after [`HEALTHY_FOR`]
 /// without one. A transient error costs minutes of walking, never the
-/// daemon's life. (`HEALTHY_FOR` is a cool-off-domain constant: the
-/// health trust window no longer ages a stream through it — see
-/// [`Freshness::trust_ready`].)
+/// daemon's life.
 #[allow(dead_code)] // production-only; the tests use a shortened cool-off
 const COOL_OFF: Duration = Duration::from_secs(60);
 const COOL_OFF_MAX: Duration = Duration::from_mins(30);
 const HEALTHY_FOR: Duration = Duration::from_mins(10);
-
-/// How fresh the stream's last proven delivery (a cookie event the
-/// drain observed) must be for a request to serve from the journal
-/// verdict alone. Every trusted serve writes its own cookies — their
-/// delivery milliseconds later re-stamps the proof — so an engaged
-/// window feeds itself while turns continue, and a stream that
-/// silently stops delivering is caught within one window plus one ask
-/// (the next request's barrier takes the timeout path). Five seconds:
-/// far above any healthy delivery, far below the deferral a dead
-/// stream could otherwise serve.
-const TRUST_WINDOW: Duration = Duration::from_secs(5);
 
 /// A late cookie's expiry deadline in production; the tests substitute
 /// a shorter one so a strike is exercised in milliseconds. Absolute
@@ -330,16 +298,12 @@ fn cookie_dir(dir: &Path, root: bool) -> PathBuf {
 /// removes each as its event arrives, and a request's barrier ends when
 /// its own cookies are all gone. `late` holds the cookie file NAMES of
 /// barriers that already timed out — a straggler's create or delete
-/// event inside its expiry still proves the stream alive. `proven` is
-/// the instant a cookie's event was last observed delivered — the
-/// liveness proof the health trust window keys on, stamped by the
-/// drain thread on any cookie-name event.
+/// event inside its expiry still proves the stream alive.
 struct Journal {
     dirty: FxHashSet<PathBuf>,
     walk: bool,
     cookies: FxHashSet<PathBuf>,
     late: FxHashSet<String>,
-    proven: Option<Instant>,
 }
 
 impl Journal {
@@ -407,19 +371,14 @@ impl Shared {
     /// Folds one batch of delivered paths into the journal — the one
     /// fold both substrates share: a cookie name resolves its pending
     /// barrier (a timed-out barrier's name still proves the stream
-    /// alive — its create OR delete event delivered the straggler) and
-    /// stamps the liveness proof; every other path joins the dirty set
-    /// (capped). Wakes the waiters.
+    /// alive — its create OR delete event delivered the straggler);
+    /// every other path joins the dirty set (capped). Wakes the waiters.
     fn record<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
         let mut journal = self.journal.lock();
         for path in paths {
             if let Some(name) = cookie_name(path) {
                 journal.late.remove(&name);
                 journal.cookies.remove(path);
-                // The proof stamp rides the module clock so a test's
-                // controlled `now` orders it against `health_since`
-                // exactly like production's `Instant::now` does.
-                journal.proven = Some((self.now)());
             } else {
                 journal.dirty_path(self.normalize(path));
             }
@@ -800,21 +759,6 @@ pub(crate) struct Freshness {
     /// The instant the cool-off was entered — the healthy clock's
     /// baseline. `None` while armed.
     since: Option<Instant>,
-    /// The instant of the last arm or stream restart — the doubt
-    /// boundary a liveness proof must postdate before the trust window
-    /// may open. A stream's first delivery observed after it proves
-    /// that (new) stream; a cookie that merely misses its wait bound
-    /// does NOT move it (lateness adjudicates through the straggler
-    /// set, and the straggler's delivery re-stamps the proof on the
-    /// far side of the unchanged boundary).
-    health_since: Option<Instant>,
-    /// The last trusted serve's cookie files — unlinked (and their
-    /// pending registrations dropped) by the next request, whose own
-    /// barrier or trusted cookies replace them.
-    pending_cookies: Vec<PathBuf>,
-    /// How many requests served from the journal verdict alone — the
-    /// tests' and measurements' evidence the window engaged.
-    trusted: usize,
     /// The adaptive sync-wait bound: `0.5 * EWMA(walk)` clamped into
     /// [`WAIT_MIN`]..=[`WAIT_MAX`], seeded by the first measured walk —
     /// nanos, kept fractional so the average never floors to zero.
@@ -828,6 +772,9 @@ pub(crate) struct Freshness {
     last_request: Instant,
     /// The last verification walk.
     last_verify: Instant,
+    /// A verification walk running beside the request: the pre-merge
+    /// snapshot and the walk's thread, judged by [`Freshness::verified`].
+    verifying: Option<(Snapshot, std::thread::JoinHandle<(Snapshot, Duration)>)>,
     /// Verification mismatch count, logged once per occurrence.
     mismatches: u64,
     /// How many requests took the full-walk path — the tests' evidence
@@ -872,7 +819,7 @@ impl Freshness {
 
     /// `new` under `cfg(test)`: the same construction, delegating to the
     /// clock-injectable [`Freshness::with_clock`] so a test that needs
-    /// deterministic trust-window ordering can pin it. The production
+    /// deterministic cool-off and strike ordering can pin it. The production
     /// seam (`new` → `build`) carries `Instant::now` and never sees the
     /// injected cell.
     #[cfg(test)]
@@ -881,11 +828,10 @@ impl Freshness {
     }
 
     /// `new` with the module's clock injectable: the production caller
-    /// passes `Instant::now`; a test that must pin the trust window's
-    /// proof/boundary ordering passes its own cell. No behavioral
-    /// difference — the seam exists so the trust gate's timestamps are
-    /// deterministic under parallel cargo load instead of racing
-    /// `fseventsd`'s real delivery latency.
+    /// passes `Instant::now`; a test that must pin the clock passes its
+    /// own cell. No behavioral difference — the seam exists so the
+    /// module's timestamps are deterministic under parallel cargo load
+    /// instead of racing `fseventsd`'s real delivery latency.
     #[cfg(test)]
     fn with_clock(
         roots: &[PathBuf],
@@ -911,7 +857,6 @@ impl Freshness {
                 walk: false,
                 cookies: FxHashSet::default(),
                 late: FxHashSet::default(),
-                proven: None,
             }),
             delivered: Condvar::new(),
             map: Mutex::new(Vec::new()),
@@ -980,9 +925,6 @@ impl Freshness {
             timeouts: 0,
             cool_off: if armed { None } else { Some((now(), 0)) },
             since: (!armed).then(now),
-            health_since: armed.then(now),
-            pending_cookies: Vec::new(),
-            trusted: 0,
             // The adaptive bound seeds at install (the priming take's
             // measured duration, discounted as before) — a journal
             // check never runs before then.
@@ -991,6 +933,7 @@ impl Freshness {
             seq: 0,
             last_request: now(),
             last_verify: now(),
+            verifying: None,
             mismatches: 0,
             walks: 0,
             last_check: CheckDiag::default(),
@@ -1166,10 +1109,6 @@ impl Freshness {
             .iter()
             .map(|w| w.dir.clone())
             .collect();
-        // A spawn (initial arm or a cool-off's re-arm) is an unproven
-        // stream: its doubt boundary begins here — the trust window
-        // opens only after a delivery observed on the new stream.
-        let spawned = self.watcher.is_none();
         let failed = if let Some(watcher) = self.watcher.as_mut() {
             watcher.reconcile(&self.plan, &self.shared)
         } else {
@@ -1189,16 +1128,7 @@ impl Freshness {
                 .collect();
             if after != before {
                 self.first_walk = true;
-                // The restarted stream is a new stream: its doubt
-                // boundary — and with it the trust window's proof
-                // obligation — begins now. The boundary stamps the
-                // module clock so a test's controlled `now` orders it
-                // against the proof exactly like production.
-                self.health_since = Some((self.shared.now)());
             }
-        }
-        if spawned && self.watcher.is_some() {
-            self.health_since = Some((self.shared.now)());
         }
         if matches!(failed, Arm::Failed) {
             self.abandon("a watch call failed");
@@ -1245,8 +1175,20 @@ impl Freshness {
     /// never a phantom divergence. Returns the [`Diff`] against the
     /// previous request's snapshot.
     pub(crate) fn check(&mut self, roots: &[PathBuf]) -> Diff {
+        let diff = self.check_deferred(roots);
+        self.verified().unwrap_or(diff)
+    }
+
+    /// [`Freshness::check`] with the due verification walk left running
+    /// on its own thread: the caller works on the returned diff and asks
+    /// [`Freshness::verified`] for the walk's verdict before it answers.
+    pub(crate) fn check_deferred(&mut self, roots: &[PathBuf]) -> Diff {
+        // A verdict nobody asked for is an inconclusive pass: its walk
+        // is joined and dropped, never applied behind a caller's back.
+        if let Some((_, walk)) = self.verifying.take() {
+            let _ = walk.join();
+        }
         self.settle_priming();
-        self.sweep_pending_cookies();
         let due = roots == self.plan.roots()
             && self.armed()
             && self.last_request.elapsed() >= VERIFY_IDLE
@@ -1255,7 +1197,7 @@ impl Freshness {
         // answers `previous.diff(fresh)` — the request still gets the
         // truth the walk saw.
         let previous = due.then(|| self.snapshot.clone());
-        let mut diff = if roots != self.plan.roots() {
+        let diff = if roots != self.plan.roots() {
             self.rebase(roots)
         } else if self.armed() {
             self.journal_check()
@@ -1267,14 +1209,46 @@ impl Freshness {
         };
         if let Some(previous) = previous {
             self.last_verify = (self.shared.now)();
-            if self.armed()
-                && let Some(answer) = self.verify_at_sync(&previous)
-            {
-                diff = answer;
+            if self.armed() {
+                let (roots, packages, sdk) = (
+                    self.plan_roots(),
+                    self.plan_packages(),
+                    self.plan_sdk_home(),
+                );
+                let walk = std::thread::Builder::new()
+                    .name("dartq-analyzer-verify".to_owned())
+                    .spawn(move || {
+                        let start = Instant::now();
+                        let fresh = Snapshot::take(&roots, packages.as_deref(), &sdk);
+                        (fresh, start.elapsed())
+                    });
+                match walk {
+                    Ok(walk) => self.verifying = Some((previous, walk)),
+                    Err(error) => {
+                        eprintln!(
+                            "dartq-analyzer-host: watch: verification thread unavailable: {error}"
+                        );
+                    }
+                }
             }
         }
         self.last_request = (self.shared.now)();
         diff
+    }
+
+    /// The verdict of the verification walk the last
+    /// [`Freshness::check_deferred`] started: `Some` is a divergence —
+    /// the snapshot was restored to the walk's truth and the answer is
+    /// the diff from the pre-merge snapshot to it; `None` a match, an
+    /// inconclusive pass, or no walk at all.
+    pub(crate) fn verified(&mut self) -> Option<Diff> {
+        let (previous, walk) = self.verifying.take()?;
+        let (fresh, took) = walk.join().ok()?;
+        self.observe_walk(took);
+        if !self.armed() {
+            return None;
+        }
+        self.verify_at_sync(&previous, fresh)
     }
 
     /// The dirs the watcher streams right now — the coverage the take
@@ -1372,24 +1346,11 @@ impl Freshness {
     /// runs, so the diff is byte-identical to a fresh take's. A cookie
     /// that outlived its barrier keeps listening from `late` — expired
     /// undelivered cookies are the strikes, delivered ones clear them.
-    /// A request inside the health trust window skips the barrier wait
-    /// entirely ([`Freshness::trust_ready`]).
     fn journal_check(&mut self) -> Diff {
         let start = Instant::now();
         self.sweep_late();
         if !self.armed() {
             return self.walk_check(WalkReason::Unarmed);
-        }
-        // The health trust window: with the stream's first delivery
-        // proven after the last doubt boundary, nothing doubtable
-        // pending, the liveness proof fresh and the journal drained
-        // empty, the verdict needs no round trip. A cookie that cannot
-        // be created falls through — the barrier below reports it
-        // (`Blocked`) and walks, exactly as before.
-        if self.trust_ready()
-            && let Some(diff) = self.trusted_serve()
-        {
-            return diff;
         }
         let mut retried = false;
         let sync = loop {
@@ -1544,10 +1505,9 @@ impl Freshness {
     }
 
     /// Registers and creates one uniquely named cookie per watched
-    /// stream — the barrier's first half, and the trusted serve's whole
-    /// proof obligation. `None` when a create failed: the registrations
-    /// are rolled back and the caller decides (the barrier reports
-    /// `Blocked`; a trusted serve defers to it).
+    /// stream — the barrier's first half. `None` when a create failed:
+    /// the registrations are rolled back and the barrier reports
+    /// `Blocked`.
     fn create_cookies(&mut self) -> Option<(String, Vec<PathBuf>)> {
         self.seq += 1;
         let name = format!("{COOKIE_PREFIX}{}-{}", std::process::id(), self.seq);
@@ -1626,117 +1586,14 @@ impl Freshness {
         // delete event inside the expiry still proves the stream
         // alive, and only expiring undelivered is a strike. Cookie
         // names are unique per sync, so a straggler can never resolve
-        // a later barrier. The missed bound itself is latency, not
-        // doubt — the health boundary stays put, and the straggler's
-        // delivery re-stamps the liveness proof on its far side, so
-        // the trust window re-opens on the very next ask instead of
-        // re-earning a punctuality streak that loaded hosts never
-        // accumulate.
+        // a later barrier.
         journal.late.insert(name.clone());
         self.late.push((name, (self.shared.now)() + late_expiry()));
         Sync::Timeout
     }
 
-    /// Whether this request may serve from the journal verdict alone —
-    /// the health trust window. All of:
-    ///
-    /// * no strike is pending (`timeouts == 0`) and no straggler is
-    ///   under evaluation (`late` empty);
-    /// * no merged dir waits out its one-more-request re-coverage
-    ///   (`carry_dirs` empty);
-    /// * the stream proved liveness inside [`TRUST_WINDOW`] (a
-    ///   cookie's event observed delivered) — and that proof POSTDATES
-    ///   the last arm or stream restart (`health_since`): one proven
-    ///   round trip on the current stream earns the window, and any
-    ///   restart, abandon or re-arm re-earns it the same way. No age
-    ///   clock gates this — every ask re-checks the proof's freshness,
-    ///   so a stream that goes silent loses the window inside
-    ///   [`TRUST_WINDOW`] plus one ask regardless of how long it had
-    ///   been trusted before;
-    /// * the journal itself is drained empty with no walk flag.
-    ///
-    /// The staleness contract: an edit whose event has delivered is in
-    /// the journal — the peek sees it and this returns `false`, the
-    /// full barrier path serves the edit. An edit still in flight
-    /// defers until a cookie created after it delivers (per-stream
-    /// ordering) — at most one ask on a stream that delivers inside
-    /// the ask cadence, and never longer than the proof-freshness
-    /// machinery allows, since sustained trust requires a delivery
-    /// inside [`TRUST_WINDOW`]. A missed wait bound does not close
-    /// this window by itself: the straggler it registers adjudicates
-    /// (`late` non-empty holds the window shut while the verdict pends;
-    /// its delivery re-stamps the proof and the next ask re-opens;
-    /// its expiry is a strike and doubt). Any doubt takes today's path.
-    fn trust_ready(&self) -> bool {
-        self.timeouts == 0 && self.late.is_empty() && self.carry_dirs.is_empty() && {
-            let journal = self.shared.journal.lock();
-            !journal.walk
-                && journal.dirty.is_empty()
-                && journal.proven.is_some_and(|proven| {
-                    // `elapsed` reads the real clock — the only
-                    // `Instant` here that MUST stay real-time, since
-                    // it is the production staleness bound. A test
-                    // that needs the window pinned does so by
-                    // stamping `proven`/`health_since` with its own
-                    // controlled instants (see `open_trust`), not by
-                    // faking elapsed time.
-                    proven.elapsed() <= TRUST_WINDOW
-                        && self.health_since.is_none_or(|since| proven > since)
-                })
-        }
-    }
-
-    /// One trusted serve: write the next cookies without waiting for
-    /// them (their delivery, off the request path, stamps the liveness
-    /// proof the following request keys on), then answer through the
-    /// same unwatched re-stat every journal request runs — a config
-    /// move re-plans inside [`Snapshot::take_into`] exactly as on the
-    /// barrier path. `None` when a cookie could not be created: the
-    /// environment fact is the barrier's to report, not the window's.
-    fn trusted_serve(&mut self) -> Option<Diff> {
-        let start = Instant::now();
-        let (_, cookies) = self.create_cookies()?;
-        self.pending_cookies = cookies;
-        let (diff, _) = self
-            .snapshot
-            .take_into(&mut self.plan, &[], &self.unwatched, true);
-        if self.walked_changed() {
-            let before = self.covered();
-            self.reconcile();
-            self.mark_newly_covered(&before);
-        }
-        self.unwatched = unwatched_of(&self.plan);
-        self.trusted += 1;
-        self.last_check = CheckDiag {
-            mode: CheckMode::Journal,
-            walk_reason: None,
-            elapsed_ms: elapsed_ms(start.elapsed()),
-            changed: count_changed(&diff),
-        };
-        Some(diff)
-    }
-
-    /// Removes the last trusted serve's cookie files and their pending
-    /// registrations. Their create events have delivered (the serve's
-    /// own eligibility required a fresh proof) — or never will, and
-    /// must not pin the registration set. A straggler's delete event
-    /// still resolves the name and still stamps the proof, so even the
-    /// sweep pays its way.
-    fn sweep_pending_cookies(&mut self) {
-        let pending = std::mem::take(&mut self.pending_cookies);
-        if pending.is_empty() {
-            return;
-        }
-        let mut journal = self.shared.journal.lock();
-        for cookie in &pending {
-            journal.cookies.remove(cookie);
-            let _ = fs::remove_file(cookie);
-        }
-    }
-
-    /// The defense-in-depth verification, run only at a synchronized
-    /// point — after this request's own merge and behind a second
-    /// barrier. `Some(diff)` on a conclusive mismatch: the walk
+    /// The defense-in-depth verification of `fresh` — a walk taken after
+    /// this request's own merge — judged behind a second barrier. `Some(diff)` on a conclusive mismatch: the walk
     /// disagreed with the merged snapshot while the barrier proved no
     /// event in flight — a real journal divergence, so the snapshot is
     /// restored to the walk's truth, the watcher cools off and re-arms
@@ -1746,13 +1603,7 @@ impl Freshness {
     /// comparison proved nothing: keep the journal entries for the next
     /// request and retry next period. An inconclusive pass never
     /// abandons.
-    fn verify_at_sync(&mut self, previous: &Snapshot) -> Option<Diff> {
-        let roots = self.plan_roots();
-        let packages = self.plan_packages();
-        let sdk = self.plan_sdk_home();
-        let start = Instant::now();
-        let fresh = Snapshot::take(&roots, packages.as_deref(), &sdk);
-        self.observe_walk(start.elapsed());
+    fn verify_at_sync(&mut self, previous: &Snapshot, fresh: Snapshot) -> Option<Diff> {
         // Second barrier: a stream that cannot close (blocked or
         // timed out) proves nothing about events during the walk —
         // inconclusive. Events it delivered stay for the next request;
@@ -1821,8 +1672,8 @@ impl Freshness {
     }
 
     /// The maintained snapshot — the daemon diffs against it only
-    /// through `check`.
-    #[cfg(test)]
+    /// through `check`, and checks the server's start overlays against
+    /// it once the baseline is installed.
     pub(crate) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -2831,8 +2682,7 @@ mod tests {
 
         // An edit between requests must surface — its delivered event
         // is the journal's to catch, so the check waits for the
-        // delivery (an in-flight event may defer exactly one ask
-        // under an open trust window; the delivery parks it first).
+        // delivery.
         fs::write(&file, "var a = 42;\n").expect("edit");
         await_live_delivery(&freshness, &file);
         let diff = freshness.check(&tree.roots());
@@ -3051,13 +2901,9 @@ mod tests {
 
         // The journal continues where the walk left off — a transient
         // cookie strike under parallel load can legitimately cool the
-        // watcher off, so the settle accepts a walk pass too. An
-        // engaged trust window defers the edit's in-flight event until
-        // the stream delivers it — park on the journal until the event
-        // lands (bounded by the live bound), then the next check must
-        // merge the new bytes: losing the event would be stale
-        // forever; deferring one delivery latency is the documented
-        // contract.
+        // watcher off, so the settle accepts a walk pass too: the next
+        // check must merge the new bytes — losing the event would be
+        // stale forever.
         fs::write(&file, "var changed2;\n").expect("edit2");
         let settle = Instant::now() + LIVE_BOUND;
         while *freshness.snapshot() != oracle(&tree) {
@@ -3176,484 +3022,6 @@ mod tests {
             1,
             "the delivered name left, the pending one stays"
         );
-        fs::remove_dir_all(&tree.base).ok();
-    }
-
-    /// Opens the health trust window deterministically: the liveness
-    /// proof stamped a beat after the last doubt boundary, and the
-    /// straggler bookkeeping cleared — a barrier that missed its bound
-    /// under parallel-suite load keeps listening from `late` (measured:
-    /// cookie delivery in seconds against a 500 ms bound), and that
-    /// pending liveness evidence is not the mechanism under test here.
-    /// The journal's catch of edits and the cookies' real writes and
-    /// deliveries stay real.
-    ///
-    /// The proof/boundary pair is stamped off the module clock seam
-    /// (`Shared::now`) rather than `Instant::now` directly, so a test
-    /// that runs under parallel cargo load never races the 5 s
-    /// [`TRUST_WINDOW`] freshness check: `proven` and `health_since`
-    /// are both set relative to the same `now()` the production drain
-    /// would stamp, keeping `proven > since` and `proven.elapsed()
-    /// <= TRUST_WINDOW` true the moment the window opens.
-    fn open_trust(freshness: &mut Freshness) {
-        freshness.timeouts = 0;
-        let now = (freshness.shared.now)();
-        freshness.health_since = Some(now.checked_sub(Duration::from_secs(1)).unwrap());
-        freshness.late.clear();
-        let mut journal = freshness.shared.journal.lock();
-        journal.late.clear();
-        journal.proven = Some(now);
-    }
-
-    /// The trust window narrows on every doubt: a pending strike, a
-    /// straggler under evaluation, a carried dir, an unproven stream
-    /// (no delivery observed since the last arm or restart), a stale
-    /// liveness proof, a non-empty journal, the walk flag — each ALONE
-    /// keeps the request on today's full barrier path. Driven by
-    /// injection: eligibility is the unit, the OS is not involved.
-    #[test]
-    fn the_trust_window_narrows_on_doubt() {
-        let _serial = serial();
-        let tree = Tree::build("trust-narrow");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        freshness.journal_by_injection();
-        assert!(freshness.armed());
-        open_trust(&mut freshness);
-        assert!(freshness.trust_ready(), "the window opens");
-        freshness.timeouts = 1;
-        assert!(!freshness.trust_ready(), "a pending strike closes it");
-        freshness.timeouts = 0;
-        freshness.late.push((
-            format!("{COOKIE_PREFIX}straggler"),
-            (freshness.shared.now)() + late_expiry(),
-        ));
-        assert!(!freshness.trust_ready(), "a straggler closes it");
-        freshness.late.clear();
-        freshness.carry_dirs.push(tree.app.join("lib"));
-        assert!(!freshness.trust_ready(), "a carried dir closes it");
-        freshness.carry_dirs.clear();
-        // A delivery predating the last arm/restart proves the OLD
-        // stream, not the current one — the window stays shut until
-        // the current stream delivers. The boundary and the proof are
-        // stamped on the module clock so the ordering is exact.
-        freshness.health_since = Some((freshness.shared.now)());
-        assert!(!freshness.trust_ready(), "an unproven stream closes it");
-        open_trust(&mut freshness);
-        freshness.shared.journal.lock().proven = Some(
-            (freshness.shared.now)()
-                .checked_sub(TRUST_WINDOW)
-                .unwrap()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap(),
-        );
-        assert!(!freshness.trust_ready(), "a stale proof closes it");
-        freshness.shared.journal.lock().proven = Some((freshness.shared.now)());
-        freshness.inject_dirty(&[tree.app.join("lib/a.dart")]);
-        assert!(!freshness.trust_ready(), "a landed edit closes it");
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.inject_walk();
-        assert!(!freshness.trust_ready(), "the walk flag closes it");
-        freshness.shared.journal.lock().walk = false;
-        assert!(
-            freshness.trust_ready(),
-            "the window reopens once the doubt clears"
-        );
-        fs::remove_dir_all(&tree.base).ok();
-    }
-
-    /// Adversarial (edit-between-turns): an edit landing between a
-    /// trusted serve and the next ask MUST surface — the journal's
-    /// dirty set catches the delivered event and the next ask serves
-    /// it, never a stale answer. The journal is driven with real
-    /// events and the trusted serve writes real cookies; only the
-    /// barrier's OS wait is elided by injection (a saturated
-    /// `fseventsd` delivers in seconds — the barrier is not the
-    /// mechanism under test, the journal catch is).
-    #[test]
-    fn a_trusted_serve_serves_edits_between_turns() {
-        let _serial = serial();
-        let tree = Tree::build("trust-edit");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        freshness.journal_by_injection();
-        assert!(freshness.armed());
-        // Consume the install's covering walk, then merge the arm's own
-        // events; whatever a saturated host still holds in flight is
-        // dot-path noise the merge ignores by design — dropped.
-        let _ = freshness.check(&tree.roots());
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.carry_dirs.clear();
-        open_trust(&mut freshness);
-        let diff = freshness.check(&tree.roots());
-        assert_eq!(
-            freshness.trusted, 1,
-            "the quiet turn served from the journal verdict alone"
-        );
-        assert!(diff.is_empty(), "a quiet turn diffs nothing; {diff:?}");
-        // THE edit: between the trusted serve and the next ask. Its
-        // delivery is awaited off the ask (the suite's live bound), so
-        // the ask under test is the first one after the journal holds
-        // the event — the mechanism the window relies on.
-        let file = tree.app.join("lib/a.dart");
-        fs::write(&file, "var trusted = 1;\n").expect("edit");
-        await_live_delivery(&freshness, &file);
-        let diff = freshness.check(&tree.roots());
-        assert_eq!(
-            diff.changed,
-            vec![file.clone()],
-            "the edit between turns surfaces (trusted {})",
-            freshness.trusted
-        );
-        assert_eq!(
-            *freshness.snapshot(),
-            oracle(&tree),
-            "journal == walk — never stale"
-        );
-        // The trusted serve's cookie files left with the ask that
-        // replaced them: no strays.
-        let strays = fs::read_dir(tree.app.join(".dart_tool/dartq"))
-            .expect("cookie dir")
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(COOKIE_PREFIX)
-            })
-            .count();
-        assert_eq!(strays, 0, "trusted cookies are swept by the next ask");
-        fs::remove_dir_all(&tree.base).ok();
-    }
-
-    /// Adversarial (rapid-edit cadence): edits chasing asks
-    /// back-to-back under an engaged window are never lost — the
-    /// deferred ones (events still in flight at their ask) surface at
-    /// the first ask after delivery, and the settled tree equals the
-    /// walk's, byte for byte. Real events, real cookie writes; the
-    /// barrier's OS wait elided by injection (the journal catch is the
-    /// mechanism under test).
-    #[test]
-    fn a_rapid_edit_cadence_is_never_lost_under_trust() {
-        let _serial = serial();
-        let tree = Tree::build("trust-cadence");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        freshness.journal_by_injection();
-        assert!(freshness.armed());
-        let _ = freshness.check(&tree.roots());
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.carry_dirs.clear();
-        open_trust(&mut freshness);
-        let _ = freshness.check(&tree.roots());
-        assert_eq!(freshness.trusted, 1, "the quiet phase opened the window");
-        // The cadence: an edit lands with every ask, no spacing — the
-        // events chase the requests through the window.
-        let file = tree.app.join("lib/a.dart");
-        for round in 0..25 {
-            fs::write(&file, format!("var cadence{round} = {round};\n")).expect("edit");
-            let _ = freshness.check(&tree.roots());
-        }
-        // Settle: the final edit surfaces at the first ask after its
-        // delivery. The wait parks until the journal gains the path
-        // (bounded by the suite's live bound); any ask that finds it
-        // re-stats the file as it is NOW — the final content — so the
-        // maintained snapshot converges to the walk's, byte for byte.
-        let deadline = Instant::now() + LIVE_BOUND;
-        while *freshness.snapshot() != oracle(&tree) {
-            let mut journal = freshness.shared.journal.lock();
-            if journal.dirty.contains(&file) {
-                drop(journal);
-                let _ = freshness.check(&tree.roots());
-            } else {
-                let timed_out = freshness
-                    .shared
-                    .delivered
-                    .wait_until(&mut journal, deadline)
-                    .timed_out();
-                assert!(
-                    !timed_out,
-                    "the cadence lost an edit under the trust window"
-                );
-            }
-        }
-        assert_eq!(
-            *freshness.snapshot(),
-            oracle(&tree),
-            "the cadence lost an edit under the trust window"
-        );
-        fs::remove_dir_all(&tree.base).ok();
-    }
-
-    /// Adversarial (stream restart): a moved watch set restarts the
-    /// macOS stream (the predecessor's in-flight events die with it)
-    /// and drops the trust window to zero immediately — the doubt
-    /// boundary moves to the restart, so a liveness proof from the
-    /// DEAD stream can never re-open the window; no ask after the
-    /// restart serves from the verdict alone until the CURRENT stream
-    /// delivers (a proof postdating the restart). The real restart is
-    /// the mechanism; the barrier's OS wait is elided by injection
-    /// (which also means nothing ever stamps a post-restart proof, so
-    /// trust stays shut for the whole test — the strongest form).
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_stream_restart_drops_the_trust_window() {
-        let _serial = serial();
-        let tree = Tree::build("trust-restart");
-        let other = Tree::build("trust-restart-b");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        freshness.journal_by_injection();
-        assert!(freshness.armed());
-        let _ = freshness.check(&tree.roots());
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.carry_dirs.clear();
-        open_trust(&mut freshness);
-        let _ = freshness.check(&tree.roots());
-        assert_eq!(freshness.trusted, 1, "the window was open");
-        // The restart shape: the root set moves (a pool join).
-        let _ = freshness.check(&other.roots());
-        let proven = freshness.shared.journal.lock().proven;
-        assert!(
-            freshness
-                .health_since
-                .is_some_and(|since| proven.is_none_or(|proven| proven <= since)),
-            "the restart moved the doubt boundary past the old proof — trust is zero"
-        );
-        // Neither the covering walk's ask nor the quiet one after it
-        // trusts.
-        let _ = freshness.check(&other.roots());
-        let _ = freshness.check(&other.roots());
-        assert_eq!(freshness.trusted, 1, "no ask after the restart trusted");
-        fs::remove_dir_all(&tree.base).ok();
-        fs::remove_dir_all(&other.base).ok();
-    }
-
-    /// Adversarial (fresh daemon — one proven round trip earns initial
-    /// trust): before the stream's FIRST delivery is observed, no ask
-    /// trusts — the proof does not exist. After one delivery lands on
-    /// the current stream (a cookie event the drain really recorded,
-    /// the same stamp a held barrier's cookie makes), the very next
-    /// ask serves from the journal verdict alone — no HEALTHY_FOR-style
-    /// warm-up in between — and the window it opened still serves an
-    /// edit landing between turns. Deterministic: the barrier is
-    /// elided by injection (which also means no barrier ever writes a
-    /// cookie, so the ONLY thing that can stamp the liveness proof is
-    /// the marker's real delivery), while the journal's catch of edits
-    /// and the drain's recording stay real.
-    #[test]
-    fn a_first_delivery_earns_initial_trust() {
-        let _serial = serial();
-        let tree = Tree::build("trust-first");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        freshness.journal_by_injection();
-        assert!(freshness.armed());
-        // The install's stream move and its covering walk consume the
-        // first ask; whatever in-flight dot-path noise survived is
-        // dropped so the next ask's verdict is the gate's alone.
-        let _ = freshness.check(&tree.roots());
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.carry_dirs.clear();
-        assert_eq!(freshness.trusted, 0, "nothing proved the stream yet");
-        assert!(
-            !freshness.trust_ready(),
-            "no delivery observed — the window cannot be open"
-        );
-        // The proof: a cookie-named file inside the watched tree,
-        // delivered by the real stream and recorded by the real drain.
-        let marker = tree
-            .app
-            .join(".dart_tool/dartq")
-            .join(format!("{COOKIE_PREFIX}{}-proof", std::process::id()));
-        fs::write(&marker, b"").expect("proof cookie");
-        {
-            let shared = &freshness.shared;
-            let deadline = Instant::now() + LIVE_BOUND;
-            let mut journal = shared.journal.lock();
-            while journal.proven.is_none() {
-                let timed_out = shared
-                    .delivered
-                    .wait_until(&mut journal, deadline)
-                    .timed_out();
-                assert!(
-                    !timed_out || journal.proven.is_some(),
-                    "the stream never delivered the proof cookie within {LIVE_BOUND:?}"
-                );
-            }
-        }
-        let _ = fs::remove_file(&marker);
-        // One proven round trip: the next ask trusts, with no age gate
-        // between the delivery and this ask. The wait window (seconds
-        // under load) can admit the arm's straggler redeliveries —
-        // FSEvents re-reports the watched roots as dir events with
-        // trailing slashes — so drain once more and retry past any
-        // that still race the ask; the proof itself stays valid.
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        // `proven.elapsed()` reads the REAL clock — the production
-        // staleness bound, deliberately not behind the `now` seam. Under
-        // CPU starvation the real seconds between the drain's proof
-        // stamp and this ask's trust check can exceed [`TRUST_WINDOW`]
-        // even though the proof is moments old in every causal sense.
-        // Production never hits this: every trusted serve writes its
-        // own cookie and its delivery re-stamps the proof milliseconds
-        // later — the window feeds itself. The FIRST delivery has no
-        // such follow-on round trip, so the test re-asserts the proof
-        // freshness the drain would stamp for any cookie event landing
-        // now (the delivery already happened; this only pins its age at
-        // the ask). Without this the assert raced real wall-clock under
-        // parallel cargo load.
-        let mut diff = Diff::default();
-        for _ in 0..4 {
-            freshness.shared.journal.lock().dirty.clear();
-            freshness.carry_dirs.clear();
-            freshness.shared.journal.lock().proven = Some((freshness.shared.now)());
-            diff = freshness.check(&tree.roots());
-            if freshness.trusted > 0 {
-                break;
-            }
-        }
-        assert_eq!(
-            freshness.trusted, 1,
-            "the first delivery after the arm earned initial trust"
-        );
-        assert!(diff.is_empty(), "a quiet turn diffs nothing; {diff:?}");
-        assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
-        // The window it opened still serves edits between turns — the
-        // staleness bar rides along (delivered edits never defer).
-        let file = tree.app.join("lib/a.dart");
-        fs::write(&file, "var first = 1;\n").expect("edit");
-        await_live_delivery(&freshness, &file);
-        let diff = freshness.check(&tree.roots());
-        assert_eq!(
-            diff.changed,
-            vec![file.clone()],
-            "the edit between trusted turns surfaces (trusted {})",
-            freshness.trusted
-        );
-        assert_eq!(*freshness.snapshot(), oracle(&tree), "never stale");
-        fs::remove_dir_all(&tree.base).ok();
-    }
-
-    /// Adversarial (missed bound — a bound miss the straggler proves
-    /// alive is liveness evidence, not doubt): a barrier that misses
-    /// its wait bound must NOT move the doubt boundary. The straggler
-    /// it registers holds the window shut while it pends, and the ask
-    /// after its delivery re-opens it — no streak to re-earn, however
-    /// young the boundary. The timeout arm runs for REAL (no
-    /// injection): a second watched entry whose dir the stream does
-    /// not cover forces the miss deterministically (its cookie can
-    /// never deliver, however calm the host), while the real stream
-    /// eventually delivers the genuine cookie, whose delete event then
-    /// resolves the straggler's name exactly the way a late delivery
-    /// does — and that delivery re-stamps the liveness proof on the
-    /// far side of the UNMOVED boundary. Initial engagement is opened
-    /// by the standard hand hook (`open_trust`); the miss, the pin and
-    /// the re-opening are the mechanism under test.
-    #[test]
-    fn a_missed_bound_then_delivery_reopens_trust() {
-        let _serial = serial();
-        let tree = Tree::build("trust-miss");
-        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
-        generous_wait(&mut freshness);
-        assert!(freshness.armed());
-        // Settle the install's restart and its noise; under a loaded
-        // host the settle barriers may miss and leave stragglers — the
-        // hand hook clears that bookkeeping (its expiry is not the
-        // mechanism under test here).
-        let _ = freshness.check(&tree.roots());
-        std::thread::sleep(Duration::from_millis(600));
-        let _ = freshness.check(&tree.roots());
-        freshness.shared.journal.lock().dirty.clear();
-        freshness.carry_dirs.clear();
-        open_trust(&mut freshness);
-        let _ = freshness.check(&tree.roots());
-        assert_eq!(freshness.trusted, 1, "the window was open");
-        let trusted_before = freshness.trusted;
-        let boundary = freshness.health_since;
-        // The forced miss: a watched entry outside every streamed dir —
-        // its cookie file writes fine but never delivers, so the
-        // barrier cannot hold however calm the host is.
-        let outside = tree.base.join("outside");
-        fs::create_dir_all(&outside).expect("outside dir");
-        freshness.shared.watched.lock().push(Watch {
-            cookie_dir: outside.clone(),
-            dir: outside.clone(),
-            root: false,
-        });
-        let missed = freshness.sync();
-        freshness.shared.watched.lock().pop();
-        assert_eq!(
-            missed,
-            Sync::Timeout,
-            "the uncovered cookie missed the bound"
-        );
-        assert_eq!(
-            freshness.health_since, boundary,
-            "the missed bound did not move the doubt boundary"
-        );
-        assert_eq!(freshness.timeouts, 0, "a miss is not a strike");
-        // The pending straggler holds the window shut...
-        assert!(
-            !freshness.trust_ready(),
-            "the straggler under evaluation closes it"
-        );
-        // ...and its delivery — the real cookie's delete event
-        // resolving the shared name — re-opens it. Wait for the
-        // resolution, then poll the GATE itself (a check with the
-        // gate still shut would run a real barrier and register a
-        // fresh straggler, wedging the loop on a loaded host); stray
-        // redeliveries the wait admitted are drained each poll.
-        let names: Vec<String> = freshness
-            .late
-            .iter()
-            .map(|(name, _)| name.clone())
-            .collect();
-        assert_eq!(names.len(), 1, "one straggler pends; {names:?}");
-        {
-            let shared = &freshness.shared;
-            let deadline = Instant::now() + LIVE_BOUND;
-            let mut journal = shared.journal.lock();
-            while names.iter().any(|name| journal.late.contains(name)) {
-                let timed_out = shared
-                    .delivered
-                    .wait_until(&mut journal, deadline)
-                    .timed_out();
-                assert!(
-                    !timed_out,
-                    "the straggler never resolved within {LIVE_BOUND:?}"
-                );
-            }
-        }
-        let deadline = Instant::now() + LIVE_BOUND;
-        while !{
-            freshness.sweep_late();
-            freshness.shared.journal.lock().dirty.clear();
-            freshness.carry_dirs.clear();
-            freshness.trust_ready()
-        } {
-            assert!(
-                Instant::now() < deadline,
-                "the window never re-opened after the straggler's delivery"
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let diff = freshness.check(&tree.roots());
-        assert!(
-            freshness.trusted > trusted_before,
-            "the ask after the straggler's delivery re-opened the window"
-        );
-        assert!(diff.is_empty(), "a quiet turn diffs nothing; {diff:?}");
-        assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
         fs::remove_dir_all(&tree.base).ok();
     }
 
@@ -4340,8 +3708,9 @@ mod tests {
         fs::write(&file, "var racing = 1;\n").expect("race write");
         freshness.inject_dirty(std::slice::from_ref(&file));
         let previous = freshness.snapshot.clone();
+        let fresh = Snapshot::take(&tree.roots(), None, &tree.sdk);
         assert_eq!(
-            freshness.verify_at_sync(&previous),
+            freshness.verify_at_sync(&previous, fresh),
             None,
             "an event in flight voids the comparison"
         );
@@ -4494,15 +3863,13 @@ mod tests {
         fs::remove_dir_all(&tree.base).ok();
     }
 
-    /// Per-request freshness cost, walk path vs cookie path vs trusted
-    /// path, median of `rounds` — run by hand against a real tree:
+    /// Per-request freshness cost, walk path vs cookie path, median of
+    /// `rounds` — run by hand against a real tree:
     /// `DQ_FRESH_BENCH=/path/to/root[,rounds] cargo test -p
     /// dartq-analyzer-host --lib bench_freshness -- --ignored
     /// --nocapture`. The walk leg forces `walk_check` per round
     /// (abandoned), the cookie leg runs the armed journal path with no
-    /// changes and then with a one-file edit between rounds, and the
-    /// trusted leg opens the health trust window and measures quiet
-    /// turns on it.
+    /// changes and then with a one-file edit between rounds.
     #[test]
     #[ignore = "manual benchmark — needs a corpus path in DQ_FRESH_BENCH"]
     fn bench_freshness() {
@@ -4565,36 +3932,14 @@ mod tests {
                 edit.push(start.elapsed().as_micros());
             }
         }
-        // The trusted leg: the health window open — the liveness proof
-        // stamped a beat past the last doubt boundary, the straggler
-        // bookkeeping of a saturated host cleared (see `open_trust`) —
-        // quiet turns serve from the verdict alone.
-        let mut trusted = Vec::new();
-        {
-            let mut freshness = Freshness::new(&roots, None, &roots[0]);
-            assert!(freshness.armed(), "the corpus root must be watchable");
-            let _ = freshness.check(&roots);
-            open_trust(&mut freshness);
-            for _ in 0..rounds {
-                let start = Instant::now();
-                let _ = freshness.check(&roots);
-                trusted.push(start.elapsed().as_micros());
-            }
-            assert_eq!(
-                freshness.trusted, rounds,
-                "the leg measured the trusted path"
-            );
-        }
         eprintln!(
             "bench {} ({} dart files, {rounds} rounds, µs median):\n  \
-             walk         {}\n  cookie idle  {}\n  cookie edit  {}\n  \
-             trusted idle {}",
+             walk         {}\n  cookie idle  {}\n  cookie edit  {}",
             roots[0].display(),
             dart.len(),
             median(walk),
             median(idle),
             median(edit),
-            median(trusted),
         );
     }
 }
