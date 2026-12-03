@@ -9,6 +9,11 @@
 //!   directory per generation, evicted whole.
 //! * `content` — the engine's L3 content store ([`dartq_engine::store`]):
 //!   source blobs sharded by digest.
+//! * `plugin-host` — the official analyze path's plugin sidecar hosts
+//!   (`dartq_analyzer_host::sidecar`, unix): one AOT host per plugin set
+//!   and resolution, each with its byte store, collected least recently
+//!   used first down to the sidecar's own cap — the one its daemons
+//!   enforce — and never while a host runs.
 //!
 //! The session registry shares the cache root but holds runtime state, so
 //! it is an informational row only: outside every total, never touched.
@@ -70,6 +75,29 @@ pub struct CacheConfig {
     pub snapshot: SnapshotConfig,
     /// The content store; `None` with no home directory to root it in.
     pub content: Option<StoreConfig>,
+    /// The plugin sidecar's hosts; `None` where the sidecar does not run.
+    pub plugin_host: Option<PluginHostConfig>,
+}
+
+/// Where the plugin sidecar's hosts live and the byte cap `gc` enforces.
+#[derive(Debug, Clone)]
+pub struct PluginHostConfig {
+    pub root: PathBuf,
+    pub cap_bytes: u64,
+}
+
+#[cfg(unix)]
+fn plugin_host_config() -> Option<PluginHostConfig> {
+    use dartq_analyzer_host::sidecar;
+    Some(PluginHostConfig {
+        root: sidecar::cache_dir(),
+        cap_bytes: sidecar::DEFAULT_CAP,
+    })
+}
+
+#[cfg(not(unix))]
+fn plugin_host_config() -> Option<PluginHostConfig> {
+    None
 }
 
 impl CacheConfig {
@@ -111,6 +139,7 @@ impl CacheConfig {
                 root,
                 size_limit: limit.unwrap_or(DEFAULT_SIZE_LIMIT),
             }),
+            plugin_host: plugin_host_config(),
         })
     }
 }
@@ -170,6 +199,15 @@ pub enum StatsRow {
         entries: u64,
         bytes: u64,
     },
+    /// The plugin sidecar's hosts: `entries` are built hosts, `bytes`
+    /// everything under the root (byte stores included).
+    #[serde(rename = "plugin-host")]
+    PluginHost {
+        root: PathBuf,
+        cap_bytes: u64,
+        entries: u64,
+        bytes: u64,
+    },
     /// The session registry, for the record: `cache` is always `false`.
     Sessions {
         root: PathBuf,
@@ -193,7 +231,9 @@ impl StatsRow {
         match self {
             Self::Bcache { stats, .. } => (stats.entries, stats.blob_bytes),
             Self::Snapshot { stats, .. } => (stats.entries, stats.bytes),
-            Self::Content { entries, bytes, .. } => (*entries, *bytes),
+            Self::Content { entries, bytes, .. } | Self::PluginHost { entries, bytes, .. } => {
+                (*entries, *bytes)
+            }
             Self::Sessions { .. } | Self::Total { .. } | Self::Failed { .. } => (0, 0),
         }
     }
@@ -236,6 +276,14 @@ pub enum GcRow {
         /// already part of `bytes_freed`.
         tmp_bytes_freed: u64,
     },
+    /// The plugin sidecar hosts' LRU pass down to their cap.
+    #[serde(rename = "plugin-host")]
+    PluginHost {
+        root: PathBuf,
+        entries_before: u64,
+        entries_evicted: u64,
+        bytes_freed: u64,
+    },
     /// The sum over the faces that answered.
     Total { bytes_freed: u64, failed: u64 },
     /// A face that could not answer.
@@ -249,7 +297,9 @@ impl GcRow {
         match self {
             Self::Bcache { report, .. } => report.bytes_freed,
             Self::Snapshot { report, .. } => report.bytes_freed,
-            Self::Content { bytes_freed, .. } => *bytes_freed,
+            Self::Content { bytes_freed, .. } | Self::PluginHost { bytes_freed, .. } => {
+                *bytes_freed
+            }
             Self::Total { .. } | Self::Failed { .. } => 0,
         }
     }
@@ -260,19 +310,23 @@ impl GcRow {
 pub fn stats(config: &CacheConfig) -> CacheReport<StatsRow> {
     let content = config.content.as_ref();
     let mut failed = 0;
-    let mut rows: Vec<StatsRow> = [
+    let mut faces = vec![
         ("bcache", bcache_row(&config.bcache)),
         ("snapshot", snapshot_row(&config.snapshot)),
         ("content", content_row(content)),
-    ]
-    .into_iter()
-    .map(|(face, row)| {
-        row.unwrap_or_else(|error| {
-            failed += 1;
-            StatsRow::Failed { face, error }
+    ];
+    if let Some(hosts) = &config.plugin_host {
+        faces.push(("plugin-host", Ok(plugin_host_row(hosts))));
+    }
+    let mut rows: Vec<StatsRow> = faces
+        .into_iter()
+        .map(|(face, row)| {
+            row.unwrap_or_else(|error| {
+                failed += 1;
+                StatsRow::Failed { face, error }
+            })
         })
-    })
-    .collect();
+        .collect();
     let (entries, bytes) = rows
         .iter()
         .map(StatsRow::usage)
@@ -291,19 +345,23 @@ pub fn stats(config: &CacheConfig) -> CacheReport<StatsRow> {
 /// `dartq cache gc`: every store's own eviction pass, then the total.
 pub fn gc(config: &CacheConfig) -> CacheReport<GcRow> {
     let mut failed = 0;
-    let mut rows: Vec<GcRow> = [
+    let mut faces = vec![
         ("bcache", bcache_gc_row(&config.bcache)),
         ("snapshot", snapshot_gc_row(&config.snapshot)),
         ("content", content_gc_row(config.content.as_ref())),
-    ]
-    .into_iter()
-    .map(|(face, row)| {
-        row.unwrap_or_else(|error| {
-            failed += 1;
-            GcRow::Failed { face, error }
+    ];
+    if let Some(hosts) = &config.plugin_host {
+        faces.push(("plugin-host", Ok(plugin_host_gc_row(hosts))));
+    }
+    let mut rows: Vec<GcRow> = faces
+        .into_iter()
+        .map(|(face, row)| {
+            row.unwrap_or_else(|error| {
+                failed += 1;
+                GcRow::Failed { face, error }
+            })
         })
-    })
-    .collect();
+        .collect();
     let bytes_freed: u64 = rows.iter().map(GcRow::bytes_freed).sum();
     rows.push(GcRow::Total {
         bytes_freed,
@@ -419,6 +477,38 @@ fn content_usage(dir: &Path) -> (u64, u64) {
     (entries, bytes)
 }
 
+#[cfg(unix)]
+fn plugin_host_row(config: &PluginHostConfig) -> StatsRow {
+    let (entries, bytes) = dartq_analyzer_host::sidecar::cache_usage(&config.root);
+    StatsRow::PluginHost {
+        root: config.root.clone(),
+        cap_bytes: config.cap_bytes,
+        entries,
+        bytes,
+    }
+}
+
+#[cfg(unix)]
+fn plugin_host_gc_row(config: &PluginHostConfig) -> GcRow {
+    let report = dartq_analyzer_host::sidecar::cache_gc(&config.root, config.cap_bytes);
+    GcRow::PluginHost {
+        root: config.root.clone(),
+        entries_before: report.entries_before,
+        entries_evicted: report.entries_evicted,
+        bytes_freed: report.bytes_freed,
+    }
+}
+
+#[cfg(not(unix))]
+fn plugin_host_row(_: &PluginHostConfig) -> StatsRow {
+    unreachable!("no plugin host config off unix")
+}
+
+#[cfg(not(unix))]
+fn plugin_host_gc_row(_: &PluginHostConfig) -> GcRow {
+    unreachable!("no plugin host config off unix")
+}
+
 /// The registry's records on disk, live or dead: a count of file names, so
 /// nothing is opened and nothing swept.
 fn sessions_row(cache_root: &Path) -> StatsRow {
@@ -501,7 +591,31 @@ mod tests {
                 root: root.to_path_buf(),
                 size_limit: DEFAULT_SIZE_LIMIT,
             }),
+            plugin_host: Some(PluginHostConfig {
+                root: root.join("plugin-host"),
+                cap_bytes: 1 << 30,
+            }),
         }
+    }
+
+    /// One built plugin host holding `bytes` of byte store, last used
+    /// `age_secs` ago.
+    fn plant_plugin_host(config: &CacheConfig, id: &str, bytes: usize, age_secs: i64) {
+        let dir = config
+            .plugin_host
+            .as_ref()
+            .expect("plugin host")
+            .root
+            .join(id);
+        fs::create_dir_all(dir.join("byte-store")).expect("host dir");
+        fs::write(dir.join("byte-store").join("blob"), vec![0; bytes]).expect("blob");
+        fs::write(dir.join("used"), b"").expect("used");
+        let now = FileTime::now().unix_seconds();
+        set_file_mtime(
+            dir.join("used"),
+            FileTime::from_unix_time(now - age_secs, 0),
+        )
+        .expect("age host");
     }
 
     /// One blob no manifest references, aged past the store's in-flight
@@ -575,12 +689,14 @@ mod tests {
         plant_orphan_blob(&config, b"12345");
         save_generation(&config, 1, 2);
         put_contents(&config, &[b"aaa", b"bbbb"]);
+        plant_plugin_host(&config, "k-1", 6, 0);
 
         let report = stats(&config);
 
         assert_eq!(report.failed, 0);
-        let [bcache, snapshot, content, sessions, total] = report.rows.as_slice() else {
-            panic!("five rows: {:?}", report.rows);
+        let [bcache, snapshot, content, plugin_host, sessions, total] = report.rows.as_slice()
+        else {
+            panic!("six rows: {:?}", report.rows);
         };
         assert_eq!(
             bcache,
@@ -616,6 +732,16 @@ mod tests {
             "the books beside the shards are not blobs"
         );
         assert_eq!(
+            plugin_host,
+            &StatsRow::PluginHost {
+                root: scratch.0.join("plugin-host"),
+                cap_bytes: 1 << 30,
+                entries: 1,
+                bytes: 6,
+            },
+            "a host's byte store counts"
+        );
+        assert_eq!(
             sessions,
             &StatsRow::Sessions {
                 root: scratch.0.join("sessions"),
@@ -626,8 +752,8 @@ mod tests {
         assert_eq!(
             total,
             &StatsRow::Total {
-                entries: 4,
-                bytes: 5 + stats.bytes + 7,
+                entries: 5,
+                bytes: 5 + stats.bytes + 7 + 6,
                 failed: 0,
             }
         );
@@ -735,13 +861,27 @@ mod tests {
         put_contents(&config, &[&[b'a'; 100], &[b'b'; 100], &[b'c'; 100]]);
         config.snapshot.capacity_bytes = 1;
         config.content.as_mut().expect("content").size_limit = 150;
+        plant_plugin_host(&config, "old-1", 100, 3600);
+        plant_plugin_host(&config, "new-1", 100, 0);
+        config.plugin_host.as_mut().expect("plugin host").cap_bytes = 150;
 
         let report = gc(&config);
 
         assert_eq!(report.failed, 0);
-        let [bcache, snapshot, content, total] = report.rows.as_slice() else {
-            panic!("four rows: {:?}", report.rows);
+        let [bcache, snapshot, content, plugin_host, total] = report.rows.as_slice() else {
+            panic!("five rows: {:?}", report.rows);
         };
+        assert_eq!(
+            plugin_host,
+            &GcRow::PluginHost {
+                root: scratch.0.join("plugin-host"),
+                entries_before: 2,
+                entries_evicted: 1,
+                bytes_freed: 100,
+            },
+            "the least recently used host goes"
+        );
+        assert!(scratch.0.join("plugin-host/new-1").is_dir());
         assert_eq!(
             bcache,
             &GcRow::Bcache {
@@ -779,7 +919,7 @@ mod tests {
         assert_eq!(
             total,
             &GcRow::Total {
-                bytes_freed: 5 + evicted.bytes_freed + 200,
+                bytes_freed: 5 + evicted.bytes_freed + 200 + 100,
                 failed: 0,
             }
         );

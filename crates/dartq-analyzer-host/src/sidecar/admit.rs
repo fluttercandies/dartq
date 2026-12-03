@@ -64,12 +64,13 @@ pub(crate) enum Source {
 /// serve.
 pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
     let mut found = roots.iter().map(|root| nearest_options(root));
-    let Some(options) = found.next().flatten() else {
-        return Ok(None);
-    };
-    if found.any(|other| other.as_ref() != Some(&options)) {
+    let first = found.next().flatten();
+    if found.any(|other| other != first) {
         return Err("the analysis roots sit under different options files".into());
     }
+    let Some(options) = first else {
+        return Ok(None);
+    };
     let text = std::fs::read_to_string(&options)
         .map_err(|error| format!("{}: {error}", options.display()))?;
     let map = parse(&text, &options)?;
@@ -587,6 +588,14 @@ mod tests {
                     ),
                 ],
                 vec!["pkg"],
+            ),
+            (
+                "first root without options",
+                vec![
+                    ("a/lib/x.dart", String::new()),
+                    ("b/analysis_options.yaml", PLUGINS.into()),
+                ],
+                vec!["a", "b"],
             ),
             (
                 "split roots",

@@ -998,7 +998,7 @@ fn entry_of(path: PathBuf, metadata: &fs::Metadata) -> Entry {
 
 /// The pub cache root: `$PUB_CACHE`, else `~/.pub-cache` (unix) or
 /// `%LOCALAPPDATA%\Pub\Cache` (Windows).
-fn pub_cache() -> Option<PathBuf> {
+pub(crate) fn pub_cache() -> Option<PathBuf> {
     if let Some(cache) = std::env::var_os("PUB_CACHE").filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(cache));
     }

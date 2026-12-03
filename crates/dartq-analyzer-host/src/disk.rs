@@ -14,6 +14,10 @@
 //!   deleted under a live server is a cache miss, as when the server's own
 //!   evictor deletes it.
 //!
+//! The same pass collects the plugin sidecar's hosts
+//! (`<cache>/dartq/plugin-host`, [`crate::sidecar`]) down to their cap,
+//! least recently used first.
+//!
 //! Passes run on a daemon's background thread, machine-wide single-flight
 //! (`caches/.budget.lock`, `.budget.stamp`): after a daemon start and
 //! after an answered analysis at most once per [`BUDGET_SPACING`], and at
@@ -190,6 +194,15 @@ fn budget(root: &Path, own: &Path, pass: Pass, probe: Probe) {
     // The sweep may have freed space: the pass works from a fresh figure.
     let free = probe(&caches).map(|space| space.free);
     enforce(&caches, &live_caches(root), free, limits);
+    // The plugin hosts beside the analyzer caches: their artifacts and
+    // byte stores under their own cap, a host in use never deleted.
+    if let Some(dartq) = root.parent() {
+        crate::sidecar::build::gc(
+            &dartq.join("plugin-host"),
+            crate::sidecar::DEFAULT_CAP,
+            None,
+        );
+    }
 }
 
 /// The caches live daemons serve: a daemon whose pid lives, or one being

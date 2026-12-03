@@ -2,9 +2,10 @@
 # (M1): over a workspace whose root options configure a local path
 # plugin, `dartq analyze` (main server under the options overlay, the
 # plugin in the dartq-hosted PluginServer) reports the diagnostic set
-# `dart analyze` reports — cold, after an edit, after a file is added and
-# after one is deleted — and the switch's off arm reports it too, through
-# the main server's own plugin.
+# `dart analyze` reports — cold, after an edit, after a file is added,
+# after one is deleted and after the plugin's own source changed (the
+# host rebuilds under its new key) — and the switch's off arm reports it
+# too, through the main server's own plugin.
 #
 # Needs the real Dart SDK on a verified line (3.12.x) and
 # analysis_server_plugin 0.3.14 in the pub cache (`dart pub get --offline`
@@ -42,7 +43,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, off, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, plugin edit, off, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -167,9 +168,25 @@ var fooC = 3;
   dq sc-del "${env_dart[@]}"
   sidecar_same sc-oracle-del sc-del "delete: the same set"
 
+  # A plugin source edit: the live host's key moves, so it is rebuilt and
+  # re-runs the whole analysis (its rule's message changes) while the
+  # main server keeps serving.
+  perl -pi -e 's/Do not name a variable foo\./Never name a variable foo./' \
+    "$ws/tools/probe_lints/lib/main.dart"
+  oracle sc-oracle-plugin
+  dq sc-plugin "${env_dart[@]}"
+  sidecar_same sc-oracle-plugin sc-plugin "plugin source edit: the same set"
+  assert_contains "$(cat "$EVIDENCE/sc-plugin.out")" "Never name a variable foo" \
+    "the rebuilt host reports the edited rule"
+
+  # The hosts are a cache face of their own.
+  "$DARTQ" cache stats >"$EVIDENCE/sc-cache.out" 2>&1
+  assert_contains "$(cat "$EVIDENCE/sc-cache.out")" '"face":"plugin-host"' \
+    "cache stats counts the plugin hosts"
+
   dq sc-off "${env_dart[@]}" DARTQ_PLUGIN_SIDECAR=0
   assert_contains "$(err_of sc-off)" "plugin sidecar off" "the off switch says so"
-  sidecar_same sc-oracle-del sc-off "off: the main server's plugins, the same set"
+  sidecar_same sc-oracle-plugin sc-off "off: the main server's plugins, the same set"
 
   # A plugin that does not build: the host build fails (its marker spares
   # the next run the attempt), the server runs its own plugins, and the

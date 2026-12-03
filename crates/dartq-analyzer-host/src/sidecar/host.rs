@@ -15,10 +15,41 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::build::Failure;
 use crate::report::Row;
 
-/// The most one request may take — the main server's own bound.
-const REQUEST_TIMEOUT: Duration = Duration::from_hours(1);
+/// The bounds of the host's work, each scaled to what it carries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// `plugin.versionCheck`: a handshake, no analysis.
+    pub handshake: Duration,
+    /// `analysis.setContextRoots`: the roots' whole first analysis.
+    pub analysis: Duration,
+    /// An incremental request's base, plus `per_file` for each file it
+    /// names — never more than a first analysis.
+    pub incremental: Duration,
+    pub per_file: Duration,
+    /// How long a start waits for a host build in flight before the
+    /// main server runs the plugins (the build lands in the background).
+    pub build: Duration,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Self = Self {
+        handshake: Duration::from_secs(30),
+        analysis: Duration::from_mins(10),
+        incremental: Duration::from_mins(1),
+        per_file: Duration::from_secs(1),
+        build: Duration::from_mins(5),
+    };
+
+    /// The bound of an incremental request naming `files` files.
+    pub(crate) fn incremental(&self, files: usize) -> Duration {
+        let files = u32::try_from(files).unwrap_or(u32::MAX);
+        (self.incremental + self.per_file.saturating_mul(files)).min(self.analysis)
+    }
+}
+
 /// How long `plugin.shutdown` may take before the child is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// The stderr tail kept for a crash's reason.
@@ -33,7 +64,7 @@ struct State {
     responses: FxHashMap<u64, Result<(), String>>,
     /// A crash, an unreadable push, or a `plugin.error`: the host's
     /// answers are no longer the oracle's.
-    fault: Option<String>,
+    fault: Option<Failure>,
     stderr: String,
 }
 
@@ -51,6 +82,7 @@ pub(crate) struct Host {
     /// The paths that carry a content overlay — a vanished one must drop
     /// its overlay, or the host keeps analyzing the pushed bytes.
     overlaid: FxHashSet<PathBuf>,
+    limits: Limits,
     peak: u64,
 }
 
@@ -58,26 +90,33 @@ impl Host {
     /// Spawns `exe` with its byte store at `byte_store`, then runs the
     /// handshake and the first analysis over `roots`: `plugin.versionCheck`
     /// and `analysis.setContextRoots` (one context root per included root,
-    /// the context root's options file named). Returns once that analysis
-    /// answered.
+    /// the context root's options file named), each under its bound in
+    /// `limits`. `spawned` learns the child's pid first — the caller's
+    /// handle to kill a host that outlives its bounds. Returns once that
+    /// analysis answered.
     pub(crate) fn start(
         exe: &Path,
         byte_store: &Path,
         sdk_root: &Path,
         roots: &[PathBuf],
         options: &Path,
-    ) -> Result<Self, String> {
+        limits: Limits,
+        spawned: impl FnOnce(u32),
+    ) -> Result<Self, Failure> {
         // The file store writes its temp files straight into the
         // directory, which it never creates itself.
         std::fs::create_dir_all(byte_store)
-            .map_err(|error| format!("{}: {error}", byte_store.display()))?;
+            .map_err(|error| Failure::Transient(format!("{}: {error}", byte_store.display())))?;
         let mut child = Command::new(exe)
             .env(super::build::BYTE_STORE_ENV, byte_store)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("cannot start the plugin host: {error}"))?;
+            .map_err(|error| {
+                Failure::Transient(format!("cannot start the plugin host: {error}"))
+            })?;
+        spawned(child.id());
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -92,6 +131,7 @@ impl Host {
             shared,
             next_id: 0,
             overlaid: FxHashSet::default(),
+            limits,
             peak: 0,
         };
         host.call(
@@ -101,6 +141,7 @@ impl Host {
                 "sdkPath": sdk_root.display().to_string(),
                 "version": "1.0.0",
             }),
+            limits.handshake,
         )?;
         let roots: Vec<Value> = roots
             .iter()
@@ -112,7 +153,11 @@ impl Host {
                 })
             })
             .collect();
-        host.call("analysis.setContextRoots", json!({ "roots": roots }))?;
+        host.call(
+            "analysis.setContextRoots",
+            json!({ "roots": roots }),
+            limits.analysis,
+        )?;
         Ok(host)
     }
 
@@ -120,7 +165,7 @@ impl Host {
     /// bytes (`None` is a file that could not be read back: its overlay
     /// drops and the host reads the disk) — and waits for the
     /// re-analysis.
-    pub(crate) fn update(&mut self, overlays: &[(PathBuf, Option<String>)]) -> Result<(), String> {
+    pub(crate) fn update(&mut self, overlays: &[(PathBuf, Option<String>)]) -> Result<(), Failure> {
         if overlays.is_empty() {
             return Ok(());
         }
@@ -140,7 +185,8 @@ impl Host {
                 (path.display().to_string(), overlay)
             })
             .collect();
-        self.call("analysis.updateContent", json!({ "files": files }))
+        let bound = self.limits.incremental(overlays.len());
+        self.call("analysis.updateContent", json!({ "files": files }), bound)
     }
 
     /// Hands the host Dart files that appeared or vanished. An appeared
@@ -149,7 +195,7 @@ impl Host {
     /// already referenced its path (a generated part, an import that was
     /// unresolved). A vanished file drops its overlay first, then its
     /// rows once the host answered.
-    pub(crate) fn moved(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+    pub(crate) fn moved(&mut self, paths: &[PathBuf]) -> Result<(), Failure> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -171,7 +217,12 @@ impl Host {
             .map(|path| (path.clone(), None))
             .collect();
         self.update(&stale)?;
-        self.call("analysis.handleWatchEvents", json!({ "events": events }))?;
+        let bound = self.limits.incremental(paths.len());
+        self.call(
+            "analysis.handleWatchEvents",
+            json!({ "events": events }),
+            bound,
+        )?;
         let mut state = self.shared.state.lock();
         for file in removed {
             let file: Arc<str> = file.into();
@@ -227,11 +278,13 @@ impl Host {
     }
 
     fn kill(&mut self) {
-        let _ = self.child.kill();
+        if matches!(self.child.try_wait(), Ok(None)) {
+            dartq_toolchain::proc::kill_tree(self.child.id());
+        }
         let _ = self.child.wait();
     }
 
-    fn send(&mut self, method: &str, params: Value) -> Result<u64, String> {
+    fn send(&mut self, method: &str, params: Value) -> Result<u64, Failure> {
         self.next_id += 1;
         let id = self.next_id;
         let mut request = json!({"id": id.to_string(), "method": method});
@@ -243,20 +296,26 @@ impl Host {
         self.stdin
             .write_all(&line)
             .and_then(|()| self.stdin.flush())
-            .map_err(|error| format!("the plugin host stopped reading: {error}"))?;
+            .map_err(|error| {
+                Failure::Transient(format!("the plugin host stopped reading: {error}"))
+            })?;
         Ok(id)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<(), String> {
+    /// Sends one request and waits up to `bound` for its response. A
+    /// request error is the plugin's own failure; a host that never
+    /// answers is killed with its tree by the caller's drop.
+    fn call(&mut self, method: &str, params: Value, bound: Duration) -> Result<(), Failure> {
         let id = self.send(method, params)?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let deadline = Instant::now() + bound;
         let mut state = self.shared.state.lock();
         let answer = loop {
             if let Some(fault) = &state.fault {
                 break Err(fault.clone());
             }
             if let Some(response) = state.responses.remove(&id) {
-                break response.map_err(|error| format!("{method} failed: {error}"));
+                break response
+                    .map_err(|error| Failure::Fixed(format!("{method} failed: {error}")));
             }
             if self
                 .shared
@@ -264,7 +323,10 @@ impl Host {
                 .wait_until(&mut state, deadline)
                 .timed_out()
             {
-                break Err(format!("{method}: the plugin host never answered"));
+                break Err(Failure::Transient(format!(
+                    "{method}: the plugin host did not answer within {} s",
+                    bound.as_secs()
+                )));
             }
         };
         drop(state);
@@ -275,9 +337,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            self.kill();
-        }
+        self.kill();
     }
 }
 
@@ -312,11 +372,11 @@ fn read_messages(stdout: impl Read, shared: &Shared) {
     let mut state = shared.state.lock();
     if state.fault.is_none() {
         let tail = state.stderr.trim().to_owned();
-        state.fault = Some(if tail.is_empty() {
+        state.fault = Some(Failure::Transient(if tail.is_empty() {
             "the plugin host exited".into()
         } else {
             format!("the plugin host exited: {tail}")
-        });
+        }));
     }
     drop(state);
     shared.changed.notify_all();
@@ -363,7 +423,9 @@ fn apply(state: &mut State, message: Message<'_>) {
                         Some(Err(error)) => error.to_string(),
                         _ => "no params".into(),
                     };
-                    state.fault = Some(format!("unreadable plugin analysis.errors: {error}"));
+                    state.fault = Some(Failure::Fixed(format!(
+                        "unreadable plugin analysis.errors: {error}"
+                    )));
                 }
             }
         }
@@ -373,7 +435,7 @@ fn apply(state: &mut State, message: Message<'_>) {
                 .and_then(|raw| serde_json::from_str(raw.get()).ok())
                 .unwrap_or_default();
             let text = params["message"].as_str().unwrap_or_default();
-            state.fault = Some(format!("plugin.error: {text}"));
+            state.fault = Some(Failure::Fixed(format!("plugin.error: {text}")));
         }
         Some(_) => {}
         None => {
@@ -422,6 +484,9 @@ mod tests {
             &mut state,
             r#"{"event":"plugin.error","params":{"isFatal":false,"message":"bad rule","stackTrace":""}}"#,
         );
-        assert_eq!(state.fault.as_deref(), Some("plugin.error: bad rule"));
+        assert_eq!(
+            state.fault,
+            Some(Failure::Fixed("plugin.error: bad rule".into()))
+        );
     }
 }

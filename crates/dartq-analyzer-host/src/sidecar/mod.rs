@@ -11,29 +11,70 @@
 //! file byte store, and stays up across file additions and deletions
 //! (watch events) where the main server restarts.
 //!
-//! Correctness is the admission's ([`admit`]): only the proven options
-//! shape runs here, and every refusal, build failure or host fault runs
-//! the main server with its plugins — `dart analyze`'s own path — with
-//! the reason on the `--stats` line.
+//! Correctness is the admission's ([`admit`]) and the host key's: only
+//! the proven options shape runs here, a host only ever serves the
+//! plugin sources it was built from (every request re-stats them,
+//! [`Sidecar::refresh`]), and every refusal, build failure, timeout or
+//! host fault runs the main server with its plugins — `dart analyze`'s
+//! own path — with the reason on the `--stats` line.
+//!
+//! Host work runs on its own thread ([`Job`]) under bounds scaled to the
+//! work ([`Limits`]): a request never waits on a build or a host past
+//! them — the host's process tree is killed, a build in flight lands in
+//! the background for a later start.
 
 pub(crate) mod admit;
 pub(crate) mod build;
 mod host;
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
 
 use self::admit::Plan;
-use self::host::Host;
+use self::build::{Failure, Inputs};
+use self::host::{Host, Limits};
 use crate::server::Server;
 use crate::snapshot::Diff;
 use crate::support::Sdk;
 
+pub use self::build::{DEFAULT_CAP, GcReport};
+
 /// The switch's environment variable (`0` off, `1` on), read by the
 /// client and carried in the spec.
 pub const ENV: &str = "DARTQ_PLUGIN_SIDECAR";
+
+/// How long a transient fault (a timeout, a crash, a build still
+/// running) keeps its key on the main server's plugins.
+const RETRY_AFTER: Duration = Duration::from_mins(10);
+/// What a job's backstop adds to the host's own request bounds: the
+/// spawn, the stdio hand-offs.
+const SLACK: Duration = Duration::from_secs(5);
+
+/// The plugin-host cache directory, `<cache>/dartq/plugin-host`.
+#[must_use]
+pub fn cache_dir() -> PathBuf {
+    build::hosts_root()
+}
+
+/// The plugin-host cache under `root`: `(artifacts, bytes)`, byte stores
+/// included. Read-only.
+#[must_use]
+pub fn cache_usage(root: &Path) -> (u64, u64) {
+    build::usage(root)
+}
+
+/// One collection of the plugin-host cache under `root` down to `cap`
+/// bytes, least recently used first; a host in use is never deleted.
+pub fn cache_gc(root: &Path, cap: u64) -> GcReport {
+    build::gc(root, cap, None)
+}
 
 /// The main server's overlay for an admitted workspace: the options file
 /// with its `plugins:` section blanked.
@@ -50,48 +91,188 @@ enum Decision {
     /// The main server runs the plugins itself, for this reason.
     Main(String),
     /// The sidecar runs them under the host of `key`.
-    Host { plan: Plan, key: String },
+    Host {
+        plan: Plan,
+        key: String,
+        inputs: Inputs,
+    },
 }
 
 /// A running host and the facts it was started for — a later start may
 /// reuse it only over the same key, roots and options file.
 struct Live {
     key: String,
+    /// The artifact the host runs: `<key>-<lock>`.
+    id: String,
     roots: Vec<PathBuf>,
     options: PathBuf,
     host: Host,
+    /// The artifact's in-use lock, released after the host is gone.
+    _lock: File,
+}
+
+/// What the current main server's overlay serves: the plan, the host
+/// key, the inputs that key was computed from, and the host's roots.
+struct Serving {
+    plan: Plan,
+    key: String,
+    inputs: Inputs,
+    roots: Vec<PathBuf>,
+}
+
+/// Host work in flight on its own thread: a build and first analysis
+/// (`fresh`), or an incremental hand-off to a live host.
+struct Job {
+    done: mpsc::Receiver<Result<Live, Failure>>,
+    control: Arc<Control>,
+    /// A fresh host's rows replace every plugin row the server holds.
+    fresh: bool,
+    /// When the wait for a build gives up (the build keeps running).
+    build_until: Instant,
+    /// The host phase's backstop, from the host's spawn.
+    host_limit: Duration,
+}
+
+/// The waiter's handle on a job: cancel it, and kill its host.
+#[derive(Default)]
+struct Control {
+    cancelled: AtomicBool,
+    /// The host child's pid and spawn time, once spawned.
+    host: Mutex<Option<(u32, Instant)>>,
+}
+
+impl Control {
+    /// Records the spawned host — or kills it at once when the job was
+    /// cancelled first.
+    fn spawned(&self, pid: u32) {
+        let mut host = self.host.lock();
+        if self.cancelled.load(Ordering::Acquire) {
+            dartq_toolchain::proc::kill_tree(pid);
+        } else {
+            *host = Some((pid, Instant::now()));
+        }
+    }
+
+    fn cancel(&self) {
+        let host = self.host.lock();
+        self.cancelled.store(true, Ordering::Release);
+        if let Some((pid, _)) = *host {
+            dartq_toolchain::proc::kill_tree(pid);
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl Job {
+    /// Runs `work` on its own thread.
+    fn spawn(
+        fresh: bool,
+        limits: Limits,
+        host_limit: Duration,
+        control: Arc<Control>,
+        work: impl FnOnce(&Control) -> Result<Live, Failure> + Send + 'static,
+    ) -> Self {
+        let (send, done) = mpsc::channel();
+        let worker = Arc::clone(&control);
+        std::thread::spawn(move || {
+            let _ = send.send(work(&worker));
+        });
+        Self {
+            done,
+            control,
+            fresh,
+            build_until: Instant::now() + limits.build,
+            host_limit,
+        }
+    }
+
+    /// The job's result within its bounds: a build until `build_until`,
+    /// the host for `host_limit` from its spawn. Past a bound the job is
+    /// cancelled and its host's tree killed — a hung host or a blocked
+    /// pipe never parks the caller; a build keeps running and lands for
+    /// a later start.
+    fn wait(self) -> Result<Live, Failure> {
+        loop {
+            let spawned = *self.control.host.lock();
+            let until = spawned.map_or(self.build_until, |(_, at)| at + self.host_limit);
+            match self
+                .done
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Failure::Transient("the plugin host job panicked".into()));
+                }
+                // The host spawned meanwhile: its own bound applies.
+                Err(mpsc::RecvTimeoutError::Timeout) if *self.control.host.lock() != spawned => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.control.cancel();
+                    return Err(match spawned {
+                        None => Failure::Building,
+                        Some((_, at)) => Failure::Transient(format!(
+                            "the plugin host did not answer within {} s",
+                            at.elapsed().as_secs()
+                        )),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// A key's fault this daemon life.
+struct Fault {
+    reason: String,
+    /// When a transient fault lapses; `None` holds for the daemon's life.
+    until: Option<Instant>,
+    /// The build outlived the wait: the fault also lapses once it lands.
+    building: bool,
 }
 
 pub(crate) struct Sidecar {
     /// `Err(reason)` when the switch or the daemon's posture rules the
     /// sidecar out.
     allowed: Result<(), String>,
+    /// The plugin-host cache directory.
+    hosts: PathBuf,
+    limits: Limits,
     /// This ask's decision, computed once (the record probe and the
     /// server start share it).
     decision: Option<Decision>,
-    /// The host key that faulted this daemon life, with the fault: its
-    /// starts run the main server's plugins until the key moves.
-    failed: Option<(String, String)>,
+    /// The host keys that faulted this daemon life.
+    faults: FxHashMap<String, Fault>,
     live: Option<Live>,
-    /// The host work in flight: a build and first analysis, or an
-    /// incremental hand-off. It owns the host while it runs.
-    job: Option<JoinHandle<Result<Live, String>>>,
-    /// The key the current main server's overlay serves (`None`: the
-    /// main server runs the plugins, or none are configured).
-    serving: Option<String>,
+    /// The host work in flight. It owns the host while it runs.
+    job: Option<Job>,
+    /// What the current main server's overlay serves (`None`: the main
+    /// server runs the plugins, or none are configured).
+    serving: Option<Serving>,
+    /// A failure the next settle reports: the serving main server has no
+    /// host to take its plugin rows from.
+    broken: Option<String>,
     /// The last decision's stats line.
     status: Option<String>,
 }
 
 impl Sidecar {
     pub(crate) fn new(allowed: Result<(), String>) -> Self {
+        Self::with(allowed, build::hosts_root(), Limits::DEFAULT)
+    }
+
+    fn with(allowed: Result<(), String>, hosts: PathBuf, limits: Limits) -> Self {
         Self {
             allowed,
+            hosts,
+            limits,
             decision: None,
-            failed: None,
+            faults: FxHashMap::default(),
             live: None,
             job: None,
             serving: None,
+            broken: None,
             status: None,
         }
     }
@@ -114,7 +295,7 @@ impl Sidecar {
         decision
     }
 
-    fn admit(&self, roots: &[PathBuf], sdk: &Sdk) -> Decision {
+    fn admit(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Decision {
         let plan = match admit::admit(roots) {
             Ok(None) => return Decision::Idle,
             Ok(Some(plan)) => plan,
@@ -124,25 +305,37 @@ impl Sidecar {
         if !build::verified_sdk(&version) {
             return Decision::Main(format!("Dart {version} is not a verified SDK line"));
         }
-        let key = match build::key(&plan, sdk) {
+        let (key, inputs) = match build::key(&plan, sdk) {
             Ok(key) => key,
             Err(reason) => return Decision::Main(reason),
         };
-        if let Some((failed, reason)) = &self.failed
-            && *failed == key
-        {
-            return Decision::Main(format!("host faulted earlier: {reason}"));
+        if let Some(reason) = self.blocked(&key) {
+            return Decision::Main(reason);
         }
-        if let Some(reason) = build::failed(&key) {
-            return Decision::Main(format!("host build failed: {reason}"));
+        Decision::Host { plan, key, inputs }
+    }
+
+    /// Why `key` runs the main server's plugins: a fault this daemon life
+    /// that has not lapsed, or a fixed build failure on disk.
+    fn blocked(&mut self, key: &str) -> Option<String> {
+        if let Some(fault) = self.faults.get(key) {
+            let lapsed = fault.until.is_some_and(|until| Instant::now() >= until)
+                || (fault.building && build::ready(&self.hosts, key));
+            if !lapsed {
+                return Some(format!("host faulted earlier: {}", fault.reason));
+            }
+            self.faults.remove(key);
         }
-        Decision::Host { plan, key }
+        build::failed(&self.hosts, key).map(|reason| format!("host build failed: {reason}"))
     }
 
     /// The answered-turn record tag of the mode the next start would take.
     pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Vec<u8> {
         match self.decide(roots, sdk) {
-            Decision::Host { key, .. } => tag(Some(&key)),
+            Decision::Host { key, .. } => {
+                let id = build::resolved(&self.hosts, &key).unwrap_or(key);
+                tag(Some(&id))
+            }
             _ => tag(None),
         }
     }
@@ -152,9 +345,16 @@ impl Sidecar {
         self.serving.is_some()
     }
 
-    /// The record tag of the mode the current main server serves.
+    /// The record tag of the mode the current main server serves: the
+    /// artifact the rows came from, resolution included.
     pub(crate) fn served_tag(&self) -> Vec<u8> {
-        tag(self.serving.as_deref())
+        let Some(serving) = &self.serving else {
+            return tag(None);
+        };
+        match &self.live {
+            Some(live) if live.key == serving.key => tag(Some(&live.id)),
+            _ => tag(Some(&serving.key)),
+        }
     }
 
     /// Decides the mode of a main-server start over `roots` and sets the
@@ -163,8 +363,10 @@ impl Sidecar {
     /// builds and starts one. Returns the overlay the main server starts
     /// under; `None` runs the plugins in the main server.
     pub(crate) fn begin(&mut self, roots: &[PathBuf], sdk: &Sdk, diff: &Diff) -> Option<Overlay> {
-        let _ = self.join();
-        let (plan, key) = match self.decide(roots, sdk) {
+        // A job no settle took (its server's start failed) is superseded.
+        self.abandon();
+        self.broken = None;
+        let (plan, key, inputs) = match self.decide(roots, sdk) {
             Decision::Idle => {
                 self.stop();
                 self.status = None;
@@ -175,144 +377,250 @@ impl Sidecar {
                 self.status = Some(format!("off ({reason})"));
                 return None;
             }
-            Decision::Host { plan, key } => (plan, key),
+            Decision::Host { plan, key, inputs } => (plan, key, inputs),
         };
         let included = crate::server::analysis_included(roots);
-        let reuse = match self.live.take() {
-            Some(live)
-                if live.key == key
-                    && live.roots == included
-                    && live.options == plan.options
-                    && !diff.inputs =>
-            {
-                Some(live)
-            }
+        let reuse = self.live.take().filter(|live| {
+            live.key == key
+                && live.roots == included
+                && live.options == plan.options
+                && !diff.inputs
+        });
+        self.job = Some(match reuse {
             Some(live) => {
-                live.host.shutdown();
-                None
-            }
-            None => None,
-        };
-        let job = match reuse {
-            Some(mut live) => {
                 let mut moved = diff.moved.clone();
                 moved.sort();
                 moved.dedup();
                 let overlays = crate::server::read_overlays(&diff.changed);
-                std::thread::spawn(move || {
-                    live.host.moved(&moved)?;
-                    live.host.update(&overlays)?;
-                    Ok(live)
-                })
+                self.incremental(live, moved, overlays)
             }
-            None => {
-                let (plan, key, sdk) = (plan.clone(), key.clone(), sdk.clone());
-                std::thread::spawn(move || {
-                    let exe = build::ensure(&plan, &sdk, &key)?;
-                    let dir = exe.parent().and_then(Path::parent).expect("<key>/bin/host");
-                    build::touch(dir);
-                    let host = Host::start(
-                        &exe,
-                        &dir.join("byte-store"),
-                        &sdk.root,
-                        &included,
-                        &plan.options,
-                    )?;
-                    Ok(Live {
-                        key,
-                        roots: included,
-                        options: plan.options,
-                        host,
-                    })
-                })
+            None => self.fresh(&plan, &key, sdk, included.clone()),
+        });
+        self.status = Some(format!("on (host {})", &key[..8]));
+        let overlay = Overlay {
+            path: plan.options.clone(),
+            text: plan.overlay.clone(),
+        };
+        self.serving = Some(Serving {
+            plan,
+            key,
+            inputs,
+            roots: included,
+        });
+        Some(overlay)
+    }
+
+    /// The per-request check that the serving host still runs the plugin
+    /// sources its key was computed from — one stat per input file, the
+    /// path plugins and their local dependencies wherever they live
+    /// (inside the roots or not). When one moved and the key with it,
+    /// the host stops and a new one builds and analyzes in the
+    /// background; its rows replace every plugin row at the next settle.
+    /// The main server is untouched. A new key that cannot be served
+    /// breaks the settle: the main server restarts with its plugins.
+    pub(crate) fn refresh(&mut self, sdk: &Sdk) {
+        let Some(serving) = &self.serving else {
+            return;
+        };
+        if !serving.inputs.moved() {
+            return;
+        }
+        let (key, inputs) = match build::key(&serving.plan, sdk) {
+            Ok(key) => key,
+            Err(reason) => {
+                self.broken = Some(reason);
+                return;
             }
         };
-        self.job = Some(job);
+        let unchanged = key == serving.key;
+        let blocked = if unchanged { None } else { self.blocked(&key) };
+        let serving = self.serving.as_mut().expect("checked above");
+        serving.inputs = inputs;
+        if unchanged {
+            return;
+        }
+        serving.key.clone_from(&key);
+        let (plan, roots) = (serving.plan.clone(), serving.roots.clone());
+        self.decision = None;
+        self.abandon();
+        drop(self.live.take());
+        if let Some(reason) = blocked {
+            self.broken = Some(reason);
+            return;
+        }
+        self.job = Some(self.fresh(&plan, &key, sdk, roots));
         self.status = Some(format!("on (host {})", &key[..8]));
-        self.serving = Some(key);
-        Some(Overlay {
-            path: plan.options,
-            text: plan.overlay,
-        })
     }
 
     /// Hands the main server's incremental edit to the live host, in the
-    /// background. Nothing when the main server runs the plugins.
+    /// background. A fresh host in flight needs none: it reads the tree
+    /// itself. An incremental job in flight is waited out first, so an
+    /// edit is never dropped; a host that is gone breaks the settle.
     pub(crate) fn edit(&mut self, overlays: &[(PathBuf, Option<String>)]) {
-        if self.serving.is_none() {
+        if self.serving.is_none() || self.broken.is_some() {
             return;
         }
-        let Some(mut live) = self.live.take() else {
+        match self.job.take() {
+            Some(job) if job.fresh => {
+                self.job = Some(job);
+                return;
+            }
+            Some(job) => match job.wait() {
+                Ok(live) => self.live = Some(live),
+                Err(failure) => {
+                    self.broken = Some(self.fault(&failure));
+                    return;
+                }
+            },
+            None => {}
+        }
+        let Some(live) = self.live.take() else {
+            self.broken = Some("the plugin host is gone".into());
             return;
         };
-        let overlays = overlays.to_vec();
-        self.job = Some(std::thread::spawn(move || {
-            live.host.update(&overlays)?;
-            Ok(live)
-        }));
+        self.job = Some(self.incremental(live, Vec::new(), overlays.to_vec()));
     }
 
     /// Waits for the host work in flight and merges its rows into
-    /// `server`: every file when `full` (a main server that just started),
-    /// else the files the work pushed. `Err` is a host that cannot answer
-    /// — the key is marked failed for this daemon life and the caller
+    /// `server`: every plugin row replaced when `full` (a main server
+    /// that just started) or the host is fresh, else the files the work
+    /// pushed. `Err` is a host that cannot answer in time — the caller
     /// restarts the main server with its plugins.
     pub(crate) fn settle(&mut self, server: &Server, full: bool) -> Result<(), String> {
-        self.join()?;
         if self.serving.is_none() {
             return Ok(());
         }
+        if let Some(reason) = self.broken.take() {
+            self.status = Some(format!("off (host failed: {reason})"));
+            return Err(reason);
+        }
+        let mut replace = full;
+        if let Some(job) = self.job.take() {
+            replace |= job.fresh;
+            match job.wait() {
+                Ok(live) => self.live = Some(live),
+                Err(failure) => return Err(self.fault(&failure)),
+            }
+        }
         let Some(live) = &self.live else {
-            return Err(self.fail("the plugin host is gone".into()));
+            return Err("the plugin host is gone".into());
         };
-        server.merge_plugin_rows(if full {
-            live.host.all()
+        if replace {
+            server.replace_plugin_rows(live.host.all());
         } else {
-            live.host.drain()
-        });
+            server.merge_plugin_rows(live.host.drain());
+        }
         Ok(())
     }
 
-    /// Marks the serving key failed for this daemon life: its starts run
-    /// the main server's plugins until the key moves.
-    fn fail(&mut self, reason: String) -> String {
-        if let Some(key) = self.serving.take() {
-            self.failed = Some((key, reason.clone()));
+    /// Records the serving key's fault — for the daemon's life when it is
+    /// fixed, for [`RETRY_AFTER`] when transient, until the build lands
+    /// when it is still building — and returns its reason.
+    fn fault(&mut self, failure: &Failure) -> String {
+        let reason = failure.to_string();
+        if let Some(serving) = &self.serving {
+            let until = match failure {
+                Failure::Fixed(_) => None,
+                Failure::Transient(_) | Failure::Building => Some(Instant::now() + RETRY_AFTER),
+            };
+            self.faults.insert(
+                serving.key.clone(),
+                Fault {
+                    reason: reason.clone(),
+                    until,
+                    building: *failure == Failure::Building,
+                },
+            );
         }
         self.decision = None;
         self.status = Some(format!("off (host failed: {reason})"));
         reason
     }
 
-    /// Joins the job in flight; a failed one marks its key and leaves no
-    /// host.
-    fn join(&mut self) -> Result<(), String> {
-        let Some(job) = self.job.take() else {
-            return Ok(());
-        };
-        let result = job
-            .join()
-            .unwrap_or_else(|_| Err("the plugin host job panicked".into()));
-        match result {
-            Ok(live) => {
-                self.live = Some(live);
-                Ok(())
-            }
-            Err(reason) => Err(self.fail(reason)),
+    /// A fresh host of `key` over `roots`: the build (or the landed
+    /// artifact), then the handshake and first analysis.
+    fn fresh(&self, plan: &Plan, key: &str, sdk: &Sdk, roots: Vec<PathBuf>) -> Job {
+        let (hosts, plan, key, sdk) = (
+            self.hosts.clone(),
+            plan.clone(),
+            key.to_owned(),
+            sdk.clone(),
+        );
+        let limits = self.limits;
+        let control = Arc::new(Control::default());
+        Job::spawn(
+            true,
+            limits,
+            limits.handshake + limits.analysis + SLACK,
+            control,
+            move |control| {
+                let artifact = build::ensure(&hosts, &plan, &sdk, &key)?;
+                if control.cancelled() {
+                    return Err(Failure::Transient("cancelled".into()));
+                }
+                let lock = build::hold(&hosts, &artifact)?;
+                let host = Host::start(
+                    &artifact.exe,
+                    &artifact.dir.join("byte-store"),
+                    &sdk.root,
+                    &roots,
+                    &plan.options,
+                    limits,
+                    |pid| control.spawned(pid),
+                )?;
+                Ok(Live {
+                    key,
+                    id: artifact.id,
+                    roots,
+                    options: plan.options,
+                    host,
+                    _lock: lock,
+                })
+            },
+        )
+    }
+
+    /// `live` absorbing Dart files that appeared or vanished, then edits.
+    fn incremental(
+        &self,
+        mut live: Live,
+        moved: Vec<PathBuf>,
+        overlays: Vec<(PathBuf, Option<String>)>,
+    ) -> Job {
+        let control = Arc::new(Control::default());
+        *control.host.lock() = Some((live.host.pid(), Instant::now()));
+        let limit =
+            self.limits.incremental(moved.len()) + self.limits.incremental(overlays.len()) + SLACK;
+        Job::spawn(false, self.limits, limit, control, move |_| {
+            live.host.moved(&moved)?;
+            live.host.update(&overlays)?;
+            Ok(live)
+        })
+    }
+
+    /// Cancels the job in flight without waiting: its host dies, a build
+    /// lands in the background.
+    fn abandon(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.control.cancel();
         }
     }
 
-    /// Stops the host and any work in flight.
+    /// The main server stopped for a restart that keeps the host: the
+    /// next start decides again and reuses it when it still fits.
+    pub(crate) fn release(&mut self) {
+        self.serving = None;
+        self.broken = None;
+    }
+
+    /// Stops the host and any work in flight, never waiting on a build.
     pub(crate) fn stop(&mut self) {
-        if let Some(job) = self.job.take()
-            && let Ok(Ok(live)) = job.join()
-        {
-            live.host.shutdown();
-        }
+        self.abandon();
         if let Some(live) = self.live.take() {
             live.host.shutdown();
         }
         self.serving = None;
+        self.broken = None;
     }
 
     /// The `--stats` line's tail: `on (host <key>)` or `off (<reason>)`;
@@ -487,62 +795,291 @@ mod tests {
         assert_ne!(tag(Some("k1")), tag(Some("k2")));
     }
 
-    /// The fallback decisions: a switch that rules the sidecar out, an
-    /// unverified SDK line, and a host key that faulted this daemon life
-    /// all run the main server's plugins, each with its reason; a key
-    /// that moved past the fault runs the sidecar again.
-    #[test]
-    fn faults_and_switches_fall_back_to_the_main_servers_plugins() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonical");
-        std::fs::write(
-            root.join("analysis_options.yaml"),
-            "plugins:\n  p: ^1.0.0\n",
-        )
-        .expect("write");
+    fn sdk(root: &Path, version: &str) -> Sdk {
         let sdk_root = root.join("sdk");
         std::fs::create_dir_all(&sdk_root).expect("mkdir");
-        std::fs::write(sdk_root.join("version"), "3.12.2\n").expect("write");
-        let sdk = |version: &str| Sdk {
-            root: sdk_root.clone(),
+        std::fs::write(sdk_root.join("version"), format!("{version}\n")).expect("write");
+        Sdk {
+            root: sdk_root,
             version: crate::support::Version::parse(version).expect("version"),
+        }
+    }
+
+    fn workspace(options: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::create_dir_all(root.join("ws/lib")).expect("mkdir");
+        std::fs::write(root.join("ws/analysis_options.yaml"), options).expect("write");
+        (dir, root)
+    }
+
+    fn quick() -> Limits {
+        Limits {
+            handshake: Duration::from_millis(300),
+            analysis: Duration::from_millis(300),
+            incremental: Duration::from_millis(300),
+            per_file: Duration::ZERO,
+            build: Duration::from_millis(300),
+        }
+    }
+
+    /// Serves `decision` as if a start had begun it, with no job.
+    fn serve(sidecar: &mut Sidecar, decision: Decision, roots: &[PathBuf]) -> String {
+        let Decision::Host { plan, key, inputs } = decision else {
+            panic!("the admitted shape runs the host");
         };
-        let roots = [root.clone()];
+        sidecar.serving = Some(Serving {
+            plan,
+            key: key.clone(),
+            inputs,
+            roots: roots.to_vec(),
+        });
+        key
+    }
+
+    /// The fallback decisions: a switch that rules the sidecar out, an
+    /// unverified SDK line, and a host key that faulted this daemon life
+    /// all run the main server's plugins, each with its reason; a
+    /// transient fault lapses, a fixed one holds until the key moves.
+    #[test]
+    fn faults_and_switches_fall_back_to_the_main_servers_plugins() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
         let main = |decision: Decision| match decision {
             Decision::Main(reason) => reason,
             Decision::Idle => panic!("idle"),
             Decision::Host { .. } => panic!("host"),
         };
 
-        let mut off = Sidecar::new(Err("DARTQ_PLUGIN_SIDECAR=0".into()));
+        let mut off = Sidecar::with(Err("DARTQ_PLUGIN_SIDECAR=0".into()), hosts.clone(), quick());
         assert_eq!(
-            main(off.decide(&roots, &sdk("3.12.2"))),
+            main(off.decide(&roots, &sdk(&root, "3.12.2"))),
             "DARTQ_PLUGIN_SIDECAR=0"
         );
 
-        let mut sidecar = Sidecar::new(Ok(()));
-        assert!(main(sidecar.decide(&roots, &sdk("3.13.0"))).contains("not a verified SDK line"));
-        sidecar.reset();
-        let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk("3.12.2")) else {
-            panic!("the admitted shape runs the host");
-        };
-        sidecar.serving = Some(key.clone());
-        assert_eq!(sidecar.fail("boom".into()), "boom");
-        assert_eq!(sidecar.status().as_deref(), Some("off (host failed: boom)"));
-        assert!(!sidecar.serving());
+        let mut sidecar = Sidecar::with(Ok(()), hosts, quick());
         assert!(
-            main(sidecar.decide(&roots, &sdk("3.12.2"))).contains("host faulted earlier: boom")
+            main(sidecar.decide(&roots, &sdk(&root, "3.13.0"))).contains("not a verified SDK line")
         );
-        // New build inputs are a new key: the fault no longer applies.
+        sidecar.reset();
+        let sdk = sdk(&root, "3.12.2");
+        let decision = sidecar.decide(&roots, &sdk);
+        let key = serve(&mut sidecar, decision, &roots);
+        assert_eq!(sidecar.fault(&Failure::Fixed("boom".into())), "boom");
+        assert_eq!(sidecar.status().as_deref(), Some("off (host failed: boom)"));
+        assert!(main(sidecar.decide(&roots, &sdk)).contains("host faulted earlier: boom"));
+
+        // A transient fault lapses after its retry window.
+        sidecar.fault(&Failure::Transient("timed out".into()));
+        sidecar.reset();
+        assert!(main(sidecar.decide(&roots, &sdk)).contains("timed out"));
+        sidecar.faults.get_mut(&key).expect("recorded").until = Some(Instant::now());
+        sidecar.reset();
+        assert!(matches!(
+            sidecar.decide(&roots, &sdk),
+            Decision::Host { key: again, .. } if again == key
+        ));
+
+        // New build inputs are a new key: a fixed fault no longer applies.
+        sidecar.fault(&Failure::Fixed("boom".into()));
         std::fs::write(
-            root.join("analysis_options.yaml"),
+            root.join("ws/analysis_options.yaml"),
             "plugins:\n  p: ^2.0.0\n",
         )
         .expect("write");
         sidecar.reset();
         assert!(matches!(
-            sidecar.decide(&roots, &sdk("3.12.2")),
+            sidecar.decide(&roots, &sdk),
             Decision::Host { key: moved, .. } if moved != key
         ));
+    }
+
+    /// #1: a path plugin outside the analysis roots — no freshness walk
+    /// sees it — is re-stat'ed per request: a touch keeps the host, an
+    /// edit moves the key, stops the host and starts a fresh one in the
+    /// background while the overlay (the main server's side) stays.
+    #[test]
+    fn a_plugin_source_edit_outside_the_roots_restarts_the_host() {
+        let (dir, root) = workspace("plugins:\n  lints:\n    path: ../tools/lints\n");
+        let lints = root.join("tools/lints");
+        std::fs::create_dir_all(lints.join("lib")).expect("mkdir");
+        std::fs::write(lints.join("pubspec.yaml"), "name: lints\n").expect("write");
+        std::fs::write(lints.join("lib/main.dart"), "var a;").expect("write");
+        let roots = [root.join("ws")];
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
+        let decision = sidecar.decide(&roots, &sdk);
+        let key = serve(&mut sidecar, decision, &roots);
+        let overlay = sidecar
+            .serving
+            .as_ref()
+            .expect("serving")
+            .plan
+            .overlay
+            .clone();
+
+        sidecar.refresh(&sdk);
+        assert!(sidecar.job.is_none(), "nothing moved");
+
+        let file = File::options()
+            .write(true)
+            .open(lints.join("lib/main.dart"))
+            .expect("open");
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .expect("touch");
+        sidecar.refresh(&sdk);
+        let serving = sidecar.serving.as_ref().expect("serving");
+        assert_eq!(serving.key, key, "a touch is no new key");
+        assert!(!serving.inputs.moved(), "the stamp follows the touch");
+        assert!(sidecar.job.is_none());
+
+        std::fs::write(lints.join("lib/main.dart"), "var b;").expect("write");
+        sidecar.refresh(&sdk);
+        let serving = sidecar.serving.as_ref().expect("serving");
+        assert_ne!(serving.key, key, "an edit is a new key");
+        assert_eq!(
+            serving.plan.overlay, overlay,
+            "the main server's side stays"
+        );
+        assert!(sidecar.job.as_ref().is_some_and(|job| job.fresh));
+        assert_eq!(
+            sidecar.status().as_deref(),
+            Some(format!("on (host {})", &serving.key[..8]).as_str())
+        );
+        // This SDK has no `dart`: the new host cannot build — the settle
+        // would fall back to the main server's plugins.
+        let failed = sidecar.job.take().expect("job").wait();
+        assert!(
+            matches!(failed, Err(Failure::Transient(_))),
+            "{:?}",
+            failed.err()
+        );
+    }
+
+    /// #2: a host that never answers is bounded by the job's backstop,
+    /// not by its own (here generous) request bounds, and its process
+    /// is killed.
+    #[test]
+    fn a_hung_host_is_killed_at_the_jobs_bound() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("host");
+        std::fs::write(&exe, "#!/bin/sh\nexec sleep 600\n").expect("write");
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("chmod");
+        let generous = Limits {
+            handshake: Duration::from_mins(10),
+            ..quick()
+        };
+        let control = Arc::new(Control::default());
+        let store = dir.path().join("store");
+        let job = Job::spawn(
+            true,
+            generous,
+            Duration::from_millis(300),
+            Arc::clone(&control),
+            move |control| {
+                Host::start(
+                    &exe,
+                    &store,
+                    Path::new("/"),
+                    &[],
+                    Path::new("/o"),
+                    generous,
+                    |pid| {
+                        control.spawned(pid);
+                    },
+                )?;
+                unreachable!("the host never answers")
+            },
+        );
+        let waiting = Instant::now();
+        let result = job.wait();
+        assert!(
+            waiting.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            waiting.elapsed()
+        );
+        assert!(
+            matches!(&result, Err(Failure::Transient(reason)) if reason.contains("did not answer")),
+            "{:?}",
+            result.err()
+        );
+        let (pid, _) = control.host.lock().expect("spawned");
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            // SAFETY: signal 0 only probes the pid.
+            unsafe { libc::kill(libc::pid_t::try_from(pid).expect("pid"), 0) != 0 }
+        });
+        assert!(gone, "the host process is killed and reaped");
+    }
+
+    /// #2: a start whose build outlives the wait falls back without
+    /// recording a lasting fault — the build keeps going and its landing
+    /// lifts the fallback — and stopping never waits on the build.
+    #[test]
+    fn a_build_in_flight_never_parks_the_caller() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        let decision = sidecar.decide(&roots, &sdk);
+        let key = serve(&mut sidecar, decision, &roots);
+        let plan = sidecar.serving.as_ref().expect("serving").plan.clone();
+        // A peer holds the key's build lock: this start's build waits.
+        std::fs::create_dir_all(&hosts).expect("mkdir");
+        let peer = File::create(hosts.join(format!("{key}.lock"))).expect("lock");
+        peer.lock().expect("lock");
+
+        let job = sidecar.fresh(&plan, &key, &sdk, roots.to_vec());
+        let waiting = Instant::now();
+        let result = job.wait();
+        assert!(waiting.elapsed() < Duration::from_secs(5));
+        assert_eq!(result.err(), Some(Failure::Building));
+        sidecar.fault(&Failure::Building);
+        sidecar.reset();
+        assert!(matches!(sidecar.decide(&roots, &sdk), Decision::Main(_)));
+        // The build lands (here: by hand): the fallback lifts.
+        let id = format!("{key}-aaaa");
+        std::fs::create_dir_all(hosts.join(&id).join("bin")).expect("mkdir");
+        std::fs::write(hosts.join(&id).join("bin/host"), b"").expect("write");
+        std::fs::write(hosts.join(&id).join("resolution"), "aaaa").expect("write");
+        std::fs::write(
+            hosts.join(format!("{key}.resolved")),
+            format!("aaaa\n{}\n", build::pub_cache_stamp()),
+        )
+        .expect("write");
+        sidecar.reset();
+        assert!(matches!(
+            sidecar.decide(&roots, &sdk),
+            Decision::Host { .. }
+        ));
+
+        let other = File::create(hosts.join("other.lock")).expect("lock");
+        other.lock().expect("lock");
+        sidecar.job = Some(sidecar.fresh(&plan, "other", &sdk, roots.to_vec()));
+        let stopping = Instant::now();
+        sidecar.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_millis(500),
+            "stop never joins"
+        );
+        assert!(sidecar.job.is_none() && !sidecar.serving());
+        drop((peer, other));
+    }
+
+    /// #6: an edit while serving with no host to take it is never
+    /// dropped silently — the next settle falls back.
+    #[test]
+    fn an_edit_without_a_host_breaks_the_settle() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
+        let decision = sidecar.decide(&roots, &sdk);
+        serve(&mut sidecar, decision, &roots);
+        sidecar.edit(&[(root.join("ws/lib/a.dart"), Some("var a;".into()))]);
+        assert_eq!(sidecar.broken.as_deref(), Some("the plugin host is gone"));
     }
 }

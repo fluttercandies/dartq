@@ -31,6 +31,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `off (<reason>)`), `DARTQ_PLUGIN_SIDECAR=0` or
   `analyzer.official.plugin_sidecar: false` turns it off, and answered-
   turn records key on the mode and host.
+- analyze (official path): the plugin sidecar's hardening. Every request
+  re-stats the host's plugin sources (path plugins and their local path
+  dependencies, inside the analysis roots or not): a changed key stops
+  the host and rebuilds it in the background while the main server
+  keeps serving. Host artifacts are `<key>-<lock>`: the `pubspec.lock`
+  the build resolved is a second key, so different resolutions never
+  share an executable. Host requests are bounded by their work
+  (handshake 30 s, first analysis 10 min, incremental 1 min + 1 s per
+  file) and a request waits at most 5 min for a build; past a bound the
+  host's process tree is killed and the server runs its own plugins for
+  that request, a build in flight landing for a later start. Only fixed
+  build failures (a non-zero compile, an unverified pair) persist as
+  `<id>.failed`; timeouts, crashes and network failures retry after 10
+  min. `dartq cache stats|gc` report and collect the hosts
+  (`plugin-host` face, byte stores included, least recently used first
+  down to 4 GiB, never a host in use); the daemons' disk budget pass
+  collects them too.
 
 ## [0.1.30] - 2026-11-19
 

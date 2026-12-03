@@ -141,6 +141,45 @@ enum Reply {
     Answer(Answer),
 }
 
+/// Why the server stops — its event line's reason, and whether the
+/// plugin host outlives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    IdleEvict,
+    Successor,
+    Budget,
+    Yield,
+    /// The server faulted and restarts.
+    Fault,
+    /// The contexts must be rebuilt: the server restarts over them.
+    Rebuild,
+    /// No server served the ask: one starts.
+    Start,
+    /// The plugin host failed: the server restarts with its plugins.
+    SidecarFault,
+}
+
+impl Stop {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdleEvict => "idle-evict",
+            Self::Successor => "successor",
+            Self::Budget => "budget",
+            Self::Yield => "yield",
+            Self::Fault => "fault",
+            Self::Rebuild => "rebuild",
+            Self::Start => "start",
+            Self::SidecarFault => "sidecar-fault",
+        }
+    }
+
+    /// Whether the server comes straight back over the same roots, so
+    /// the plugin host lives on and absorbs the change itself.
+    fn keeps_host(self) -> bool {
+        matches!(self, Self::Rebuild | Self::Fault | Self::Start)
+    }
+}
+
 /// The answered-turn record a served render leaves for the deferred
 /// persist: the ask's key legs and the wire it rendered, written right
 /// after the reply (see [`Host::flush_record`]).
@@ -337,7 +376,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         // server is dead weight, and the files at its paths are not its
         // own to remove.
         if Inode::of(&files.socket) != Some(socket) {
-            host.stop("successor");
+            host.stop(Stop::Successor);
             host.stop_standby("successor");
             return 0;
         }
@@ -371,7 +410,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     }
     // The exit takes down whichever resident lives: the serving server
     // (`idle-evict`) or the standby whose TTL ran out (`warm-evict`).
-    host.stop("idle-evict");
+    host.stop(Stop::IdleEvict);
     host.stop_standby("warm-evict");
     0
 }
@@ -575,11 +614,12 @@ impl Host {
 
     /// Shuts the server down for `why` (one event line before the tree
     /// dies) and returns its lease.
-    fn stop(&mut self, why: &'static str) {
+    fn stop(&mut self, why: Stop) {
         if let Some(server) = self.server.take() {
             self.files.event(&format!(
-                "dartq analyze: analyzer pid {} stopped ({why})",
-                server.pid()
+                "dartq analyze: analyzer pid {} stopped ({})",
+                server.pid(),
+                why.as_str()
             ));
             server.shutdown();
         }
@@ -589,15 +629,17 @@ impl Host {
     }
 
     /// Stops the plugin host with its server, except across a restart
-    /// that brings the server straight back: a rebuild, a fault restart
-    /// or a plain start keep the host, which absorbs the change itself.
-    fn stop_sidecar(&mut self, why: &'static str) {
-        if matches!(why, "rebuild" | "fault" | "start") {
+    /// that brings the server straight back ([`Stop::keeps_host`]): the
+    /// host absorbs the change itself.
+    fn stop_sidecar(&mut self, why: Stop) {
+        if why.keeps_host() {
+            self.sidecar.release();
             return;
         }
         if let Some(pid) = self.sidecar.pid() {
             self.files.event(&format!(
-                "dartq analyze: plugin host pid {pid} stopped ({why})"
+                "dartq analyze: plugin host pid {pid} stopped ({})",
+                why.as_str()
             ));
         }
         self.sidecar.stop();
@@ -606,11 +648,12 @@ impl Host {
     /// Forgets a server that already died (the budget killed it, or it
     /// faulted) for `why` — the event line goes out before the tree's
     /// handle drops — and returns its lease.
-    fn forget(&mut self, why: &'static str) {
+    fn forget(&mut self, why: Stop) {
         if let Some(server) = self.server.take() {
             self.files.event(&format!(
-                "dartq analyze: analyzer pid {} stopped ({why})",
-                server.pid()
+                "dartq analyze: analyzer pid {} stopped ({})",
+                server.pid(),
+                why.as_str()
             ));
         }
         self.lease = None;
@@ -699,7 +742,7 @@ impl Host {
         if !enters_tier2(self.warm, self.standby.is_some(), self.launch.is_some()) {
             return false;
         }
-        self.stop("idle-evict");
+        self.stop(Stop::IdleEvict);
         self.standby = self.spawn_standby();
         self.standby.is_some()
     }
@@ -776,18 +819,18 @@ impl Host {
             if let Err(fault) = outcome {
                 return match fault {
                     Fault::Budget { budget, measured } => {
-                        self.forget("budget");
+                        self.forget(Stop::Budget);
                         Reply::Answer(Answer::Budget(
                             Fault::Budget { budget, measured }.to_string(),
                         ))
                     }
                     Fault::Yield { peak } => {
-                        self.forget("yield");
+                        self.forget(Stop::Yield);
                         self.yield_peak(peak);
                         Reply::Answer(Answer::Yield)
                     }
                     _ => {
-                        self.forget("fault");
+                        self.forget(Stop::Fault);
                         Reply::Answer(
                             self.fail("the analysis server rejected the joined roots".into()),
                         )
@@ -1214,7 +1257,11 @@ impl Host {
         self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
         self.note_degradation(client);
         if diff.rebuild {
-            self.stop("rebuild");
+            self.stop(Stop::Rebuild);
+        } else if self.server.is_some() {
+            // The plugin host's own inputs — plugin sources the walk
+            // above may not cover — re-stat'ed against its key.
+            self.sidecar.refresh(&launch.sdk);
         }
         // Whether a server lived through the freshness check (false after
         // a rebuild stop): the restart arm's start reason — a live server
@@ -1255,7 +1302,7 @@ impl Host {
         let outcome = match outcome {
             Ok(()) => self.settle_sidecar(&launch, client, false),
             Err(Fault::Budget { budget, measured }) => {
-                self.forget("budget");
+                self.forget(Stop::Budget);
                 return Err(Answer::Budget(
                     Fault::Budget { budget, measured }.to_string(),
                 ));
@@ -1266,7 +1313,7 @@ impl Host {
                 // admitted on an honest figure, then yield the request —
                 // never a per-run fallback, which would need the same
                 // memory.
-                self.forget("yield");
+                self.forget(Stop::Yield);
                 self.yield_peak(peak);
                 return Err(Answer::Yield);
             }
@@ -1274,14 +1321,14 @@ impl Host {
                 // Restart once: a fresh server reads the tree as it is
                 // now, under the reason the restart answers to.
                 let why = if diff.rebuild {
-                    "rebuild"
+                    Stop::Rebuild
                 } else if served {
-                    "fault"
+                    Stop::Fault
                 } else {
-                    "start"
+                    Stop::Start
                 };
                 self.forget(why);
-                self.start(&launch, client, why, &diff)
+                self.start(&launch, client, why.as_str(), &diff)
             }
         };
         match outcome {
@@ -1318,7 +1365,7 @@ impl Host {
                 Ok(())
             }
             Err(Fault::Yield { peak }) => {
-                self.forget("yield");
+                self.forget(Stop::Yield);
                 self.yield_peak(peak);
                 Err(Answer::Yield)
             }
@@ -1435,7 +1482,7 @@ impl Host {
             Err(reason) => {
                 self.files
                     .event(&format!("dartq analyze: plugin sidecar failed ({reason})"));
-                self.stop("sidecar-fault");
+                self.stop(Stop::SidecarFault);
                 self.start(launch, client, "sidecar-fault", &Diff::default())
             }
         }

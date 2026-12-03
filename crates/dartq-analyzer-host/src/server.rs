@@ -613,6 +613,17 @@ impl Server {
         }
     }
 
+    /// Replaces every file's plugin sidecar share with `files` — a fresh
+    /// host's whole answer: a file it no longer reports keeps no row of
+    /// the host it replaced.
+    pub(crate) fn replace_plugin_rows(&self, files: Vec<(Arc<str>, Vec<Row>)>) {
+        let mut state = self.shared.state.lock();
+        state.clear_plugin();
+        for (file, rows) in files {
+            state.merge_plugin(file, rows);
+        }
+    }
+
     /// Waits out an analysis the server started on its own (its file
     /// watcher), so a report never reads a map mid-analysis.
     ///
@@ -1500,6 +1511,19 @@ impl State {
         }
     }
 
+    /// Drops every file's sidecar share; entries only the sidecar filled
+    /// go whole.
+    fn clear_plugin(&mut self) {
+        self.files.retain(|_, errors| errors.served);
+        for errors in self.files.values_mut() {
+            if errors.rows.len() > errors.server {
+                errors.rows.truncate(errors.server);
+                errors.segs = None;
+            }
+        }
+        self.epoch += 1;
+    }
+
     /// One file's sidecar rows: its sidecar share replaced, the server's
     /// kept. Rows for a file the server never pushed open an entry the
     /// served gate does not count.
@@ -1884,6 +1908,16 @@ mod tests {
             panic!("a report line");
         };
         assert!(!String::from_utf8_lossy(&line).contains("p3"));
+
+        // A fresh host's whole answer replaces every plugin share: the
+        // server's rows stay, a file only the old host filled goes.
+        state.merge_plugin(
+            "/p/lib/d.dart".into(),
+            vec![row("/p/lib/d.dart", 0, "INFO", "p4")],
+        );
+        state.clear_plugin();
+        assert_eq!(codes(&state, a), ["s1", "s2"]);
+        assert!(!state.files.contains_key("/p/lib/d.dart"));
     }
 
     /// The errors arm's single parse: the borrowed params slice feeds
