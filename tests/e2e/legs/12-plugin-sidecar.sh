@@ -42,7 +42,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, off)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, off, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -170,6 +170,20 @@ var fooC = 3;
   dq sc-off "${env_dart[@]}" DARTQ_PLUGIN_SIDECAR=0
   assert_contains "$(err_of sc-off)" "plugin sidecar off" "the off switch says so"
   sidecar_same sc-oracle-del sc-off "off: the main server's plugins, the same set"
+
+  # A plugin that does not build: the host build fails (its marker spares
+  # the next run the attempt), the server runs its own plugins, and the
+  # answer is still dart analyze's.
+  wf "$ws/tools/probe_lints/lib/main.dart" 'this is not dart
+'
+  oracle sc-oracle-broken
+  dq sc-broken "${env_dart[@]}"
+  if ls "$XDG_CACHE_HOME"/dartq/plugin-host/*.failed >/dev/null 2>&1; then
+    ok "the failed build is recorded"
+  else
+    bad "the failed build is recorded" "no <key>.failed marker"
+  fi
+  sidecar_same sc-oracle-broken sc-broken "a failed host build falls back to the same set"
 
   # The resident daemons (and their server and host children, one
   # process group each) go before the zero-orphan sweep.

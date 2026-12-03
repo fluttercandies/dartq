@@ -486,4 +486,63 @@ mod tests {
         assert_ne!(tag(None), tag(Some("k1")));
         assert_ne!(tag(Some("k1")), tag(Some("k2")));
     }
+
+    /// The fallback decisions: a switch that rules the sidecar out, an
+    /// unverified SDK line, and a host key that faulted this daemon life
+    /// all run the main server's plugins, each with its reason; a key
+    /// that moved past the fault runs the sidecar again.
+    #[test]
+    fn faults_and_switches_fall_back_to_the_main_servers_plugins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::write(
+            root.join("analysis_options.yaml"),
+            "plugins:\n  p: ^1.0.0\n",
+        )
+        .expect("write");
+        let sdk_root = root.join("sdk");
+        std::fs::create_dir_all(&sdk_root).expect("mkdir");
+        std::fs::write(sdk_root.join("version"), "3.12.2\n").expect("write");
+        let sdk = |version: &str| Sdk {
+            root: sdk_root.clone(),
+            version: crate::support::Version::parse(version).expect("version"),
+        };
+        let roots = [root.clone()];
+        let main = |decision: Decision| match decision {
+            Decision::Main(reason) => reason,
+            Decision::Idle => panic!("idle"),
+            Decision::Host { .. } => panic!("host"),
+        };
+
+        let mut off = Sidecar::new(Err("DARTQ_PLUGIN_SIDECAR=0".into()));
+        assert_eq!(
+            main(off.decide(&roots, &sdk("3.12.2"))),
+            "DARTQ_PLUGIN_SIDECAR=0"
+        );
+
+        let mut sidecar = Sidecar::new(Ok(()));
+        assert!(main(sidecar.decide(&roots, &sdk("3.13.0"))).contains("not a verified SDK line"));
+        sidecar.reset();
+        let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk("3.12.2")) else {
+            panic!("the admitted shape runs the host");
+        };
+        sidecar.serving = Some(key.clone());
+        assert_eq!(sidecar.fail("boom".into()), "boom");
+        assert_eq!(sidecar.status().as_deref(), Some("off (host failed: boom)"));
+        assert!(!sidecar.serving());
+        assert!(
+            main(sidecar.decide(&roots, &sdk("3.12.2"))).contains("host faulted earlier: boom")
+        );
+        // New build inputs are a new key: the fault no longer applies.
+        std::fs::write(
+            root.join("analysis_options.yaml"),
+            "plugins:\n  p: ^2.0.0\n",
+        )
+        .expect("write");
+        sidecar.reset();
+        assert!(matches!(
+            sidecar.decide(&roots, &sdk("3.12.2")),
+            Decision::Host { key: moved, .. } if moved != key
+        ));
+    }
 }

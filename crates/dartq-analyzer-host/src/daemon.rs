@@ -732,12 +732,13 @@ impl Host {
             .cloned()
             .collect();
         // A server under the plugin sidecar serves the roots its host was
-        // started over; a joiner's worktree (its own options file, its own
-        // plugin paths) gets its own daemon, which runs its own sidecar.
+        // started over; a joiner (another package, or another worktree with
+        // its own options file and plugin paths) gets its own daemon, which
+        // runs its own sidecar.
         if !joining.is_empty() && self.sidecar.serving() {
             note(
                 client,
-                "dartq analyze: the pool serves another worktree under the plugin sidecar — running this worktree's own analyzer".into(),
+                "dartq analyze: the pooled analyzer runs the plugin sidecar over other roots — running these roots' own analyzer".into(),
             );
             return Reply::Answer(Answer::NotServed);
         }
