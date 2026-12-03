@@ -145,6 +145,41 @@ pub struct FileFacts {
     /// static invocation, no `Platform` receiver spelled) are not tracked;
     /// a suite relying on one opts out with `// dartq: no-cache`.
     pub triggers: Vec<Trigger>,
+    /// Every call site of a drifting, HTTP, wall-clock or launch read, in
+    /// source order: each match of a [`TriggerKind::Drift`],
+    /// [`TriggerKind::Http`] or [`TriggerKind::Clock`] trigger the file
+    /// spells as code (never an `import`), plus `Isolate.spawnUri` (code
+    /// outside the program) and the [`Self::launch`] reads. A flutter run
+    /// keys a suite reaching one and caches its outcome only once the
+    /// tester proves that no function enclosing any of them was compiled
+    /// (see [`crate::flutter`]). (No serde default, like `engine_shared`.)
+    pub sites: Vec<Site>,
+}
+
+/// One call site of [`FileFacts::sites`]: the position of the read's
+/// first token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Site {
+    pub kind: SiteKind,
+    /// 1-based line.
+    pub line: u32,
+    /// 1-based column in UTF-16 code units, as the VM counts them.
+    pub column: u32,
+}
+
+/// What a [`Site`] reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SiteKind {
+    /// A [`TriggerKind::Drift`] read, or `Isolate.spawnUri`.
+    Drift,
+    /// A [`TriggerKind::Http`] client construction.
+    Http,
+    /// A [`TriggerKind::Clock`] read.
+    Clock,
+    /// How the process was launched ([`FileFacts::launch`]): the value
+    /// differs under the grouped runner, so a suite that executes one is
+    /// rerun under the stock tool.
+    Launch,
 }
 
 /// One read or marker that can refuse a suite (see [`FileFacts::triggers`]).
@@ -205,6 +240,20 @@ impl FileFacts {
     #[must_use]
     pub fn first(&self, kind: TriggerKind) -> Option<&Trigger> {
         self.triggers.iter().find(|trigger| trigger.kind == kind)
+    }
+
+    /// The first [`Trigger`] of `kind` that is an `import` rather than a
+    /// call site: its reads happen inside the imported library.
+    #[must_use]
+    pub fn first_import(&self, kind: TriggerKind) -> Option<&Trigger> {
+        self.triggers
+            .iter()
+            .find(|trigger| trigger.kind == kind && trigger.label.starts_with("import "))
+    }
+
+    /// The [`Self::sites`] of `kind`.
+    pub fn sites_of(&self, kind: SiteKind) -> impl Iterator<Item = &Site> {
+        self.sites.iter().filter(move |site| site.kind == kind)
     }
 
     /// Reads drifting state no seam covers ([`TriggerKind::Drift`]).
@@ -708,32 +757,44 @@ fn read_runtime_inputs(
     let slice = tokens.as_slice();
     let kind = |index: usize| slice.get(index).map(|token| token.kind);
     let path_imports = path_imports(source, tokens);
-    let mut found: Vec<Trigger> = Vec::new();
+    let mut found: Vec<(Trigger, u32)> = Vec::new();
+    let mut sites: Vec<Site> = Vec::new();
     for (index, token) in slice.iter().enumerate() {
+        let offset = token.byte_range().start;
+        let site = |kind: SiteKind| Site {
+            kind,
+            line: line(offset),
+            column: utf16_column(source, offset),
+        };
         let mut trigger = |kind: TriggerKind, label: String| {
-            found.push(Trigger {
-                kind,
-                label,
-                line: line(token.byte_range().start),
-            });
+            found.push((
+                Trigger {
+                    kind,
+                    label,
+                    line: line(offset),
+                },
+                utf16_column(source, offset),
+            ));
         };
         match token.kind {
             TokenKind::Identifier => {
                 let lexeme = tokens.lexeme(source, index);
                 let after_period = index.checked_sub(1).and_then(kind) == Some(TokenKind::Period);
+                let isolate_member = (lexeme == "Isolate"
+                    && kind(index + 1) == Some(TokenKind::Period)
+                    && kind(index + 2) == Some(TokenKind::Identifier))
+                .then(|| tokens.lexeme(source, index + 2));
                 out.http_overrides |= matches!(
                     lexeme,
                     "HttpOverrides" | "overrideHttpClient" | "IntegrationTestWidgetsFlutterBinding"
                 ) || (lexeme == "compute"
                     && !after_period
                     && kind(index + 1) == Some(TokenKind::OpenParen))
-                    || (lexeme == "Isolate"
-                        && kind(index + 1) == Some(TokenKind::Period)
-                        && kind(index + 2) == Some(TokenKind::Identifier)
-                        && matches!(
-                            tokens.lexeme(source, index + 2),
-                            "spawn" | "spawnUri" | "run"
-                        ));
+                    || matches!(isolate_member, Some("spawn" | "spawnUri" | "run"));
+                // A spawned isolate group runs code no tester report covers.
+                if isolate_member == Some("spawnUri") {
+                    sites.push(site(SiteKind::Drift));
+                }
                 out.engine_shared |= matches!(
                     lexeme,
                     "FontLoader" | "loadFontFromList" | "IsolateNameServer"
@@ -886,6 +947,7 @@ fn read_runtime_inputs(
                     ("Platform", "script" | "executableArguments") => {
                         out.launch = true;
                         out.ambient = true;
+                        sites.push(site(SiteKind::Launch));
                     }
                     _ => {}
                 }
@@ -917,7 +979,24 @@ fn read_runtime_inputs(
             _ => {}
         }
     }
-    out.triggers.extend(found);
+    for (trigger, column) in &found {
+        let kind = match trigger.kind {
+            TriggerKind::Drift => SiteKind::Drift,
+            TriggerKind::Http => SiteKind::Http,
+            TriggerKind::Clock => SiteKind::Clock,
+            TriggerKind::EnvOpaque | TriggerKind::NoCache => continue,
+        };
+        sites.push(Site {
+            kind,
+            line: trigger.line,
+            column: *column,
+        });
+    }
+    sites.sort_unstable_by_key(|site| (site.line, site.column));
+    sites.dedup();
+    out.sites = sites;
+    out.triggers
+        .extend(found.into_iter().map(|(trigger, _)| trigger));
     out.located |= out.ambient;
     out.path_literals.sort_unstable();
     out.path_literals.dedup();
@@ -927,6 +1006,14 @@ fn read_runtime_inputs(
     out.absolute_io_paths.dedup();
     out.env_reads.sort_unstable();
     out.env_reads.dedup();
+}
+
+/// The 1-based UTF-16 column of byte `offset` in `source`: the unit the
+/// VM's script position tables count in.
+fn utf16_column(source: &str, offset: usize) -> u32 {
+    let start = source[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let width: usize = source[start..offset].chars().map(char::len_utf16).sum();
+    u32::try_from(width + 1).unwrap_or(u32::MAX)
 }
 
 /// One `Platform.environment` access at `at` (the token index just past the
@@ -1558,6 +1645,42 @@ void main() {
                 .is_empty()
         );
         assert!(of("void main() {}").triggers.is_empty());
+    }
+
+    /// Every call site of a guarded read is recorded at its first token,
+    /// in UTF-16 columns (the VM's unit), imports excluded; a spawned
+    /// isolate group and a launch read are sites too.
+    #[test]
+    fn sites_record_every_call_site() {
+        let facts = of("import 'package:http/http.dart';\n\
+             void main() {\n\
+               /* 注释 */ Process.run('ls', []); Process.run('ls', []);\n\
+               Isolate.spawnUri(u, [], null);\n\
+               print(Platform.script);\n\
+               HttpClient();\n\
+             }\n");
+        let sites: Vec<(SiteKind, u32, u32)> = facts
+            .sites
+            .iter()
+            .map(|site| (site.kind, site.line, site.column))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (SiteKind::Drift, 3, 10),
+                (SiteKind::Drift, 3, 33),
+                (SiteKind::Drift, 4, 1),
+                (SiteKind::Launch, 5, 7),
+                (SiteKind::Http, 6, 1),
+            ]
+        );
+        assert_eq!(
+            facts
+                .first_import(TriggerKind::Http)
+                .map(|t| t.label.as_str()),
+            Some("import package:http/http.dart")
+        );
+        assert!(facts.first_import(TriggerKind::Drift).is_none());
     }
 
     /// The flutter test binding counts only when `main` installs it before

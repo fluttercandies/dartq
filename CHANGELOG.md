@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- test (flutter): runtime-proven cache guards. A drifting, HTTP or
+  wall-clock read reachable through the import closure no longer refuses
+  the suite: every call site of one (`SecureSocket.startConnect`,
+  `Process.run`, `HttpClient()`, `DateTime.now`, `Isolate.spawnUri`, and
+  the sites inside a hosted `dio`/`http`/`grpc`/`clock`… package an
+  import trigger names) becomes a guard, and a suite's green outcome is
+  cached only when its grouped tester — run with its VM service on —
+  reports the innermost function enclosing every guard uncompiled after
+  the suite (the JIT compiles before it calls; code no function encloses
+  counts as run). A tester that compiled a guarded function retires, so
+  every suite is judged on code only it could have compiled. A stock run
+  never caches a guarded suite; `dart:ffi` still refuses. Launch reads
+  (`Platform.script`, `Platform.executableArguments`) are guarded the
+  same way instead of sending the suite to the stock tool: one that ran
+  reruns the suite stock.
+- test (flutter): a red suite's stock outcome (each test's name and
+  result) is recorded under its key, and a later grouped run of the same
+  inputs reporting the very same outcome is final instead of rerunning
+  under the stock tool. Failures are still never replayed.
+
+### Changed
+
+- test (flutter): the grouped pass compiles every hostable suite of the
+  package whichever subset it runs, so a run of unchanged code adopts
+  the previous kernels (and runs even a single suite grouped); kernels
+  key on the result cache's code digests instead of a second closure
+  read; placement reads the cache's stamps; the stamp index keeps every
+  file stamped in a run across the post-run re-key; the compile recipe
+  ignores the variables result keys ignore (the tester gets their
+  current values) and no longer re-probes every run when every build
+  hook is a pub-cache package's and its installed assets are unchanged;
+  red suites' durations rank the dispatch order too.
+
 - analyze (official path): the plugin sidecar. On a workspace whose
   context-root `analysis_options.yaml` configures new-style `plugins:`,
   the resident daemon starts the analysis server under an options

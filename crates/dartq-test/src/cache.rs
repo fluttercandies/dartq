@@ -110,7 +110,7 @@
 //! is never frozen into a cached verdict.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
-use crate::deps::{FileFacts, Trigger, TriggerKind};
+use crate::deps::{FileFacts, Site, SiteKind, Trigger, TriggerKind};
 use crate::stamp::{Stamps, package_files, write_atomic};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -351,7 +351,78 @@ pub struct Cache {
     /// Per-suite [`RefusalDetail`] of the same call: the refusal kind
     /// plus the closure file and reads that decided it.
     refusal_details: Vec<Option<RefusalDetail>>,
+    /// Per-suite [`Guard`]s of the same call (empty where the suite
+    /// refused or reaches none).
+    guards: Vec<Vec<Guard>>,
+    /// The keys of that call whose suite carries a guard: [`Self::stage`]
+    /// publishes one only for a run that proved its guards unexecuted.
+    guarded: FxHashSet<String>,
+    /// Stock-run outcomes of red suites staged by [`Self::confirm`],
+    /// published by [`Self::commit`] like results.
+    confirms: FxHashMap<String, Outcome>,
+    /// Per-suite digest of what compiling it reads (see
+    /// [`Self::code_digests`]).
+    code_digests: Vec<Option<String>>,
 }
+
+/// What a suite's run decided, test by test: each test's name, result
+/// (`success`, `failure`, `error`), and its skipped and hidden flags,
+/// sorted. Two runs with equal outcomes report the same verdict for every
+/// test, whatever their timing, output or error text.
+pub type Outcome = Vec<(String, String, bool, bool)>;
+
+/// The [`Outcome`] of one suite's events.
+#[must_use]
+pub fn outcome(events: &[crate::event::Json]) -> Outcome {
+    let mut names: FxHashMap<u64, &str> = FxHashMap::default();
+    let mut out = Outcome::new();
+    for event in events {
+        match event.kind() {
+            "testStart" => {
+                if let (Some(id), Some(name)) = (
+                    event.u64_at(&["test", "id"]),
+                    event.str_at(&["test", "name"]),
+                ) {
+                    names.insert(id, name);
+                }
+            }
+            "testDone" => {
+                let flag = |key: &str| {
+                    event
+                        .get(key)
+                        .and_then(crate::event::Json::as_bool)
+                        .unwrap_or(false)
+                };
+                let name = event
+                    .u64_at(&["testID"])
+                    .and_then(|id| names.get(&id).copied())
+                    .unwrap_or_default();
+                out.push((
+                    name.to_owned(),
+                    event.str_at(&["result"]).unwrap_or_default().to_owned(),
+                    flag("skipped"),
+                    flag("hidden"),
+                ));
+            }
+            _ => {}
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// A call site whose execution makes a flutter suite's outcome
+/// uncacheable (see [`FileFacts::sites`]): its file and position.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Guard {
+    pub path: PathBuf,
+    pub site: Site,
+}
+
+/// What an `import` trigger of a hosted package expands to under guards:
+/// the [`Site`]s of every hosted file it reaches, or why they cannot be
+/// enumerated (a native-code import, an untrusted header).
+type HostedSites = FxHashMap<String, Result<Vec<(PathBuf, Site)>, String>>;
 
 impl Cache {
     /// Open the cache of the package at `root` (canonical), backed by the
@@ -380,6 +451,10 @@ impl Cache {
             staged: FxHashSet::default(),
             refusals: Vec::new(),
             refusal_details: Vec::new(),
+            guards: Vec::new(),
+            guarded: FxHashSet::default(),
+            confirms: FxHashMap::default(),
+            code_digests: Vec::new(),
         }
     }
 
@@ -509,6 +584,14 @@ impl Cache {
                 .flat_map(|(configs, _)| configs.iter().cloned()),
         );
         let graph = self.import_graph(&roots, &lib_dirs, &immutable)?;
+        // A flutter run can prove a call site unexecuted (the grouped
+        // runner reports which functions its tester compiled), so its
+        // drifting reads stand as guards instead of refusals.
+        let hosted = if runner.flutter {
+            Some(self.hosted_sites(&graph, &lib_dirs, &toolchain)?)
+        } else {
+            None
+        };
         let package = package_files(&self.root)?;
         let index = PathIndex::new(&self.root, &package);
 
@@ -529,7 +612,9 @@ impl Cache {
                 // shielded), and one that can take the binding's mock away
                 // unshields the suite too.
                 let mut wrapped_ids = Vec::new();
+                let mut wrapped_code = Vec::new();
                 let mut wrapped_data = FxHashSet::default();
+                let mut wrapped_guards = Vec::new();
                 let mut pinned = false;
                 let mut shield = runner.flutter;
                 let wrapper = wrappers.get(index_in_run);
@@ -538,13 +623,16 @@ impl Cache {
                         &self.root,
                         config,
                         false,
+                        hosted.as_ref(),
                         &package_ids,
                         &index,
                         &mut paths,
                         &mut memo,
                     )?;
                     wrapped_ids.extend(wrapped.ids);
+                    wrapped_code.extend(wrapped.code);
                     wrapped_data.extend(wrapped.data);
+                    wrapped_guards.extend(wrapped.guards);
                     pinned |= wrapped.pinned;
                     shield &= !wrapped.overrides;
                 }
@@ -552,13 +640,16 @@ impl Cache {
                     &self.root,
                     suite,
                     shield,
+                    hosted.as_ref(),
                     &package_ids,
                     &index,
                     &mut paths,
                     &mut memo,
                 )?;
                 inputs.ids.extend(wrapped_ids);
+                inputs.code.extend(wrapped_code);
                 inputs.data.extend(wrapped_data);
+                inputs.guards.extend(wrapped_guards);
                 inputs.pinned |= pinned;
                 if let Some((_, absent)) = wrapper {
                     // A wrapper candidate's absence and the pubspec's
@@ -608,16 +699,42 @@ impl Cache {
             .collect();
         let root = &self.root;
         let env_digest = LazyDigest::new();
-        let keys: Vec<Result<String, RefusalDetail>> = inputs
+        let keyed: Vec<Result<(String, String, Vec<Guard>), RefusalDetail>> = inputs
             .into_par_iter()
             .zip(suites.par_iter())
             .map(|(inputs, suite)| {
                 let SuiteInputs {
                     mut ids,
+                    mut code,
                     data,
                     pinned,
+                    mut guards,
                     ..
                 } = inputs?;
+                // What a compiler reads for the suite: its closure's
+                // significant content, the package inputs and the runner.
+                code.extend_from_slice(&dense.base_inputs);
+                code.sort_unstable_by_key(|&id| rank[id as usize]);
+                code.dedup();
+                let mut compiled = blake3::Hasher::new();
+                compiled.update(base.as_bytes());
+                for &id in &code {
+                    if let Some((leaf, _)) = &leaves[id as usize] {
+                        compiled.update(leaf);
+                    } else {
+                        compiled.update(&[0; 32]);
+                    }
+                }
+                let compiled = compiled.finalize().to_hex().to_string();
+                guards.sort_unstable_by_key(|&(path, site)| (path, site.line, site.column));
+                guards.dedup();
+                let guards: Vec<Guard> = guards
+                    .into_iter()
+                    .map(|(path, site)| Guard {
+                        path: interned_paths[path as usize].clone(),
+                        site,
+                    })
+                    .collect();
                 ids.sort_unstable_by_key(|&id| rank[id as usize]);
                 ids.dedup();
                 // The environment's suite half: the names this suite's
@@ -702,9 +819,30 @@ impl Cache {
                 if env_opaque_dep {
                     hasher.update(&env_digest.get());
                 }
-                Ok(hasher.finalize().to_hex().to_string())
+                Ok((hasher.finalize().to_hex().to_string(), compiled, guards))
             })
             .collect();
+        let mut keys: Vec<Result<String, RefusalDetail>> = Vec::with_capacity(keyed.len());
+        self.guards.clear();
+        self.guarded.clear();
+        self.code_digests.clear();
+        for keyed in keyed {
+            match keyed {
+                Ok((key, compiled, guards)) => {
+                    if !guards.is_empty() {
+                        self.guarded.insert(key.clone());
+                    }
+                    self.guards.push(guards);
+                    self.code_digests.push(Some(compiled));
+                    keys.push(Ok(key));
+                }
+                Err(detail) => {
+                    self.guards.push(Vec::new());
+                    self.code_digests.push(None);
+                    keys.push(Err(detail));
+                }
+            }
+        }
         self.refusals = keys
             .iter()
             .map(|key| key.as_ref().err().map(|detail| detail.refusal))
@@ -728,6 +866,125 @@ impl Cache {
     #[must_use]
     pub fn refusal_details(&self) -> &[Option<RefusalDetail>] {
         &self.refusal_details
+    }
+
+    /// A digest of everything compiling each suite of the last
+    /// [`Self::keys`]/[`Self::rekey`] call reads — its import closure's
+    /// significant content (its `flutter_test_config.dart`'s included),
+    /// the package inputs and the runner identity — from the same stamps
+    /// that keyed it (`None` where the suite refused). Unlike the key it
+    /// ignores data the suite reads at run time.
+    #[must_use]
+    pub fn code_digests(&self) -> &[Option<String>] {
+        &self.code_digests
+    }
+
+    /// The [`Guard`]s of each suite of the last [`Self::keys`]/
+    /// [`Self::rekey`] call, in that call's suite order: the call sites a
+    /// run must prove unexecuted before [`Self::stage`] keeps its outcome.
+    #[must_use]
+    pub fn guards(&self) -> &[Vec<Guard>] {
+        &self.guards
+    }
+
+    /// The sites behind every hosted-package `import` trigger in `graph`
+    /// (see [`HostedSites`]). Keys never enter hosted packages — the lock
+    /// pins them — so their files are walked here for sites only, through
+    /// their own imports; toolchain files are the framework's and stay
+    /// out, as they do for every other read.
+    fn hosted_sites(
+        &mut self,
+        graph: &FxHashMap<PathBuf, Node>,
+        lib_dirs: &FxHashMap<&str, &Path>,
+        toolchain: &[PathBuf],
+    ) -> io::Result<HostedSites> {
+        let mut entries: Vec<String> = graph
+            .values()
+            .filter_map(|node| match node {
+                Node::File {
+                    facts: Some(facts), ..
+                } => Some(facts),
+                _ => None,
+            })
+            .flat_map(|facts| facts.triggers.iter())
+            .filter(|trigger| {
+                matches!(
+                    trigger.kind,
+                    TriggerKind::Drift | TriggerKind::Http | TriggerKind::Clock
+                )
+            })
+            .filter_map(|trigger| trigger.label.strip_prefix("import "))
+            .map(str::to_owned)
+            .collect();
+        entries.sort_unstable();
+        entries.dedup();
+        let mut out = HostedSites::default();
+        for uri in entries {
+            let sites = self.hosted_closure_sites(&uri, lib_dirs, toolchain)?;
+            out.insert(uri, sites);
+        }
+        Ok(out)
+    }
+
+    /// The sites of every file the hosted library `uri` reaches.
+    fn hosted_closure_sites(
+        &mut self,
+        uri: &str,
+        lib_dirs: &FxHashMap<&str, &Path>,
+        toolchain: &[PathBuf],
+    ) -> io::Result<Result<Vec<(PathBuf, Site)>, String>> {
+        // `dart:ffi` resolves to no file: native code has no site.
+        let Some(Some(start)) = resolve_uri(Path::new("/"), uri, lib_dirs) else {
+            return Ok(Err(format!("{uri} has no call sites to guard")));
+        };
+        let mut sites = Vec::new();
+        let mut seen: FxHashSet<PathBuf> = FxHashSet::default();
+        seen.insert(start.clone());
+        let mut frontier = vec![start];
+        while !frontier.is_empty() {
+            self.stamps.stamp(frontier.clone())?;
+            let mut next = Vec::new();
+            for path in frontier.drain(..) {
+                if toolchain.iter().any(|dir| path.starts_with(dir)) {
+                    continue;
+                }
+                let Some(facts) = self.stamps.get(&path).and_then(|entry| entry.facts.clone())
+                else {
+                    return Ok(Err(format!("{} cannot be read", path.display())));
+                };
+                if facts.opaque {
+                    return Ok(Err(format!("{} has an opaque header", path.display())));
+                }
+                if facts.uris.iter().any(|uri| uri == "dart:ffi") {
+                    return Ok(Err(format!("{} imports dart:ffi", path.display())));
+                }
+                sites.extend(
+                    facts
+                        .sites
+                        .iter()
+                        .filter(|site| site.kind != SiteKind::Launch)
+                        .map(|site| (path.clone(), *site)),
+                );
+                for dep_uri in &facts.uris {
+                    match resolve_uri(&path, dep_uri, lib_dirs) {
+                        None => {
+                            return Ok(Err(format!(
+                                "{} imports unresolvable {dep_uri}",
+                                path.display()
+                            )));
+                        }
+                        Some(None) => {}
+                        Some(Some(dep)) => {
+                            if seen.insert(dep.clone()) {
+                                next.push(dep);
+                            }
+                        }
+                    }
+                }
+            }
+            frontier = next;
+        }
+        Ok(Ok(sites))
     }
 }
 
@@ -861,7 +1118,7 @@ impl Cache {
 }
 
 /// The `IGNORE_ENV_VAR` opt-out, parsed into name/prefix patterns.
-fn env_ignore_patterns() -> Vec<String> {
+pub(crate) fn env_ignore_patterns() -> Vec<String> {
     std::env::var(IGNORE_ENV_VAR)
         .unwrap_or_default()
         .split(',')
@@ -874,7 +1131,7 @@ fn env_ignore_patterns() -> Vec<String> {
 /// A variable every key ignores: a shell/terminal volatile
 /// ([`VOLATILE_ENV`]) or one the operator opted out of through
 /// `IGNORE_ENV_VAR` (a trailing `*` matches a prefix).
-fn env_ignored(name: &str, ignored: &[String]) -> bool {
+pub(crate) fn env_ignored(name: &str, ignored: &[String]) -> bool {
     VOLATILE_ENV.contains(&name)
         || ignored
             .iter()
@@ -1293,6 +1550,8 @@ impl RefusalDetail {
 struct SuiteInputs {
     /// Interned input paths, in discovery order, possibly repeated.
     ids: Vec<u32>,
+    /// The [`Self::ids`] the suite compiles: its import closure's files.
+    code: Vec<u32>,
     /// The ids of [`Self::ids`] the suite reaches as **data it reads**
     /// (a path literal, a manifest entry, an absolute-path input, the
     /// whole-package widening) rather than as code it compiles: they key
@@ -1305,6 +1564,10 @@ struct SuiteInputs {
     /// A closure file can take the flutter test binding's mock
     /// `HttpClient` away ([`FileFacts::http_overrides`]).
     overrides: bool,
+    /// Interned path id and position of every call site whose execution
+    /// the run must disprove before the outcome is cached (only under
+    /// guards, see [`Dense::suite_inputs`]).
+    guards: Vec<(u32, Site)>,
 }
 
 /// The import graph over dense ids: each file is interned once and its
@@ -1491,6 +1754,7 @@ impl Dense {
         root: &Path,
         suite: &Path,
         shield: bool,
+        hosted: Option<&HostedSites>,
         package: &[u32],
         index: &PathIndex,
         paths: &mut Interner,
@@ -1507,6 +1771,7 @@ impl Dense {
         }
         let nodes = self.path_of.len();
         let mut inputs = self.base_inputs.clone();
+        let mut code: Vec<u32> = Vec::new();
         let mut data: FxHashSet<u32> = FxHashSet::default();
         let mut seen = vec![false; nodes];
         // `parent[n]` = the node whose import first queued `n`.
@@ -1520,9 +1785,10 @@ impl Dense {
                 .as_ref()
                 .is_some_and(|facts| facts.test_binding);
         let mut overrides = false;
-        let mut deferred_http: Option<u32> = None;
+        let mut deferred_http: Vec<u32> = Vec::new();
         let mut whole_package = false;
         let mut pinned = false;
+        let mut guards: Vec<(u32, Site)> = Vec::new();
         while let Some(node) = stack.pop() {
             let at = node;
             let node = node as usize;
@@ -1535,6 +1801,7 @@ impl Dense {
                 return Err(detail);
             }
             inputs.push(self.path_of[node]);
+            code.push(self.path_of[node]);
             for &dep in &self.deps[node] {
                 if !seen[dep as usize] {
                     if parent[dep as usize] == u32::MAX && dep != start {
@@ -1559,17 +1826,41 @@ impl Dense {
             }
             overrides |= facts.http_overrides;
             if !facts.attested {
-                if let Some(trigger) = facts.first(TriggerKind::Drift) {
-                    return Err(self.witness(
-                        at,
-                        &parent,
-                        Refusal::Nondeterministic,
-                        Some(trigger),
-                        paths,
-                    ));
+                match hosted {
+                    // Under guards every drifting read stands as its sites
+                    // (`Isolate.spawnUri` included, which no trigger names).
+                    Some(hosted) => {
+                        if let Err(trigger) = self.guard_reads(
+                            at,
+                            facts,
+                            TriggerKind::Drift,
+                            hosted,
+                            paths,
+                            &mut guards,
+                        ) {
+                            return Err(self.witness(
+                                at,
+                                &parent,
+                                Refusal::Nondeterministic,
+                                Some(trigger),
+                                paths,
+                            ));
+                        }
+                    }
+                    None => {
+                        if let Some(trigger) = facts.first(TriggerKind::Drift) {
+                            return Err(self.witness(
+                                at,
+                                &parent,
+                                Refusal::Nondeterministic,
+                                Some(trigger),
+                                paths,
+                            ));
+                        }
+                    }
                 }
-                if facts.http_read() && deferred_http.is_none() {
-                    deferred_http = Some(at);
+                if facts.http_read() {
+                    deferred_http.push(at);
                 }
             }
             // An absolute literal refuses the suite only when it sits in a
@@ -1610,13 +1901,18 @@ impl Dense {
             if !facts.attested
                 && let Some(trigger) = facts.first(TriggerKind::Clock)
             {
-                return Err(self.witness(
-                    at,
-                    &parent,
-                    Refusal::Nondeterministic,
-                    Some(trigger),
-                    paths,
-                ));
+                let unguarded = hosted.map_or(Err(trigger), |hosted| {
+                    self.guard_reads(at, facts, TriggerKind::Clock, hosted, paths, &mut guards)
+                });
+                if let Err(trigger) = unguarded {
+                    return Err(self.witness(
+                        at,
+                        &parent,
+                        Refusal::Nondeterministic,
+                        Some(trigger),
+                        paths,
+                    ));
+                }
             }
             pinned |= facts.located && !facts.portable;
             for literal in &facts.path_literals {
@@ -1633,13 +1929,27 @@ impl Dense {
                 data.extend(named.iter().copied());
             }
         }
-        if let Some(node) = deferred_http
-            && !(binding && !overrides)
-        {
-            let trigger = self.facts[node as usize]
-                .as_deref()
-                .and_then(|facts| facts.first(TriggerKind::Http));
-            return Err(self.witness(node, &parent, Refusal::Nondeterministic, trigger, paths));
+        if !(binding && !overrides) {
+            for &node in &deferred_http {
+                let facts = self.facts[node as usize]
+                    .as_deref()
+                    .expect("an HTTP read comes from a file's facts");
+                let unguarded = match hosted {
+                    Some(hosted) => {
+                        self.guard_reads(node, facts, TriggerKind::Http, hosted, paths, &mut guards)
+                    }
+                    None => Err(facts.first(TriggerKind::Http).expect("an HTTP read")),
+                };
+                if let Err(trigger) = unguarded {
+                    return Err(self.witness(
+                        node,
+                        &parent,
+                        Refusal::Nondeterministic,
+                        Some(trigger),
+                        paths,
+                    ));
+                }
+            }
         }
         if whole_package {
             inputs.extend_from_slice(package);
@@ -1649,10 +1959,60 @@ impl Dense {
         }
         Ok(SuiteInputs {
             ids: inputs,
+            code,
             data,
             pinned,
             overrides,
+            guards,
         })
+    }
+
+    /// Stand `node`'s reads of `kind` as guards: its own sites of the
+    /// kind, and for each hosted-package `import` trigger of the kind the
+    /// sites of every file that import reaches ([`HostedSites`]: drifting
+    /// and HTTP sites, plus wall-clock ones behind a clock import). The
+    /// trigger no site can stand for — a native-code import, a hosted
+    /// closure that cannot be walked — is the `Err`.
+    fn guard_reads<'f>(
+        &self,
+        node: u32,
+        facts: &'f FileFacts,
+        kind: TriggerKind,
+        hosted: &HostedSites,
+        paths: &mut Interner,
+        guards: &mut Vec<(u32, Site)>,
+    ) -> Result<(), &'f Trigger> {
+        let site_kind = match kind {
+            TriggerKind::Drift => SiteKind::Drift,
+            TriggerKind::Http => SiteKind::Http,
+            TriggerKind::Clock => SiteKind::Clock,
+            TriggerKind::EnvOpaque | TriggerKind::NoCache => {
+                unreachable!("only reads stand as guards")
+            }
+        };
+        let path = self.path_of[node as usize];
+        guards.extend(facts.sites_of(site_kind).map(|site| (path, *site)));
+        for trigger in &facts.triggers {
+            let Some(uri) = trigger.label.strip_prefix("import ") else {
+                continue;
+            };
+            if trigger.kind != kind {
+                continue;
+            }
+            let Some(Ok(sites)) = hosted.get(uri) else {
+                return Err(trigger);
+            };
+            guards.extend(
+                sites
+                    .iter()
+                    .filter(|(_, site)| {
+                        matches!(site.kind, SiteKind::Drift | SiteKind::Http)
+                            || site.kind == site_kind
+                    })
+                    .map(|(file, site)| (paths.intern(file), *site)),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1740,12 +2100,22 @@ impl Cache {
 
     /// Write a green suite's events under `key` into this process's
     /// staging area, holding nothing in memory. The entry becomes visible
-    /// to lookups only through [`Self::commit`].
+    /// to lookups only through [`Self::commit`]. `proven`: the run that
+    /// produced the events proved every [`Guard`] of the suite
+    /// unexecuted; a guarded key whose run did not is never staged.
     ///
     /// # Errors
     ///
     /// I/O failures writing the staged entry.
-    pub fn stage(&mut self, key: &str, events: &[crate::event::Json]) -> io::Result<()> {
+    pub fn stage(
+        &mut self,
+        key: &str,
+        events: &[crate::event::Json],
+        proven: bool,
+    ) -> io::Result<()> {
+        if !proven && self.guarded.contains(key) {
+            return Ok(());
+        }
         #[derive(Serialize)]
         struct Staged<'a> {
             format: &'a str,
@@ -1774,6 +2144,42 @@ impl Cache {
         Ok(())
     }
 
+    /// Stage the outcome a stock run of the suite under `key` reported,
+    /// published by [`Self::commit`] once the key is verified. Nothing is
+    /// ever replayed from it: it only lets [`Self::confirmed`] accept a
+    /// later grouped run of the same inputs that reports the very same
+    /// outcome — one the stock tool demonstrably produces for them.
+    pub fn confirm(&mut self, key: &str, events: &[crate::event::Json]) {
+        self.confirms.insert(key.to_owned(), outcome(events));
+    }
+
+    /// The outcome a stock run reported under `key`, if one was
+    /// published ([`Self::confirm`]).
+    #[must_use]
+    pub fn confirmed(&self, key: &str) -> Option<Outcome> {
+        #[derive(Deserialize)]
+        struct Confirmed {
+            format: String,
+            outcome: Outcome,
+        }
+        std::fs::read(self.confirm_path(key))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Confirmed>(&bytes).ok())
+            .filter(|stored| stored.format == FORMAT)
+            .map(|stored| stored.outcome)
+    }
+
+    /// `<store>/.confirm/<first two hex digits>/<key>.json` (a hidden
+    /// directory: outcomes are a few hundred bytes per red suite and stay
+    /// out of the result entries' prune).
+    fn confirm_path(&self, key: &str) -> PathBuf {
+        let shard = key.get(..2).unwrap_or("__");
+        self.store
+            .join(".confirm")
+            .join(shard)
+            .join(format!("{key}.json"))
+    }
+
     /// Publish the staged entries whose keys are in `verified` and discard
     /// every other staged entry.
     ///
@@ -1781,6 +2187,21 @@ impl Cache {
     ///
     /// I/O failures moving an entry into the store.
     pub fn commit(&mut self, verified: &FxHashSet<String>) -> io::Result<()> {
+        for (key, outcome) in std::mem::take(&mut self.confirms) {
+            if !verified.contains(&key) {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "format": FORMAT,
+                "outcome": outcome,
+            }))
+            .map_err(io::Error::other)?;
+            let path = self.confirm_path(&key);
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            write_atomic(&path, &bytes)?;
+        }
         for key in std::mem::take(&mut self.staged) {
             let staged = self.staging.join(format!("{key}.json"));
             if verified.contains(&key) {
@@ -1801,6 +2222,24 @@ impl Cache {
     #[must_use]
     pub fn staged(&self) -> &FxHashSet<String> {
         &self.staged
+    }
+
+    /// Stamp `paths` (unchanged files cost a stat, and their facts persist
+    /// with the index) and return each one's facts (`None` for a file that
+    /// is absent or not Dart).
+    ///
+    /// # Errors
+    ///
+    /// I/O failures other than a file being absent.
+    pub fn stamped_facts(
+        &mut self,
+        paths: Vec<PathBuf>,
+    ) -> io::Result<Vec<Option<Arc<FileFacts>>>> {
+        self.stamps.stamp(paths.clone())?;
+        Ok(paths
+            .iter()
+            .map(|path| self.stamps.get(path).and_then(|entry| entry.facts.clone()))
+            .collect())
     }
 
     /// The facts stamped for `path` (the same pass that keyed this run
@@ -1982,9 +2421,9 @@ mod tests {
         // the previous revision's entry stays addressable too.
         let key = third[0].clone().expect("key");
         let old = first[0].clone().expect("key");
-        cache.stage(&old, &[]).expect("stage");
-        cache.stage(&key, &[]).expect("stage");
-        cache.stage("unverified", &[]).expect("stage");
+        cache.stage(&old, &[], false).expect("stage");
+        cache.stage(&key, &[], false).expect("stage");
+        cache.stage("unverified", &[], false).expect("stage");
         let verified: FxHashSet<String> = [old.clone(), key.clone()].into_iter().collect();
         cache.commit(&verified).expect("commit");
         cache.save().expect("save");
@@ -2090,7 +2529,7 @@ mod tests {
             .iter()
             .map(|line| crate::event::parse(line).expect("event"))
             .collect();
-        cache.stage(&key, &events).expect("stage");
+        cache.stage(&key, &events, false).expect("stage");
         cache
             .commit(&[key.clone()].into_iter().collect())
             .expect("commit");
@@ -2189,7 +2628,7 @@ mod tests {
         );
 
         let shared_key = keys_a[0].clone().expect("key");
-        a.stage(&shared_key, &[]).expect("stage");
+        a.stage(&shared_key, &[], false).expect("stage");
         assert!(b.lookup(&shared_key).is_none(), "a staged entry is private");
         a.commit(&[shared_key].into_iter().collect())
             .expect("commit");
@@ -2513,16 +2952,169 @@ mod tests {
             keys[0].is_some(),
             "the binding's mock answers every request"
         );
-        assert_eq!(keys[1], None, "code before the binding reaches the network");
-        assert_eq!(keys[2], None, "a closure that can remove the mock refuses");
+        assert!(cache.guards()[0].is_empty(), "nothing left to prove");
+        // Unshielded reads stand as guards on their call sites: the run
+        // caches the outcome only once it proved `HttpClient()` never ran.
+        let guard = Guard {
+            path: root.join("lib/api.dart"),
+            site: Site {
+                kind: SiteKind::Http,
+                line: 3,
+                column: 28,
+            },
+        };
+        assert!(keys[1].is_some(), "code before the binding is guarded");
+        assert_eq!(cache.guards()[1], [guard.clone()]);
+        assert!(
+            keys[2].is_some(),
+            "a closure that can remove the mock is guarded"
+        );
+        assert_eq!(cache.guards()[2], [guard]);
+        let key = keys[1].clone().expect("key");
+        cache.stage(&key, &[], false).expect("stage");
+        assert!(
+            cache.staged().is_empty(),
+            "an unproven guarded run is never staged"
+        );
+        cache.stage(&key, &[], true).expect("stage");
+        assert!(cache.staged().contains(&key));
+        let plain = cache.rekey(&suites, runner(&bin)).expect("keys");
+        assert_eq!(plain[0], None, "a plain dart run installs no binding");
+        assert_eq!(plain[1], None, "a plain dart run proves no site unexecuted");
         let detail = cache.refusal_details()[1].clone().expect("detail");
         assert_eq!(detail.refusal, Refusal::Nondeterministic);
         assert_eq!(
             detail.file.as_deref(),
             Some(root.join("lib/api.dart").as_path())
         );
-        let plain = cache.rekey(&suites, runner(&bin)).expect("keys");
-        assert_eq!(plain[0], None, "a plain dart run installs no binding");
+    }
+
+    /// A stock run's red outcome is published only for a verified key, and
+    /// matches a later run reporting the same verdict per test whatever
+    /// its timing.
+    #[test]
+    fn red_outcomes_publish_on_commit() {
+        let (tmp, root) = fixture();
+        let mut cache = Cache::with_store(&root, tmp.path().join("store"));
+        let events = |time: u64, result: &str| -> Vec<crate::event::Json> {
+            [
+                format!(r#"{{"test":{{"id":1,"name":"a","suiteID":0}},"type":"testStart","time":{time}}}"#),
+                format!(r#"{{"testID":1,"result":"{result}","skipped":false,"hidden":false,"type":"testDone","time":{time}}}"#),
+            ]
+            .iter()
+            .map(|line| crate::event::parse(line).expect("event"))
+            .collect()
+        };
+        cache.confirm("k1", &events(1, "failure"));
+        cache.confirm("k2", &events(1, "failure"));
+        assert!(cache.confirmed("k1").is_none(), "staged, not published");
+        cache
+            .commit(&["k1".to_owned()].into_iter().collect())
+            .expect("commit");
+        assert_eq!(cache.confirmed("k1"), Some(outcome(&events(9, "failure"))));
+        assert_ne!(cache.confirmed("k1"), Some(outcome(&events(1, "error"))));
+        assert!(
+            cache.confirmed("k2").is_none(),
+            "an unverified key publishes nothing"
+        );
+    }
+
+    /// Under guards a drifting read spelled as code is a guard on its
+    /// site, and a hosted package's import trigger expands to the sites of
+    /// the hosted files it reaches; native code, which has no site, still
+    /// refuses.
+    #[test]
+    fn flutter_guards_stand_for_drifting_reads() {
+        let (tmp, root) = fixture();
+        let hosted = tmp.path().join("pub-cache").join("hosted");
+        let write = |path: &Path, body: &str| {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, body).expect("write");
+        };
+        let grpc = hosted.join("grpc-1.0.0");
+        write(
+            &root.join(".dart_tool/package_config.json"),
+            &format!(
+                r#"{{"configVersion":2,"packages":[{{"name":"fx","rootUri":"../","packageUri":"lib/","languageVersion":"3.5"}},{{"name":"grpc","rootUri":"file://{}/","packageUri":"lib/","languageVersion":"3.5"}}],"pubCache":"file://{}"}}"#,
+                grpc.display(),
+                tmp.path().join("pub-cache").display()
+            ),
+        );
+        write(
+            &grpc.join("lib/grpc.dart"),
+            "export 'src/conn.dart';
+",
+        );
+        write(
+            &grpc.join("lib/src/conn.dart"),
+            "import 'dart:io';
+void open() {
+  Socket.connect('h', 1);
+}
+",
+        );
+        write(
+            &root.join("lib/net.dart"),
+            "import 'dart:io';
+import 'package:grpc/grpc.dart';
+void ping() { Process.run('x', []); Isolate.spawnUri(u, [], null); }
+",
+        );
+        write(
+            &root.join("lib/native.dart"),
+            "import 'dart:ffi';
+void f() {}
+",
+        );
+        write(
+            &root.join("test/net_test.dart"),
+            "import 'package:fx/net.dart';
+void main() {}
+",
+        );
+        write(
+            &root.join("test/native_test.dart"),
+            "import 'package:fx/native.dart';
+void main() {}
+",
+        );
+        let suites = vec![
+            root.join("test/net_test.dart"),
+            root.join("test/native_test.dart"),
+        ];
+        let bin = root.join("pubspec.yaml");
+        let mut cache = Cache::with_store(&root, tmp.path().join("store"));
+        let flutter = Runner {
+            bin: &bin,
+            args: &[],
+            flutter: true,
+        };
+        let keys = cache.keys(&suites, flutter).expect("keys");
+        assert!(keys[0].is_some());
+        let at = |path: PathBuf, line, column| Guard {
+            path,
+            site: Site {
+                kind: SiteKind::Drift,
+                line,
+                column,
+            },
+        };
+        let mut guards = cache.guards()[0].clone();
+        guards.sort_by_key(|guard| (guard.path.clone(), guard.site.column));
+        let mut wanted = vec![
+            at(grpc.join("lib/src/conn.dart"), 3, 3),
+            at(root.join("lib/net.dart"), 3, 15),
+            at(root.join("lib/net.dart"), 3, 37),
+        ];
+        wanted.sort_by_key(|guard| (guard.path.clone(), guard.site.column));
+        assert_eq!(guards, wanted);
+        assert_eq!(keys[1], None, "native code has no site to guard");
+        assert_eq!(
+            cache.refusal_details()[1]
+                .as_ref()
+                .map(|detail| detail.triggers.clone()),
+            Some(vec!["import dart:ffi".to_owned()])
+        );
     }
 
     /// The prune pass keeps the most recently used entries.
@@ -2603,7 +3195,7 @@ mod tests {
             .map(|line| crate::event::parse(&line).expect("event"))
             .to_vec()
         };
-        a.stage(&key, &events(&root_a)).expect("stage");
+        a.stage(&key, &events(&root_a), false).expect("stage");
         let verified: FxHashSet<String> = [key.clone()].into_iter().collect();
         a.commit(&verified).expect("commit");
 
@@ -2769,7 +3361,7 @@ mod tests {
         let (tmp, root) = fixture();
         let store = tmp.path().join("store");
         let mut cache = Cache::with_store(&root, store.clone());
-        cache.stage("deadbeef", &[]).expect("stage");
+        cache.stage("deadbeef", &[], false).expect("stage");
         assert!(cache.staging.is_dir());
         drop(cache);
         assert!(
@@ -3048,7 +3640,7 @@ mod tests {
         // disk, commit, and a fresh cache answers the stored events —
         // the second run replays instead of running stock.
         let key = keys[0].clone().expect("key");
-        cache.stage(&key, &[]).expect("stage");
+        cache.stage(&key, &[], false).expect("stage");
         let after = cache.rekey(&suites, runner).expect("rekey");
         assert_eq!(
             after[0].as_deref(),

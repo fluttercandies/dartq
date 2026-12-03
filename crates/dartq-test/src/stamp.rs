@@ -14,7 +14,7 @@
 #![allow(clippy::semicolon_if_nothing_returned)]
 use crate::deps::{FileFacts, data_paths, facts};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,6 +75,9 @@ pub struct Stamps {
     /// `None` = the file does not exist (a missing import target is an
     /// input too: creating it changes the outcome).
     current: FxHashMap<PathBuf, Option<(Entry, Stamp)>>,
+    /// Every path stamped this run, across [`Self::refresh`]es: the index
+    /// [`Self::save`] persists, so a re-stamp of a subset keeps the rest.
+    seen: FxHashSet<PathBuf>,
     started: SystemTime,
 }
 
@@ -91,6 +94,7 @@ impl Stamps {
         Self {
             prior,
             current: FxHashMap::default(),
+            seen: FxHashSet::default(),
             started: SystemTime::now(),
         }
     }
@@ -105,6 +109,7 @@ impl Stamps {
             .into_iter()
             .filter(|path| !self.current.contains_key(path))
             .collect();
+        self.seen.extend(fresh.iter().cloned());
         let prior = &self.prior;
         let started = self.started;
         let stamped: Vec<(PathBuf, Option<(Entry, Stamp)>)> = fresh
@@ -148,10 +153,15 @@ impl Stamps {
     ///
     /// I/O failures writing the index.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        // A path stamped before the last refresh and not since keeps the
+        // stamp it got then (refresh moved it into `prior`).
         let mut rows: Vec<(&PathBuf, &Stamp)> = self
-            .current
+            .seen
             .iter()
-            .filter_map(|(path, entry)| entry.as_ref().map(|(_, stamp)| (path, stamp)))
+            .filter_map(|path| match self.current.get(path) {
+                Some(entry) => entry.as_ref().map(|(_, stamp)| (path, stamp)),
+                None => self.prior.get(path).map(|stamp| (path, stamp)),
+            })
             .collect();
         rows.sort_unstable_by(|a, b| a.0.cmp(b.0));
         let bytes = serde_json::to_vec(&rows).map_err(io::Error::other)?;
@@ -387,5 +397,16 @@ mod tests {
             again.get(&root.join("lib/b.dart")).expect("b").digest,
             before
         );
+
+        // A refresh re-stamps a subset; the save still keeps every path
+        // this run stamped.
+        let mut stamps = Stamps::load(&index);
+        stamps.stamp(files.clone()).expect("stamp");
+        stamps.refresh();
+        stamps.stamp(vec![root.join("lib/a.dart")]).expect("stamp");
+        stamps.save(&index).expect("save");
+        let reloaded = Stamps::load(&index);
+        assert!(reloaded.prior.contains_key(&root.join("lib/b.dart")));
+        assert!(reloaded.prior.contains_key(&root.join("lib/a.dart")));
     }
 }

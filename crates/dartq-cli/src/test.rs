@@ -1857,7 +1857,7 @@ fn execute(plan: &Plan) -> io::Result<u8> {
                       cache: &mut Option<dartq_test::Cache>|
      -> io::Result<()> {
         if verdict_ok && let (Some(cache), Some(key)) = (cache.as_mut(), keys[index].as_deref()) {
-            cache.stage(key, &block.events)?;
+            cache.stage(key, &block.events, false)?;
             staged_keys.insert(index, key.to_owned());
         }
         slots[index] = Some(block.events);
@@ -1943,6 +1943,7 @@ fn execute(plan: &Plan) -> io::Result<u8> {
                         events: Vec::new(),
                         closed: true,
                         clean: false,
+                        proven: false,
                     };
                     settle(index, block, true, &mut slots, &mut cache)?;
                 }
@@ -1974,6 +1975,7 @@ fn execute(plan: &Plan) -> io::Result<u8> {
                     events,
                     closed: true,
                     clean: false,
+                    proven: false,
                 };
                 settle(index, block, true, &mut slots, &mut cache)?;
             } else {
@@ -3208,6 +3210,7 @@ mod tests {
             events: ok.clone(),
             closed: true,
             clean: false,
+            proven: false,
         };
         assert!(complete(&block));
         let cut = SuiteBlock {
@@ -3215,6 +3218,7 @@ mod tests {
             events: ok[..4].to_vec(),
             closed: true,
             clean: false,
+            proven: false,
         };
         assert!(!complete(&cut), "a started test never finished");
         let mut late = ok.clone();

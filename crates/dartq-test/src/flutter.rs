@@ -63,6 +63,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cache::Guard;
+
 /// Suites per compiled chunk. A chunk's kernel holds the framework once
 /// plus its suites; one tester process hosts one chunk at a time. Measured
 /// on a 3000-suite widget-test package: chunks of 300 compile in 0.4 s
@@ -285,6 +287,14 @@ pub struct Hosted {
     /// `setUpAll`-level effects twice with no complementary benefit, and a
     /// config that adds tests of its own would report them twice.
     pub shard_total: u32,
+    /// The call sites the run must prove unexecuted before the suite's
+    /// outcome may be cached ([`crate::Cache::guards`]): a tester that
+    /// compiled a function enclosing one reports the suite unproven.
+    pub guards: Vec<Guard>,
+    /// The launch reads of [`Hosting::launch`]: a tester that compiled a
+    /// function enclosing one reports the suite unclean, and it reruns
+    /// under the stock tool.
+    pub launch: Vec<Guard>,
 }
 
 /// The entry point of one chunk: the fixed tester part, the chunk's
@@ -335,6 +345,44 @@ pub fn chunk_entry(index: usize, suites: &[(usize, &Hosted)]) -> String {
         );
     }
     src
+}
+
+/// Every package's `lib/` directory in the resolution at `packages`.
+fn package_libs(packages: &Path) -> Vec<(String, PathBuf)> {
+    let Some(config) = std::fs::read_to_string(packages)
+        .ok()
+        .and_then(|text| dartq_pub::PackageConfig::parse(&text).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(resolved) = packages.parent().and_then(|dir| config.resolve(dir).ok()) else {
+        return Vec::new();
+    };
+    resolved
+        .into_iter()
+        .map(|package| (package.name, package.lib_dir))
+        .collect()
+}
+
+/// The script URIs a compiled program may load `path` under: its `file:`
+/// URI and, inside a package's `lib/`, its `package:` URI. Empty when a
+/// spelling needs percent-escapes, whose form the compiler may not share:
+/// the tester then cannot prove the site unexecuted.
+fn script_uris(path: &Path, libs: &[(String, PathBuf)]) -> Vec<String> {
+    let mut out = vec![file_uri(path)];
+    for (name, lib) in libs {
+        if let Ok(rel) = path.strip_prefix(lib) {
+            let segments: Vec<String> = rel
+                .components()
+                .map(|part| crate::cache::encode_uri_segment(&part.as_os_str().to_string_lossy()))
+                .collect();
+            out.push(format!("package:{name}/{}", segments.join("/")));
+        }
+    }
+    if out.iter().any(|uri| uri.contains('%')) {
+        out.clear();
+    }
+    out
 }
 
 /// `Uri.file(path)` for an absolute path, as the tool writes suite URLs.
@@ -616,7 +664,11 @@ pub struct Plan<'a> {
     /// The project's package configuration.
     pub packages: &'a Path,
     pub recipe: &'a Recipe,
+    /// Every suite the kernels hold, in dispatch order.
     pub suites: &'a [Hosted],
+    /// Which of [`Self::suites`] this pass runs: the rest only keep the
+    /// chunk layout (and so its kernels) the same whichever subset runs.
+    pub runs: &'a [bool],
     /// The `package:test` arguments the tool would pass (`--no-color`,
     /// filters, `--chain-stack-traces`, …), before `--`.
     pub runner_args: &'a [String],
@@ -671,18 +723,9 @@ fn shard_spelling(path: &Path, shard: u32) -> String {
     out
 }
 
-/// Run `plan.suites` through the grouped pass: chunks compile in the
-/// background, one after another, while the runner already runs the
-/// suites of the chunks done; each suite's block reaches `cfg.sink` as the
-/// suite settles.
-///
-/// # Errors
-///
-/// I/O failures writing the work files or starting the processes.
-pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crate::ExecError> {
-    let dir = work_dir(plan.root);
-    std::fs::create_dir_all(&dir)?;
-    let runner = runner_kernel(plan.vm, plan.tool_packages, &dir)?;
+/// The chunk layout of `plan`: its rows (a sharded suite occupies one per
+/// shard) and the row indices of each chunk.
+fn layout(plan: &Plan<'_>) -> (Vec<Row>, Vec<Vec<usize>>) {
     // Chunk membership and each member's `local` (its `_s{local}`
     // entrypoint label) are canonical — members sorted by suite path —
     // so the chunk's compiled kernel is a pure function of *which* suites
@@ -706,6 +749,39 @@ pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crat
         .chunks(CHUNK)
         .map(<[usize]>::to_vec)
         .collect();
+    (rows, chunks)
+}
+
+/// Whether every chunk kernel `plan` needs is already compiled from its
+/// current inputs, so the pass would start running at once.
+#[must_use]
+pub fn adoptable(plan: &Plan<'_>) -> bool {
+    let dir = work_dir(plan.root);
+    let (rows, chunks) = layout(plan);
+    chunk_keys(plan, &rows, &chunks)
+        .iter()
+        .enumerate()
+        .all(|(index, wanted)| {
+            let kernel = dir.join(format!("chunk{index}.dill"));
+            kernel.is_file()
+                && std::fs::read_to_string(kernel.with_extension("dill.key"))
+                    .is_ok_and(|stored| stored.trim() == wanted)
+        })
+}
+
+/// Run `plan.suites` through the grouped pass: chunks compile in the
+/// background, one after another, while the runner already runs the
+/// suites of the chunks done; each suite's block reaches `cfg.sink` as the
+/// suite settles.
+///
+/// # Errors
+///
+/// I/O failures writing the work files or starting the processes.
+pub fn execute<'a>(plan: &Plan<'a>, cfg: &crate::ExecConfig) -> Result<Outcome, crate::ExecError> {
+    let dir = work_dir(plan.root);
+    std::fs::create_dir_all(&dir)?;
+    let runner = runner_kernel(plan.vm, plan.tool_packages, &dir)?;
+    let (rows, chunks) = layout(plan);
     let kernels: Vec<PathBuf> = (0..chunks.len())
         .map(|index| dir.join(format!("chunk{index}.dill")))
         .collect();
@@ -762,10 +838,49 @@ pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crat
         "FONTCONFIG_FILE".to_owned(),
         fonts.display().to_string().into(),
     );
+    // The recipe's snapshot of the variables its key ignores may be stale:
+    // the tool would hand its tester the values it inherits now.
+    let ignored = crate::cache::env_ignore_patterns();
+    let stale: Vec<String> = environment
+        .keys()
+        .filter(|name| crate::cache::env_ignored(name, &ignored))
+        .cloned()
+        .collect();
+    for name in stale {
+        environment.remove(&name);
+    }
+    for (name, value) in std::env::vars() {
+        if crate::cache::env_ignored(&name, &ignored) {
+            environment.insert(name, value.into());
+        }
+    }
+    // Every guard once, as the scripts the tester may have loaded it
+    // under; each row names its guards by index into this table.
+    let libs = package_libs(plan.packages);
+    let mut sites: Vec<serde_json::Value> = Vec::new();
+    let mut site_ids: rustc_hash::FxHashMap<&Guard, usize> = rustc_hash::FxHashMap::default();
+    let mut site_list = |guards: &'a [Guard], sites: &mut Vec<serde_json::Value>| -> Vec<usize> {
+        guards
+            .iter()
+            .map(|guard| {
+                *site_ids.entry(guard).or_insert_with(|| {
+                    sites.push(serde_json::json!([
+                        script_uris(&guard.path, &libs),
+                        guard.site.line,
+                        guard.site.column,
+                    ]));
+                    sites.len() - 1
+                })
+            })
+            .collect()
+    };
     let mut run_rows = Vec::with_capacity(rows.len());
     for (chunk, members) in chunks.iter().enumerate() {
         for (local, &row) in members.iter().enumerate() {
             let Row { suite, shard } = rows[row];
+            if !plan.runs[suite] {
+                continue;
+            }
             let suite = &plan.suites[suite];
             run_rows.push(serde_json::json!([
                 shard_spelling(&suite.path, shard),
@@ -774,6 +889,8 @@ pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crat
                 suite.fresh,
                 shard,
                 suite.shard_total,
+                site_list(&suite.guards, &mut sites),
+                site_list(&suite.launch, &mut sites),
             ]));
         }
     }
@@ -791,7 +908,7 @@ pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crat
     ]);
     // One argv entry per row: a sharded suite's two rows stay adjacent, so
     // its shard engines co-start on two testers.
-    for suite in plan.suites {
+    for (suite, _) in plan.suites.iter().zip(plan.runs).filter(|(_, runs)| **runs) {
         for shard in 0..suite.shard_total {
             args.push(shard_spelling(&suite.path, shard));
         }
@@ -802,6 +919,7 @@ pub fn execute(plan: &Plan<'_>, cfg: &crate::ExecConfig) -> Result<Outcome, crat
         "chunks": kernels.iter().map(|kernel| kernel.display().to_string()).collect::<Vec<_>>(),
         "concurrency": plan.concurrency.max(1),
         "suites": run_rows,
+        "sites": sites,
         "args": args,
     });
     let config_path = dir.join("run.json");
@@ -1027,32 +1145,45 @@ pub enum Placement {
     Shared,
     /// In a tester of its own ([`crate::deps::FileFacts::engine_shared`]).
     Fresh,
-    /// Under the stock tool: it observes how its process was launched
-    /// ([`crate::deps::FileFacts::launch`]), or its import closure cannot
-    /// be read with certainty.
+    /// Under the stock tool: its import closure cannot be read with
+    /// certainty, so no [`Hosting::launch`] list could be complete.
     Stock,
 }
 
 /// Where a suite runs and whether its author opted it into intra-suite
 /// sharding ([`crate::deps::FileFacts::shardable`], read from the suite's
 /// own file only — a marker inside a helper means nothing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hosting {
     pub placement: Placement,
     /// The suite file carries `// dartq: shardable`.
     pub shardable: bool,
+    /// The launch reads ([`crate::deps::SiteKind::Launch`]) of the suite's
+    /// closure and its `flutter_test_config.dart`'s: a grouped run that
+    /// executed one is no verdict (the suite reruns under the stock tool).
+    pub launch: Vec<Guard>,
 }
 
-/// Place every suite (absolute paths) by its import closure. The Flutter
-/// SDK's own packages are the framework every suite runs on either way
-/// and are not entered; the package's own code and its hosted
+/// Place every suite (absolute paths) by its import closure and its
+/// `flutter_test_config.dart`'s — both run in the suite's engine. The
+/// Flutter SDK's own packages are the framework every suite runs on
+/// either way and are not entered; the package's own code and its hosted
 /// dependencies are.
+///
+/// `facts` reads one frontier of files (`None` for one that cannot be
+/// read): [`read_facts`], or a result cache's stamps
+/// ([`crate::Cache::stamped_facts`]), which scan only what changed.
 ///
 /// # Errors
 ///
-/// I/O failures reading the package configuration.
-pub fn place(root: &Path, suites: &[PathBuf]) -> io::Result<Vec<Hosting>> {
-    use rayon::prelude::*;
+/// I/O failures reading the package configuration or a file.
+pub fn place(
+    root: &Path,
+    suites: &[PathBuf],
+    facts: &mut dyn FnMut(
+        Vec<PathBuf>,
+    ) -> io::Result<Vec<Option<std::sync::Arc<crate::deps::FileFacts>>>>,
+) -> io::Result<Vec<Hosting>> {
     use rustc_hash::FxHashMap;
 
     let config_path = crate::cache::package_config_path(root);
@@ -1062,6 +1193,7 @@ pub fn place(root: &Path, suites: &[PathBuf]) -> io::Result<Vec<Hosting>> {
             Hosting {
                 placement: Placement::Stock,
                 shardable: false,
+                launch: Vec::new(),
             };
             suites.len()
         ]
@@ -1095,36 +1227,46 @@ pub fn place(root: &Path, suites: &[PathBuf]) -> io::Result<Vec<Hosting>> {
     #[derive(Default)]
     struct Node {
         deps: Vec<u32>,
-        launch: bool,
+        launch: Vec<crate::deps::Site>,
         shared: bool,
         untrusted: bool,
         shardable: bool,
     }
     let mut ids: FxHashMap<PathBuf, u32> = FxHashMap::default();
     let mut nodes: Vec<Node> = Vec::new();
+    let mut path_of: Vec<PathBuf> = Vec::new();
     let mut frontier: Vec<PathBuf> = Vec::new();
-    for suite in suites {
-        if !ids.contains_key(suite) {
-            ids.insert(
-                suite.clone(),
-                u32::try_from(nodes.len()).unwrap_or(u32::MAX),
-            );
+    let configs: Vec<Option<PathBuf>> = suites
+        .iter()
+        .map(|suite| {
+            crate::cache::flutter_inputs(root, suite)
+                .0
+                .into_iter()
+                .next()
+        })
+        .collect();
+    for path in suites.iter().chain(configs.iter().flatten()) {
+        if !ids.contains_key(path) {
+            ids.insert(path.clone(), u32::try_from(nodes.len()).unwrap_or(u32::MAX));
             nodes.push(Node::default());
-            frontier.push(suite.clone());
+            path_of.push(path.clone());
+            frontier.push(path.clone());
         }
     }
     while !frontier.is_empty() {
+        let paths = std::mem::take(&mut frontier);
         let read: Vec<(
             PathBuf,
-            Option<(crate::deps::FileFacts, Option<Vec<PathBuf>>)>,
-        )> = frontier
-            .par_drain(..)
-            .map(|path| {
-                let Ok(bytes) = std::fs::read(&path) else {
-                    // A missing import is a compile error the run reports.
+            Option<(std::sync::Arc<crate::deps::FileFacts>, Option<Vec<PathBuf>>)>,
+        )> = paths
+            .clone()
+            .into_iter()
+            .zip(facts(paths)?)
+            .map(|(path, facts)| {
+                // A missing import is a compile error the run reports.
+                let Some(facts) = facts else {
                     return (path, None);
                 };
-                let facts = crate::deps::facts(&bytes);
                 let deps: Option<Vec<PathBuf>> = facts
                     .uris
                     .iter()
@@ -1146,69 +1288,88 @@ pub fn place(root: &Path, suites: &[PathBuf]) -> io::Result<Vec<Hosting>> {
                 nodes[id].untrusted = true;
                 continue;
             };
-            nodes[id].launch = facts.launch;
+            nodes[id].launch = facts
+                .sites_of(crate::deps::SiteKind::Launch)
+                .copied()
+                .collect();
             nodes[id].shared = facts.engine_shared;
             nodes[id].shardable = facts.shardable;
             for dep in deps {
                 let next = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                 let dep_id = *ids.entry(dep.clone()).or_insert_with(|| {
-                    frontier.push(dep);
+                    frontier.push(dep.clone());
                     next
                 });
                 if dep_id == next {
                     nodes.push(Node::default());
+                    path_of.push(dep);
                 }
                 nodes[id].deps.push(dep_id);
             }
         }
     }
 
-    // A flag reaches every file that imports a flagged file: propagate it
-    // backwards over the reversed edges, once per flag.
-    let mut users: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
-    for (id, node) in nodes.iter().enumerate() {
-        for &dep in &node.deps {
-            users[dep as usize].push(u32::try_from(id).unwrap_or(u32::MAX));
-        }
-    }
-    let reach = |seed: &dyn Fn(&Node) -> bool| -> Vec<bool> {
-        let mut marked = vec![false; nodes.len()];
-        let mut stack: Vec<u32> = Vec::new();
-        for (id, node) in nodes.iter().enumerate() {
-            if seed(node) {
-                marked[id] = true;
-                stack.push(u32::try_from(id).unwrap_or(u32::MAX));
-            }
-        }
-        while let Some(id) = stack.pop() {
-            for &user in &users[id as usize] {
-                if !std::mem::replace(&mut marked[user as usize], true) {
-                    stack.push(user);
-                }
-            }
-        }
-        marked
-    };
-    let to_stock = reach(&|node| node.launch || node.untrusted);
-    let to_fresh = reach(&|node| node.shared);
+    // Each suite's engine runs its closure and its config's.
+    let mut mark = vec![u32::MAX; nodes.len()];
     Ok(suites
         .iter()
-        .map(|suite| {
-            let id = ids[suite] as usize;
-            // `shardable` is the suite file's own attestation — it never
-            // propagates over the closure like `launch`/`shared` do.
-            let shardable = nodes[id].shardable;
-            let placement = if to_stock[id] {
+        .zip(&configs)
+        .enumerate()
+        .map(|(n, (suite, config))| {
+            let generation = u32::try_from(n).unwrap_or(u32::MAX);
+            let mut stack: Vec<u32> = std::iter::once(suite)
+                .chain(config)
+                .map(|path| ids[path])
+                .collect();
+            let (mut untrusted, mut shared) = (false, false);
+            let mut launch = Vec::new();
+            while let Some(id) = stack.pop() {
+                if std::mem::replace(&mut mark[id as usize], generation) == generation {
+                    continue;
+                }
+                let node = &nodes[id as usize];
+                untrusted |= node.untrusted;
+                shared |= node.shared;
+                launch.extend(node.launch.iter().map(|&site| Guard {
+                    path: path_of[id as usize].clone(),
+                    site,
+                }));
+                stack.extend(&node.deps);
+            }
+            let placement = if untrusted {
                 Placement::Stock
-            } else if to_fresh[id] {
+            } else if shared {
                 Placement::Fresh
             } else {
                 Placement::Shared
             };
             Hosting {
                 placement,
-                shardable,
+                // `shardable` is the suite file's own attestation — it never
+                // propagates over the closure like `shared` does.
+                shardable: nodes[ids[suite] as usize].shardable,
+                launch,
             }
+        })
+        .collect())
+}
+
+/// Read and scan every file of `paths` in parallel (`None` for one that
+/// cannot be read).
+///
+/// # Errors
+///
+/// None: an unreadable file is `None`.
+pub fn read_facts(
+    paths: Vec<PathBuf>,
+) -> io::Result<Vec<Option<std::sync::Arc<crate::deps::FileFacts>>>> {
+    use rayon::prelude::*;
+    Ok(paths
+        .into_par_iter()
+        .map(|path| {
+            std::fs::read(&path)
+                .ok()
+                .map(|bytes| std::sync::Arc::new(crate::deps::facts(&bytes)))
         })
         .collect())
 }
@@ -1413,7 +1574,14 @@ impl Recipe {
             hasher.update(&(arg.len() as u64).to_le_bytes());
             hasher.update(arg.as_bytes());
         }
-        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+        // The variables every result key ignores re-key no recipe either:
+        // a terminal's per-command ones would re-probe every run. The
+        // grouped pass hands the tester their current values instead
+        // ([`execute`]).
+        let ignored = crate::cache::env_ignore_patterns();
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(name, _)| !crate::cache::env_ignored(&name.to_string_lossy(), &ignored))
+            .collect();
         env.sort_unstable();
         for (name, value) in env {
             hasher.update(name.as_encoded_bytes());
@@ -1423,10 +1591,26 @@ impl Recipe {
         }
         // The probe is also the tool's asset preparation (the bundle under
         // `build/unit_test_assets`, native assets): the recipe stands only
-        // while every asset input and the prepared bundle are unchanged,
-        // and never for packages whose build hooks the tool reruns.
-        if has_build_hooks(root) {
-            return Self::probe(flutter, root, args);
+        // while every asset input and the prepared bundle are unchanged.
+        // Build hooks of pub-cache packages are fixed by the resolution and
+        // the environment the key already covers, so their outputs stand
+        // while their installed bytes do; a hook of the workspace's own
+        // reads files no key covers, and the tool reruns it every time.
+        match build_hooks(root) {
+            Some(true) => return Self::probe(flutter, root, args),
+            Some(false) => {
+                let mut installed = Vec::new();
+                let _ = collect_files(&root.join("build").join("native_assets"), &mut installed);
+                if installed.is_empty() {
+                    return Self::probe(flutter, root, args);
+                }
+                installed.sort_unstable();
+                for file in installed {
+                    hasher.update(file.as_os_str().as_encoded_bytes());
+                    hasher.update(&std::fs::read(&file)?);
+                }
+            }
+            None => {}
         }
         for asset in crate::cache::flutter_assets(root) {
             hasher.update(asset.to_string_lossy().as_bytes());
@@ -1471,6 +1655,19 @@ impl Recipe {
     }
 }
 
+/// Every file under `dir`, recursively.
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            collect_files(&entry.path(), out)?;
+        } else {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
+}
+
 /// How many `flutter test` processes may share the package at once, given
 /// the `wanted` count and whether any resolved package ships build hooks.
 ///
@@ -1497,22 +1694,37 @@ pub fn tool_processes(wanted: usize, hooks: bool) -> usize {
 /// hooks present — the side that never races.
 #[must_use]
 pub fn has_build_hooks(root: &Path) -> bool {
+    build_hooks(root).is_some()
+}
+
+/// The resolved packages' build hooks: `None` when no package ships one,
+/// `Some(true)` when one lives outside the pub cache (its inputs are files
+/// a developer edits) or the resolution is unreadable, `Some(false)` when
+/// every hook is a pub-cache package's, fixed by its version.
+fn build_hooks(root: &Path) -> Option<bool> {
     let config_path = crate::cache::package_config_path(root);
     let Ok(text) = std::fs::read_to_string(&config_path) else {
-        return true;
+        return Some(true);
     };
     let Ok(config) = dartq_pub::PackageConfig::parse(&text) else {
-        return true;
+        return Some(true);
     };
     let Some(dart_tool) = config_path.parent() else {
-        return true;
+        return Some(true);
     };
     let Ok(packages) = config.resolve(dart_tool) else {
-        return true;
+        return Some(true);
     };
+    let cache = config.pub_cache_root();
     packages
         .iter()
-        .any(|package| package.root.join("hook").join("build.dart").is_file())
+        .filter(|package| package.root.join("hook").join("build.dart").is_file())
+        .map(|package| {
+            cache
+                .as_deref()
+                .is_none_or(|cache| !package.root.starts_with(cache))
+        })
+        .reduce(|a, b| a || b)
 }
 
 #[cfg(test)]
@@ -1616,6 +1828,8 @@ mod tests {
             fresh: false,
             digest: None,
             shard_total: 1,
+            guards: Vec::new(),
+            launch: Vec::new(),
         };
         let wrapped = Hosted {
             path: PathBuf::from("/p/test/w/x_test.dart"),
@@ -1623,6 +1837,8 @@ mod tests {
             fresh: false,
             digest: None,
             shard_total: 1,
+            guards: Vec::new(),
+            launch: Vec::new(),
         };
         let src = chunk_entry(3, &[(0, &plain), (2, &wrapped)]);
         assert!(src.contains("import 'file:///p/test/a%20b_test.dart' as s0;"));
@@ -1663,25 +1879,37 @@ mod tests {
             "test/b_test.dart",
             "import 'package:p/via.dart';\nvoid main() {}",
         );
-        let stock = write(
+        let launched = write(
             "test/c_test.dart",
             "import '../lib/script.dart';\nvoid main() {}",
         );
         let opaque = write("test/d_test.dart", "import 'x$y.dart';\nvoid main() {}");
-        let placements: Vec<Placement> = place(&root, &[plain, fresh, stock, opaque])
-            .expect("placed")
-            .iter()
-            .map(|hosting| hosting.placement)
-            .collect();
+        let hostings =
+            place(&root, &[plain, fresh, launched, opaque], &mut read_facts).expect("placed");
+        let placements: Vec<Placement> = hostings.iter().map(|hosting| hosting.placement).collect();
         assert_eq!(
             placements,
             [
                 Placement::Shared,
                 Placement::Fresh,
-                Placement::Stock,
+                Placement::Shared,
                 Placement::Stock
             ]
         );
+        // A launch read is hosted, guarded on its site: the run proves it
+        // unexecuted or reruns the suite under the stock tool.
+        assert_eq!(
+            hostings[2].launch,
+            [Guard {
+                path: root.join("lib/script.dart"),
+                site: crate::deps::Site {
+                    kind: crate::deps::SiteKind::Launch,
+                    line: 2,
+                    column: 9,
+                },
+            }]
+        );
+        assert!(hostings[0].launch.is_empty());
     }
 
     /// `shardable` is read from the suite's own file only: a marker in a
@@ -1711,7 +1939,7 @@ mod tests {
             "import 'package:p/marked.dart';\nvoid main() {}",
         );
         let plain = write("test/plain_test.dart", "void main() {}");
-        let hostings = place(&root, &[marked, via_helper, plain]).expect("placed");
+        let hostings = place(&root, &[marked, via_helper, plain], &mut read_facts).expect("placed");
         assert_eq!(
             hostings
                 .iter()
@@ -1777,6 +2005,8 @@ mod tests {
             fresh: false,
             digest: None,
             shard_total: 1,
+            guards: Vec::new(),
+            launch: Vec::new(),
         };
         let a = wrapped("/p/test/one/a_test.dart", &one);
         let b = wrapped("/p/test/one/b_test.dart", &one);
@@ -1842,7 +2072,7 @@ mod tests {
             "test/fw_test.dart",
             "import 'package:fw/launch.dart';\nvoid main() {}",
         );
-        let placements: Vec<Placement> = place(&root, &[own, unknown, framework])
+        let placements: Vec<Placement> = place(&root, &[own, unknown, framework], &mut read_facts)
             .expect("placed")
             .iter()
             .map(|hosting| hosting.placement)
@@ -1878,6 +2108,8 @@ mod tests {
                 fresh: false,
                 digest: Some("cachekey-a".to_owned()),
                 shard_total: 1,
+                guards: Vec::new(),
+                launch: Vec::new(),
             },
             Hosted {
                 path: PathBuf::from("/p/test/b_test.dart"),
@@ -1885,6 +2117,8 @@ mod tests {
                 fresh: false,
                 digest: Some("cachekey-b".to_owned()),
                 shard_total: 1,
+                guards: Vec::new(),
+                launch: Vec::new(),
             },
         ];
         let plan = Plan {
@@ -1894,6 +2128,7 @@ mod tests {
             packages: &packages,
             recipe: &recipe,
             suites: &suites,
+            runs: &[true; 8][..suites.len()],
             runner_args: &[],
             concurrency: 1,
         };
@@ -1990,6 +2225,8 @@ mod tests {
             fresh: false,
             digest: None,
             shard_total: 1,
+            guards: Vec::new(),
+            launch: Vec::new(),
         }];
         let plan = Plan {
             root: tmp.path(),
@@ -1998,6 +2235,7 @@ mod tests {
             packages: &packages,
             recipe: &recipe,
             suites: &no_key,
+            runs: &[true],
             runner_args: &[],
             concurrency: 1,
         };
@@ -2061,6 +2299,8 @@ mod tests {
             fresh: false,
             digest: None,
             shard_total: 1,
+            guards: Vec::new(),
+            launch: Vec::new(),
         }];
         let plan = Plan {
             root: tmp.path(),
@@ -2069,6 +2309,7 @@ mod tests {
             packages: &packages,
             recipe: &recipe,
             suites: &suites,
+            runs: &[true; 8][..suites.len()],
             runner_args: &[],
             concurrency: 1,
         };

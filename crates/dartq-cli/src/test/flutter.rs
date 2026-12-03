@@ -456,6 +456,14 @@ fn execute(
         .as_ref()
         .map(|cache| cache.refusal_details().to_vec())
         .unwrap_or_default();
+    let guards: Vec<Vec<dartq_test::cache::Guard>> = cache
+        .as_ref()
+        .map(|cache| cache.guards().to_vec())
+        .unwrap_or_default();
+    let code_digests: Vec<Option<String>> = cache
+        .as_ref()
+        .map(|cache| cache.code_digests().to_vec())
+        .unwrap_or_default();
 
     // Every suite path is absolute, so the tool always prints it.
     let opts = report::Options {
@@ -598,23 +606,39 @@ fn execute(
     let hooks = !to_run.is_empty() && dartq_test::flutter::has_build_hooks(root);
     // The grouped pass first: suites it proves green with nothing printed
     // are final; every other suite runs under the stock tool below.
-    if to_run.len() > 1 {
+    if !to_run.is_empty() {
         // `place` decides which suites a shared `flutter_tester` can host
         // and which always run under the stock tool — the placement set is
         // known before execution, so those shards launch now and run
         // concurrently with the grouped pass.
-        let files: Vec<PathBuf> = to_run
-            .iter()
-            .map(|&index| plan.suites[index].abs.clone())
-            .collect();
-        let hostings = dartq_test::flutter::place(root, &files)?;
+        //
+        // Every hostable suite is compiled, replayed or not: the chunk
+        // layout then depends on the package's suites and their code, not
+        // on which of them this run replays, so a run whose suites are
+        // unchanged adopts the previous run's kernels whatever subset of
+        // them it runs.
+        let files: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
+        let hostings = match cache.as_mut() {
+            Some(cache) => {
+                dartq_test::flutter::place(root, &files, &mut |paths| cache.stamped_facts(paths))?
+            }
+            None => dartq_test::flutter::place(root, &files, &mut dartq_test::flutter::read_facts)?,
+        };
+        let running: FxHashSet<usize> = to_run.iter().copied().collect();
         let mut stock_early = Vec::new();
         let mut hosted_indices = Vec::new();
-        for (pos, hosting) in hostings.iter().enumerate() {
-            if hosting.placement == dartq_test::flutter::Placement::Stock {
-                stock_early.push(to_run[pos]);
-            } else {
-                hosted_indices.push(to_run[pos]);
+        let mut compiled = Vec::new();
+        for (index, hosting) in hostings.into_iter().enumerate() {
+            let stock = hosting.placement == dartq_test::flutter::Placement::Stock;
+            if running.contains(&index) {
+                if stock {
+                    stock_early.push(index);
+                } else {
+                    hosted_indices.push(index);
+                }
+            }
+            if !stock {
+                compiled.push((index, hosting));
             }
         }
         // The recipe probe that ran above is also the tool's asset
@@ -626,18 +650,26 @@ fn execute(
             verdicts[index] = Some(SuiteVerdict::Stock);
         }
         // The grouped pass's chunk compile is a fixed kernel build that only
-        // pays once it serves enough suites; below that floor every suite
-        // takes the stock tool path. The skip is observable on stderr only
-        // when it diverts a compile a nonempty hosted set would have run.
+        // pays once it serves enough suites; below that floor the pass runs
+        // only on kernels it can adopt as they are, and otherwise every
+        // suite takes the stock tool path.
         let served = hosted_indices.len();
-        let skip_grouped = !dartq_test::group::compile_pays(served);
-        if skip_grouped && served > 0 {
-            eprintln!(
-                "dartq test: {served} of {} suites served by the group — skipping group compile",
-                plan.suites.len()
-            );
-        }
-        if !skip_grouped {
+        let adopt_only = !dartq_test::group::compile_pays(served);
+        if served > 0 {
+            // The outcomes stock runs reported for these suites' current
+            // inputs: a grouped red verdict matching one is final.
+            let confirmed: Vec<Option<dartq_test::cache::Outcome>> = keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| {
+                    let cache = cache.as_ref()?;
+                    let key = key.as_deref()?;
+                    running
+                        .contains(&index)
+                        .then(|| cache.confirmed(key))
+                        .flatten()
+                })
+                .collect();
             let (stock_tx, stock_rx) = std::sync::mpsc::channel::<(usize, SuiteBlock)>();
             let mut stock_late = Vec::new();
             let drain_stock = |stats: &mut Stats,
@@ -647,13 +679,13 @@ fn execute(
              -> io::Result<()> {
                 while let Ok((index, block)) = stock_rx.try_recv() {
                     stats.ran += 1;
-                    if complete(&block)
-                        && tally(&block.events).green
-                        && let (Some(cache), Some(key)) = (cache.as_mut(), keys[index].as_deref())
-                    {
-                        cache.stage(key, &block.events)?;
-                        staged.insert(index, key.to_owned());
-                    }
+                    stage_stock(
+                        cache.as_mut(),
+                        keys[index].as_deref(),
+                        &block,
+                        index,
+                        staged,
+                    )?;
                     slots[index] = Some(block.events);
                 }
                 Ok(())
@@ -705,7 +737,12 @@ fn execute(
                     plan,
                     &args,
                     recipe.as_ref(),
+                    compiled,
                     &hosted_indices,
+                    adopt_only,
+                    &guards,
+                    &code_digests,
+                    &confirmed,
                     &mut stock_late,
                     &mut |index, block| {
                         drain_stock(&mut stats, &mut slots, &mut staged, &mut cache)?;
@@ -718,7 +755,7 @@ fn execute(
                             && let (Some(cache), Some(key)) =
                                 (cache.as_mut(), keys[index].as_deref())
                         {
-                            cache.stage(key, &block.events)?;
+                            cache.stage(key, &block.events, block.proven)?;
                             staged.insert(index, key.to_owned());
                         }
                         slots[index] = Some(block.events);
@@ -774,13 +811,13 @@ fn execute(
             &mut |index, block| {
                 stats.ran += 1;
                 verdicts[index] = Some(SuiteVerdict::Stock);
-                if complete(&block)
-                    && tally(&block.events).green
-                    && let (Some(cache), Some(key)) = (cache.as_mut(), keys[index].as_deref())
-                {
-                    cache.stage(key, &block.events)?;
-                    staged.insert(index, key.to_owned());
-                }
+                stage_stock(
+                    cache.as_mut(),
+                    keys[index].as_deref(),
+                    &block,
+                    index,
+                    &mut staged,
+                )?;
                 slots[index] = Some(block.events);
                 emit(&mut slots, &mut outputs, &mut totals)
             },
@@ -1269,15 +1306,22 @@ fn build_args(pass: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Run `indices` through the grouped pass. Each suite proven green with
-/// nothing printed reaches `on_block`; every other suite lands in `stock`.
-/// `false` (with `stock` untouched) when the pass cannot run at all (no
-/// `recipe` among them): the caller then runs every suite stock.
+/// Run `run` through the grouped pass, whose kernels hold every suite of
+/// `compiled` (a superset, with each suite's placement). Each suite proven
+/// green with nothing printed reaches `on_block`; every other suite of
+/// `run` lands in `stock`. `false` (with `stock` untouched) when the pass
+/// cannot run at all (no `recipe` among them): the caller then runs every
+/// suite stock.
 fn grouped_pass(
     plan: &Plan,
     args: &[String],
     recipe: Option<&dartq_test::flutter::Recipe>,
-    indices: &[usize],
+    compiled: Vec<(usize, dartq_test::flutter::Hosting)>,
+    run: &[usize],
+    adopt_only: bool,
+    guards: &[Vec<dartq_test::cache::Guard>],
+    code_digests: &[Option<String>],
+    confirmed: &[Option<dartq_test::cache::Outcome>],
     stock: &mut Vec<usize>,
     on_block: &mut dyn FnMut(usize, SuiteBlock) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -1315,11 +1359,11 @@ fn grouped_pass(
     let Some(recipe) = recipe else {
         return Ok(false);
     };
-    let files: Vec<PathBuf> = indices
+    let files: Vec<PathBuf> = compiled
         .iter()
-        .map(|&index| plan.suites[index].abs.clone())
+        .map(|(index, _)| plan.suites[*index].abs.clone())
         .collect();
-    let hostings = dartq_test::flutter::place(root, &files)?;
+    let running: FxHashSet<usize> = run.iter().copied().collect();
     // A deterministic per-file digest of the import closure plus the
     // toolchain stamps — the chunk key folds it so a one-byte edit anywhere
     // in a suite's closure (or its flutter_test_config) re-keys the chunk.
@@ -1343,7 +1387,17 @@ fn grouped_pass(
             next
         });
     }
-    let digests = dartq_test::flutter::closure_digests(root, sdk, &seeds).unwrap_or_default();
+    // The result cache already signed every keyed suite's compile inputs
+    // from its stamps; only a suite it refused is digested afresh.
+    let keyed: Vec<Option<String>> = compiled
+        .iter()
+        .map(|(index, _)| code_digests.get(*index).cloned().flatten())
+        .collect();
+    let digests = if keyed.iter().all(Option::is_some) {
+        Vec::new()
+    } else {
+        dartq_test::flutter::closure_digests(root, sdk, &seeds).unwrap_or_default()
+    };
     // Intra-suite sharding (opt-in): a suite whose own file attests
     // `// dartq: shardable` and whose recorded span clears the floor runs
     // as two rows with complementary selections of its top-level entries.
@@ -1361,11 +1415,7 @@ fn grouped_pass(
         });
     let mut hosted: Vec<Hosted> = Vec::new();
     let mut hosted_index: Vec<usize> = Vec::new();
-    for (pos, ((&index, file), hosting)) in indices.iter().zip(&files).zip(&hostings).enumerate() {
-        if hosting.placement == Placement::Stock {
-            stock.push(index);
-            continue;
-        }
+    for (pos, ((index, hosting), file)) in compiled.into_iter().zip(&files).enumerate() {
         let config = configs_of[pos].clone();
         // The config wraps the suite's `main`: the chunk key must change
         // when either the suite's or the config's closure changes. Each is
@@ -1373,6 +1423,7 @@ fn grouped_pass(
         // sound composite — no further hash needed.
         let suite_d = digests.get(pos).cloned();
         let digest = match (suite_d, &config) {
+            _ if keyed[pos].is_some() => keyed[pos].clone(),
             (Some(suite_d), Some(config)) => Some(
                 match config_ids.get(config).and_then(|&ci| digests.get(ci)) {
                     Some(config_d) => format!("{suite_d}+{config_d}"),
@@ -1394,11 +1445,18 @@ fn grouped_pass(
             fresh: hosting.placement == Placement::Fresh,
             digest,
             shard_total,
+            guards: guards.get(index).cloned().unwrap_or_default(),
+            launch: hosting.launch,
         });
         hosted_index.push(index);
     }
-    if hosted.len() < 2 {
-        stock.extend(hosted_index);
+    let runs: Vec<bool> = hosted_index
+        .iter()
+        .map(|index| running.contains(index))
+        .collect();
+    if !runs.contains(&true) {
+        stock.extend(run);
+        stock.sort_unstable();
         return Ok(true);
     }
     // Dispatch order inside the pass: fresh suites last (their own testers
@@ -1418,7 +1476,30 @@ fn grouped_pass(
     });
     let hosted: Vec<Hosted> = order.iter().map(|&i| hosted[i].clone()).collect();
     let hosted_index: Vec<usize> = order.iter().map(|&i| hosted_index[i]).collect();
+    let runs: Vec<bool> = order.iter().map(|&i| runs[i]).collect();
 
+    let packages = dartq_test::cache::package_config_path(root);
+    let mut pass = dartq_test::flutter::Plan {
+        root,
+        vm: &vm,
+        tool_packages: &tool_packages,
+        packages: &packages,
+        recipe,
+        suites: &hosted,
+        runs: &runs,
+        runner_args: &runner_args,
+        concurrency: 1,
+    };
+    if adopt_only && !dartq_test::flutter::adoptable(&pass) {
+        eprintln!(
+            "dartq test: {} of {} suites served by the group — skipping group compile",
+            run.len(),
+            plan.suites.len()
+        );
+        stock.extend(run);
+        stock.sort_unstable();
+        return Ok(true);
+    }
     let profile = dartq_test::Profile::FLUTTER_GROUPED.calibrated("flutter-grouped");
     let deadline = Instant::now() + idle_timeout();
     // The lease target counts *rows*, not suites: a sharded suite occupies
@@ -1426,7 +1507,9 @@ fn grouped_pass(
     // cost.
     let rows: usize = hosted
         .iter()
-        .map(|hosted| hosted.shard_total as usize)
+        .zip(&runs)
+        .filter(|(_, runs)| **runs)
+        .map(|(hosted, _)| hosted.shard_total as usize)
         .sum();
     let target = plan.workers.min(rows).max(1);
     let (lease, workers) = dartq_test::lease(
@@ -1454,17 +1537,7 @@ fn grouped_pass(
         sink: Some(sender),
         ready: None,
     };
-    let packages = dartq_test::cache::package_config_path(root);
-    let run = dartq_test::flutter::Plan {
-        root,
-        vm: &vm,
-        tool_packages: &tool_packages,
-        packages: &packages,
-        recipe,
-        suites: &hosted,
-        runner_args: &runner_args,
-        concurrency: workers,
-    };
+    pass.concurrency = workers;
     // Which suite indices run sharded — their two row-blocks merge into
     // one before the verdict check.
     let sharded: FxHashSet<usize> = hosted_index
@@ -1481,8 +1554,8 @@ fn grouped_pass(
     let mut recorded: Vec<(PathBuf, u64)> = Vec::new();
     let mut outcome = None;
     std::thread::scope(|scope| {
-        let run = &run;
-        let handle = scope.spawn(move || dartq_test::flutter::execute(run, &cfg));
+        let pass = &pass;
+        let handle = scope.spawn(move || dartq_test::flutter::execute(pass, &cfg));
         for streamed in &receiver {
             // A raw line of no suite in flight prints where the tool wrote
             // it; every other item is a settled suite's block.
@@ -1525,14 +1598,18 @@ fn grouped_pass(
             if !verdict || no_verdict {
                 continue;
             }
-            if !tally(&block.events).green && !sharded.contains(&index) {
-                // An unsharded suite with a red verdict still reruns stock
-                // (the grouped pass only ever proves green suites).
+            if !tally(&block.events).green
+                && !sharded.contains(&index)
+                && confirmed.get(index).and_then(Option::as_ref)
+                    != Some(&dartq_test::cache::outcome(&block.events))
+            {
+                // An unsharded suite with a red verdict reruns stock unless
+                // a stock run of the same inputs reported this very
+                // outcome: the grouped pass alone only ever proves green.
                 continue;
             }
-            if tally(&block.events).green
-                && let Some(ms) = block_duration(&block.events)
-            {
+            // Red suites rank too: a confirmed red runs every time.
+            if let Some(ms) = block_duration(&block.events) {
                 let abs = &plan.suites[index].abs;
                 recorded.push((abs.strip_prefix(root).unwrap_or(abs).to_path_buf(), ms));
             }
@@ -1557,14 +1634,34 @@ fn grouped_pass(
         );
     }
     dartq_test::group::Durations::load(root).record(root, &recorded);
-    stock.extend(
-        hosted_index
-            .iter()
-            .copied()
-            .filter(|index| !settled.contains(index)),
-    );
+    stock.extend(run.iter().copied().filter(|index| !settled.contains(index)));
     stock.sort_unstable();
     Ok(true)
+}
+
+/// Stage what a stock run of suite `index` (keyed `key`) settled: a green
+/// complete block as a result entry, a red complete one as the outcome a
+/// later grouped run may confirm ([`dartq_test::Cache::confirm`]).
+fn stage_stock(
+    cache: Option<&mut dartq_test::Cache>,
+    key: Option<&str>,
+    block: &SuiteBlock,
+    index: usize,
+    staged: &mut FxHashMap<usize, String>,
+) -> io::Result<()> {
+    let (Some(cache), Some(key)) = (cache, key) else {
+        return Ok(());
+    };
+    if !complete(block) {
+        return Ok(());
+    }
+    if tally(&block.events).green {
+        cache.stage(key, &block.events, false)?;
+    } else {
+        cache.confirm(key, &block.events);
+    }
+    staged.insert(index, key.to_owned());
+    Ok(())
 }
 
 /// The tool's notice while another tool holds the Flutter SDK's startup

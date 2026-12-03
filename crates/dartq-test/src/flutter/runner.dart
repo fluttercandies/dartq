@@ -16,6 +16,20 @@
 // nothing but those markers while the suite ran and nothing outside any
 // suite before it: under the stock tool any such line would have been
 // printed as the tool's `Shell:` output.
+//
+// The suiteDone record also carries `"proven":bool`: the suite's cache
+// guards (call sites of drifting reads in its closure) were each proven
+// unexecuted. A tester hosting a guarded suite runs with its VM service
+// on; once the suite settled, the runner asks the service which functions
+// of the guards' scripts the isolate group compiled. The JIT compiles a
+// function before its first call, so a guard whose innermost enclosing
+// function is still uncompiled never ran; anything else — a compiled
+// function, a site no function encloses, an unanswered query — leaves the
+// suite unproven. A launch guard (`Platform.script`) that may have run
+// makes the suite unclean instead. The isolate group's compiled code
+// outlives each suite, so a tester that compiled a guarded function
+// retires: every suite it hosts is checked against code only it and the
+// suites before it could have compiled, all of which were proven clean.
 // ignore_for_file: implementation_imports
 
 import 'dart:async';
@@ -42,7 +56,8 @@ const Duration _settleTimeout = Duration(seconds: 30);
 const String _marker = '\u0001dartq.settled ';
 
 class _Suite {
-  _Suite(this.id, this.path, this.chunk, this.local, this.fresh, this.shardIndex, this.shardTotal);
+  _Suite(this.id, this.path, this.chunk, this.local, this.fresh, this.shardIndex, this.shardTotal,
+      this.guards, this.launch);
   final int id;
   final String path;
   final int chunk;
@@ -60,6 +75,208 @@ class _Suite {
   /// tree; each filters its own deserialized suite down to its share.
   final int shardIndex;
   final int shardTotal;
+
+  /// Indices into [_Host.sites]: the cache guards, and the launch reads.
+  final List<int> guards;
+  final List<int> launch;
+}
+
+/// One guarded call site: the script URIs its file may load under (empty:
+/// none provable), and its 1-based line and UTF-16 column.
+class _Site {
+  _Site(this.uris, this.line, this.column);
+  final List<String> uris;
+  final int line;
+  final int column;
+}
+
+/// A minimal VM service client: JSON-RPC over the tester's WebSocket.
+class _Service {
+  _Service(this._socket) {
+    _socket.listen((Object? message) {
+      final Map<String, Object?> reply = jsonDecode(message! as String) as Map<String, Object?>;
+      _pending.remove(reply['id'])?.complete(reply);
+    }, onDone: _fail, onError: (Object _) => _fail());
+  }
+
+  final WebSocket _socket;
+  final Map<Object?, Completer<Map<String, Object?>>> _pending =
+      <Object?, Completer<Map<String, Object?>>>{};
+  int _next = 0;
+  String? _isolate;
+  Map<String, List<String>>? _scripts;
+  final Map<String, List<int>?> _lines = <String, List<int>?>{};
+
+  static Future<_Service> connect(Uri http) async {
+    final Uri ws = http.replace(scheme: 'ws', path: '${http.path}ws');
+    return _Service(await WebSocket.connect(ws.toString()));
+  }
+
+  void _fail() {
+    for (final Completer<Map<String, Object?>> pending in _pending.values) {
+      pending.completeError(StateError('VM service closed'));
+    }
+    _pending.clear();
+  }
+
+  Future<Map<String, Object?>> call(String method, Map<String, Object?> params) async {
+    final int id = _next++;
+    final Completer<Map<String, Object?>> reply = Completer<Map<String, Object?>>();
+    _pending[id] = reply;
+    _socket.add(jsonEncode(<String, Object?>{
+      'jsonrpc': '2.0',
+      'id': id,
+      'method': method,
+      'params': params,
+    }));
+    final Map<String, Object?> answer = await reply.future.timeout(_settleTimeout);
+    final Object? result = answer['result'];
+    if (result is! Map<String, Object?>) throw StateError('$method failed: ${answer['error']}');
+    return result;
+  }
+
+  /// The root engine's isolate (the one alive between suites; every suite
+  /// engine joins its isolate group), and the group's scripts by URI.
+  Future<void> _load() async {
+    if (_isolate == null) {
+      final Map<String, Object?> vm = await call('getVM', <String, Object?>{});
+      final List<Object?> isolates = vm['isolates']! as List<Object?>;
+      if (isolates.length != 1) throw StateError('expected the root isolate alone');
+      _isolate = (isolates.single! as Map<String, Object?>)['id']! as String;
+    }
+    if (_scripts == null) {
+      final Map<String, Object?> listed =
+          await call('getScripts', <String, Object?>{'isolateId': _isolate});
+      final Map<String, List<String>> scripts = <String, List<String>>{};
+      for (final Object? script in listed['scripts']! as List<Object?>) {
+        final Map<String, Object?> ref = script! as Map<String, Object?>;
+        (scripts[ref['uri']! as String] ??= <String>[]).add(ref['id']! as String);
+      }
+      _scripts = scripts;
+    }
+  }
+
+  /// The offset each line of one script starts at, from its source, or
+  /// `null` when the source is missing, starts with a byte-order mark, or
+  /// disagrees with any entry of the VM's own position table: positions
+  /// and columns are then not provably the units the sites use.
+  Future<List<int>?> _lineStarts(String script) async {
+    if (_lines.containsKey(script)) return _lines[script];
+    final Map<String, Object?> object =
+        await call('getObject', <String, Object?>{'isolateId': _isolate, 'objectId': script});
+    final Object? source = object['source'];
+    if (source is! String ||
+        source.startsWith('\uFEFF') ||
+        (object['lineOffset'] ?? 0) != 0 ||
+        (object['columnOffset'] ?? 0) != 0) {
+      return _lines[script] = null;
+    }
+    final List<int> starts = <int>[0];
+    for (int i = 0; i < source.length; i++) {
+      if (source.codeUnitAt(i) == 0x0A) starts.add(i + 1);
+    }
+    for (final Object? row in (object['tokenPosTable'] as List<Object?>?) ?? const <Object?>[]) {
+      final List<Object?> entries = row! as List<Object?>;
+      final int line = entries[0]! as int;
+      for (int i = 1; i + 1 < entries.length; i += 2) {
+        if (_position(starts, entries[i]! as int) != (line, entries[i + 1]! as int)) {
+          return _lines[script] = null;
+        }
+      }
+    }
+    return _lines[script] = starts;
+  }
+
+  /// The 1-based (line, column) of `offset`.
+  static (int, int) _position(List<int> starts, int offset) {
+    int lo = 0;
+    int hi = starts.length - 1;
+    while (lo < hi) {
+      final int mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= offset) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return (lo + 1, offset - starts[lo] + 1);
+  }
+
+  /// Which of `sites` may have run: every site not proven unexecuted.
+  Future<Set<int>> ran(List<_Site> all, Iterable<int> sites) async {
+    await _load();
+    final Map<String, List<int>> byScript = <String, List<int>>{};
+    final Set<int> out = <int>{};
+    for (final int site in sites) {
+      final List<String> uris = all[site].uris;
+      if (uris.isEmpty) {
+        out.add(site);
+        continue;
+      }
+      // A file the program never loaded has nothing that could run.
+      for (final String uri in uris) {
+        for (final String script in _scripts![uri] ?? const <String>[]) {
+          (byScript[script] ??= <int>[]).add(site);
+        }
+      }
+    }
+    for (final MapEntry<String, List<int>> entry in byScript.entries) {
+      final Map<String, Object?> report = await call('getSourceReport', <String, Object?>{
+        'isolateId': _isolate,
+        'scriptId': entry.key,
+        'reports': <String>['Coverage'],
+        'forceCompile': false,
+      });
+      final List<int>? starts = await _lineStarts(entry.key);
+      if (starts == null) {
+        out.addAll(entry.value);
+        continue;
+      }
+      final List<(int, int, int, int, bool)> ranges = <(int, int, int, int, bool)>[];
+      for (final Object? range in report['ranges']! as List<Object?>) {
+        final Map<String, Object?> r = range! as Map<String, Object?>;
+        final int from = r['startPos']! as int;
+        final int to = r['endPos']! as int;
+        // A synthetic function (no source position) encloses no site.
+        if (from < 0 || to < 0) continue;
+        final (int, int) start = _position(starts, from);
+        final (int, int) end = _position(starts, to);
+        ranges.add((start.$1, start.$2, end.$1, end.$2, r['compiled'] == true));
+      }
+      for (final int site in entry.value) {
+        if (_mayRun(ranges, all[site].line, all[site].column)) out.add(site);
+      }
+    }
+    return out;
+  }
+
+  /// A site may have run unless the innermost function range enclosing it
+  /// is uncompiled. Ranges nest (a closure inside its function, a class
+  /// never finalized around its members), so the innermost is the
+  /// enclosing range that starts last and, among those, ends first. Code
+  /// no range encloses (an instance field's initializer, compiled into
+  /// its class's constructors) may have run. Several functions can share
+  /// one span (a mixin member copied into each application): any of them
+  /// compiled may have run the site.
+  static bool _mayRun(List<(int, int, int, int, bool)> ranges, int line, int column) {
+    int order(int l1, int c1, int l2, int c2) => l1 != l2 ? l1.compareTo(l2) : c1.compareTo(c2);
+    (int, int, int, int)? inner;
+    bool compiled = false;
+    for (final (int, int, int, int, bool) r in ranges) {
+      if (order(r.$1, r.$2, line, column) > 0 || order(line, column, r.$3, r.$4) > 0) continue;
+      final int byStart = inner == null ? 1 : order(r.$1, r.$2, inner.$1, inner.$2);
+      final int byEnd = inner == null ? -1 : order(r.$3, r.$4, inner.$3, inner.$4);
+      if (byStart > 0 || (byStart == 0 && byEnd < 0)) {
+        inner = (r.$1, r.$2, r.$3, r.$4);
+        compiled = r.$5;
+      } else if (byStart == 0 && byEnd == 0) {
+        compiled |= r.$5;
+      }
+    }
+    return inner == null || compiled;
+  }
+
+  Future<void> close() => _socket.close();
 }
 
 class _Host {
@@ -71,6 +288,17 @@ class _Host {
       (config['environment']! as Map<String, Object?>).cast<String, String>();
   late final List<String> chunks = (config['chunks']! as List<Object?>).cast<String>();
   late final int concurrency = config['concurrency']! as int;
+  late final List<_Site> sites = <_Site>[
+    for (final List<Object?> row
+        in ((config['sites'] as List<Object?>?) ?? const <Object?>[]).cast<List<Object?>>())
+      _Site((row[0]! as List<Object?>).cast<String>(), row[1]! as int, row[2]! as int),
+  ];
+
+  /// Chunks hosting a guarded suite: their testers run a VM service.
+  final Set<int> guarded = <int>{};
+
+  /// Suites whose cache guards were not all proven unexecuted.
+  final Set<int> unproven = <int>{};
 
   final Map<String, _Suite> suites = <String, _Suite>{};
   final List<_Suite> byId = <_Suite>[];
@@ -187,6 +415,7 @@ class _Host {
       'type': 'dartq.suiteDone',
       'path': byId[id].path,
       'clean': !dirty.contains(id),
+      'proven': !unproven.contains(id),
     }));
   }
 }
@@ -210,6 +439,10 @@ class _Tester {
   /// would have printed such a line for each one. Every suite the tester
   /// runs from then on is dirty.
   bool _stray = false;
+
+  /// The tester's VM service, when its chunk hosts a guarded suite.
+  final Completer<Uri> _serviceUri = Completer<Uri>();
+  Future<_Service>? _service;
 
   /// The suite in flight, and which of its markers arrived.
   _Suite? _window;
@@ -236,9 +469,15 @@ class _Tester {
         .toSet();
     final Map<String, String> environment = Map<String, String>.of(host.environment)
       ..['SERVER_PORT'] = '${host.server.port}';
+    final bool service = host.guarded.contains(chunk);
     final Process process = await Process.start(
       host.command.first,
-      <String>[...host.command.skip(1), dill],
+      <String>[
+        for (final String arg in host.command.skip(1))
+          if (!service || arg != '--disable-vm-service') arg,
+        if (service) '--vm-service-port=0',
+        dill,
+      ],
       environment: environment,
       includeParentEnvironment: false,
     );
@@ -275,6 +514,21 @@ class _Tester {
 
   void _line(bool out, String text) {
     final _Suite? window = _window;
+    const String listening = 'The Dart VM service is listening on ';
+    if (window == null && out && !_serviceUri.isCompleted && text.startsWith(listening)) {
+      final Uri? uri = Uri.tryParse(text.substring(listening.length).trim());
+      if (uri != null && host.guarded.contains(chunk)) {
+        _serviceUri.complete(uri);
+        // Load before the first suite engine spawns, while the root engine
+        // is the only isolate (see [run]).
+        _service = _Service.connect(uri).then((_Service service) async {
+          await service._load();
+          return service;
+        });
+        unawaited(_service!.then((_) {}, onError: (Object _) {}));
+        return;
+      }
+    }
     if (window == null) {
       _stray = true;
       return;
@@ -307,6 +561,13 @@ class _Tester {
     if (!_hosted.contains(suite.local)) {
       throw StateError('dartq: ${suite.path} is not part of its compiled chunk');
     }
+    if (host.guarded.contains(chunk)) {
+      // A missing or failed service leaves every guard unproven.
+      try {
+        await _serviceUri.future.timeout(const Duration(seconds: 5));
+        await _service;
+      } catch (_) {}
+    }
     _window = suite;
     if (_stray) host.dirty.add(suite.id);
     _marks.clear();
@@ -318,12 +579,41 @@ class _Tester {
   }
 
   /// Every marker of the suite in flight arrived: the suite engine wrote
-  /// its last byte and is ending.
+  /// its last byte and is ending. Its guards are checked before the
+  /// tester takes another suite.
   void _close() {
     final _Suite? window = _window;
+    final Completer<void>? settled = _settled;
     _window = null;
-    if (window != null) host.accounted(window.id);
-    _settled?.complete();
+    if (window == null) {
+      settled?.complete();
+      return;
+    }
+    _check(window).then((void _) {
+      host.accounted(window.id);
+      if (settled != null && !settled.isCompleted) settled.complete();
+    });
+  }
+
+  /// Record which of `suite`'s guards may have run: any cache guard makes
+  /// it unproven, any launch read unclean. Either retires this tester:
+  /// its compiled code would taint every later suite guarding the same
+  /// site, which a fresh tester proves on its own.
+  Future<void> _check(_Suite suite) async {
+    if (suite.guards.isEmpty && suite.launch.isEmpty) return;
+    final Set<int> wanted = <int>{...suite.guards, ...suite.launch};
+    Set<int> ran;
+    try {
+      final Future<_Service>? service = _service;
+      if (service == null) throw StateError('no VM service');
+      ran = await (await service).ran(host.sites, wanted);
+    } catch (_) {
+      ran = wanted;
+    }
+    if (ran.isEmpty) return;
+    retire = true;
+    if (suite.guards.any(ran.contains)) host.unproven.add(suite.id);
+    if (suite.launch.any(ran.contains)) host.dirty.add(suite.id);
   }
 
   /// The tester's streams ended: the suite in flight, if any, lost output.
@@ -355,6 +645,9 @@ class _Tester {
   /// Kill the tester and wait for its streams to end.
   Future<void> stop() async {
     dead = true;
+    final Future<_Service>? service = _service;
+    _service = null;
+    if (service != null) unawaited(service.then((_Service s) => s.close(), onError: (Object _) {}));
     final Process? process = _process;
     if (process == null) return;
     process.kill(ProcessSignal.sigkill);
@@ -496,7 +789,10 @@ Future<void> main(List<String> args) async {
       row[3]! as bool,
       row.length > 4 ? row[4]! as int : 0,
       row.length > 5 ? row[5]! as int : 1,
+      row.length > 6 ? (row[6]! as List<Object?>).cast<int>() : const <int>[],
+      row.length > 7 ? (row[7]! as List<Object?>).cast<int>() : const <int>[],
     );
+    if (suite.guards.isNotEmpty || suite.launch.isNotEmpty) host.guarded.add(suite.chunk);
     host.suites[suite.path] = suite;
     host.byId.add(suite);
   }

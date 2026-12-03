@@ -131,6 +131,11 @@ pub struct SuiteBlock {
     /// nothing outside its own markers while the suite ran; `false` for
     /// every other runner, whose output is the runner's own to print.
     pub clean: bool,
+    /// The grouped Flutter runner proved that no function enclosing one
+    /// of the suite's cache guards ([`crate::cache::Guard`]) was compiled
+    /// in its tester while the suite ran — the outcome reads no drifting
+    /// state and may be cached. `false` for every other runner.
+    pub proven: bool,
 }
 
 /// Output of a run that no suite owns.
@@ -488,6 +493,10 @@ fn parse_stream(
                             .get("clean")
                             .and_then(crate::event::Json::as_bool)
                             .unwrap_or(false);
+                        block.proven = raw
+                            .get("proven")
+                            .and_then(crate::event::Json::as_bool)
+                            .unwrap_or(false);
                     }
                     if let Some(sink) = sink
                         && let Some(block) = blocks[index].take()
@@ -512,6 +521,7 @@ fn parse_stream(
                     events: vec![raw],
                     closed: false,
                     clean: false,
+                    proven: false,
                 }));
             }
             _ => {
