@@ -487,6 +487,9 @@ struct Host {
     /// metrics ask's `record_persist_ms` leg: the persisting ask's metrics
     /// line went out before the write ran.
     deferred_persist_ms: Option<u64>,
+    /// The plugin sidecar: the host that computes the workspace's plugin
+    /// diagnostics while the main server runs under its options overlay.
+    sidecar: crate::sidecar::Sidecar,
     /// The in-flight ask's leg timings, reset at each `analyze`/
     /// `analyze_scoped` entry and read once the terminal answer is built
     /// — sent as [`Answer::Metrics`] ahead of it when the ask carried
@@ -565,6 +568,7 @@ impl Host {
             record_saved: None,
             pending_record: None,
             deferred_persist_ms: None,
+            sidecar: crate::sidecar::Sidecar::new(crate::sidecar::allowed(spec)),
             ask_legs: crate::face::Legs::default(),
         }
     }
@@ -581,6 +585,22 @@ impl Host {
         }
         self.lease = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
+        self.stop_sidecar(why);
+    }
+
+    /// Stops the plugin host with its server, except across a restart
+    /// that brings the server straight back: a rebuild, a fault restart
+    /// or a plain start keep the host, which absorbs the change itself.
+    fn stop_sidecar(&mut self, why: &'static str) {
+        if matches!(why, "rebuild" | "fault" | "start") {
+            return;
+        }
+        if let Some(pid) = self.sidecar.pid() {
+            self.files.event(&format!(
+                "dartq analyze: plugin host pid {pid} stopped ({why})"
+            ));
+        }
+        self.sidecar.stop();
     }
 
     /// Forgets a server that already died (the budget killed it, or it
@@ -595,6 +615,7 @@ impl Host {
         }
         self.lease = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
+        self.stop_sidecar(why);
     }
 
     /// Stops the standby for `why` (one event line, the lease freed) —
@@ -710,6 +731,16 @@ impl Host {
             .filter(|root| !self.active.iter().any(|(served, _)| served == *root))
             .cloned()
             .collect();
+        // A server under the plugin sidecar serves the roots its host was
+        // started over; a joiner's worktree (its own options file, its own
+        // plugin paths) gets its own daemon, which runs its own sidecar.
+        if !joining.is_empty() && self.sidecar.serving() {
+            note(
+                client,
+                "dartq analyze: the pool serves another worktree under the plugin sidecar — running this worktree's own analyzer".into(),
+            );
+            return Reply::Answer(Answer::NotServed);
+        }
         let Some(evicted) = admit(&mut self.active, &joining, self.max_roots, Instant::now())
         else {
             // The joiner sees why its own daemon is coming up — a refused
@@ -891,6 +922,7 @@ impl Host {
             Ok(ask) => {
                 metrics = ask.metrics;
                 self.ask_legs = crate::face::Legs::default();
+                self.sidecar.reset();
                 // The deferred record write's figure rides the next
                 // metrics ask: the ask that paid it sent its metrics
                 // line before the write ran. A metrics-less ask leaves
@@ -908,6 +940,7 @@ impl Host {
                 };
                 self.ask_legs.total_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.ask_legs.sidecar = self.sidecar.status();
                 reply
             }
             Err(error) => Reply::Answer(Answer::Fault(format!("unreadable request: {error}"))),
@@ -1029,7 +1062,9 @@ impl Host {
         // unattributed cost, so it reports under its own name.
         let probing = Instant::now();
         let roots = self.roots();
-        let key = record_key(&self.spec, &roots, aims, face);
+        let sdk = self.launch.as_ref().expect("checked above").sdk.clone();
+        let mode = self.sidecar.predicted_tag(&roots, &sdk);
+        let key = record_key(&self.spec, &roots, aims, face, &mode);
         let path = record_path(&self.spec.cache_dir(), &key);
         let (snapshot, _plan) = crate::snapshot::Snapshot::take_with_plan(
             &roots,
@@ -1115,7 +1150,13 @@ impl Host {
         let Some(stamps) = self.record_capture.take() else {
             return;
         };
-        let key = record_key(&self.spec, &self.roots(), aims, face);
+        let key = record_key(
+            &self.spec,
+            &self.roots(),
+            aims,
+            face,
+            &self.sidecar.served_tag(),
+        );
         let encoded = serde_json::to_vec(&stamps).expect("stamps serialize");
         let digest = u64::from_le_bytes(
             blake3::hash(&encoded).as_bytes()[..8]
@@ -1195,7 +1236,9 @@ impl Host {
                 // admission, and the idle/pressure eviction arms are all
                 // untouched — this changes only the yield decision on the
                 // incremental-edit settle.
-                server.changed(&diff.changed, || {
+                let overlays = crate::server::read_overlays(&diff.changed);
+                self.sidecar.edit(&overlays);
+                server.changed(&overlays, || {
                     disk.tick();
                     incremental_settle_yields()
                 })
@@ -1209,7 +1252,7 @@ impl Host {
         self.ask_legs.first_pass_ms =
             u64::try_from(settling.elapsed().as_millis()).unwrap_or(u64::MAX);
         let outcome = match outcome {
-            Ok(()) => Ok(()),
+            Ok(()) => self.settle_sidecar(&launch, client, false),
             Err(Fault::Budget { budget, measured }) => {
                 self.forget("budget");
                 return Err(Answer::Budget(
@@ -1237,7 +1280,7 @@ impl Host {
                     "start"
                 };
                 self.forget(why);
-                self.start(&launch, client, why)
+                self.start(&launch, client, why, &diff)
             }
         };
         match outcome {
@@ -1251,7 +1294,9 @@ impl Host {
                 // until it moves — the peaks file already holds exactly
                 // those bytes, and an unclean death leaves that earlier,
                 // still-correct record behind.
-                let peak = server.peak();
+                // The plugin host is part of the analysis: its peak books
+                // beside the server's.
+                let peak = server.peak() + self.sidecar.peak();
                 if peak_persist_moved(self.persisted_peak, peak, self.source_bytes) {
                     match self.lease.as_mut() {
                         Some(lease) => {
@@ -1321,20 +1366,30 @@ impl Host {
     /// every joined worktree — so a join admitted while the server was
     /// down (or a restart after a fault) does not silently drop the
     /// joiners' roots.
+    ///
+    /// The plugin sidecar decides first ([`crate::sidecar::Sidecar::begin`]):
+    /// an admitted workspace's server starts under the options overlay
+    /// while the host builds and analyzes in parallel (or absorbs `diff`
+    /// when it lives on), and the start completes once both settled.
     fn start(
         &mut self,
         launch: &Launch,
         client: &UnixStream,
         why: &'static str,
+        diff: &Diff,
     ) -> Result<(), Fault> {
+        let overlay = self.sidecar.begin(&self.roots(), &launch.sdk, diff);
+        let overlay = overlay
+            .as_ref()
+            .map(|overlay| (overlay.path.as_path(), overlay.text.as_str()));
         let started =
             match standby_admit(self.warm, self.standby.is_some(), self.sdk_facts_current()) {
-                None => self.start_fresh(launch, client, why),
-                Some(Adopt::Adopt) => self.start_by_adoption(launch, client),
-                Some(Adopt::Miss) => self.start_fresh(launch, client, "warm-miss"),
+                None => self.start_fresh(launch, client, why, overlay),
+                Some(Adopt::Adopt) => self.start_by_adoption(launch, client, overlay),
+                Some(Adopt::Miss) => self.start_fresh(launch, client, "warm-miss", overlay),
                 Some(Adopt::StaleSdk) => {
                     self.stop_standby("warm-stale-sdk");
-                    self.start_fresh(launch, client, "warm-miss")
+                    self.start_fresh(launch, client, "warm-miss", overlay)
                 }
             };
         if started.is_ok()
@@ -1345,7 +1400,44 @@ impl Host {
             self.ask_legs.roots_ms = roots_ms;
             self.ask_legs.first_pass_ms = first_pass_ms;
         }
-        started
+        started?;
+        if overlay.is_some() {
+            return self.settle_sidecar(launch, client, true);
+        }
+        Ok(())
+    }
+
+    /// Waits for the plugin host's share of this ask and merges it into
+    /// the server's error map (all of it after a start, `full`). A host
+    /// that cannot answer is this daemon's last sidecar run for its key:
+    /// the server restarts with its own plugins — `dart analyze`'s path.
+    fn settle_sidecar(
+        &mut self,
+        launch: &Launch,
+        client: &UnixStream,
+        full: bool,
+    ) -> Result<(), Fault> {
+        let server = self.server.as_ref().expect("a live server");
+        let waiting = Instant::now();
+        let settled = self.sidecar.settle(server, full);
+        let waited = u64::try_from(waiting.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.ask_legs.first_pass_ms = self.ask_legs.first_pass_ms.saturating_add(waited);
+        match settled {
+            Ok(()) => {
+                if full && let Some(pid) = self.sidecar.pid() {
+                    self.files.event(&format!(
+                        "dartq analyze: plugin host pid {pid} serving (waited {waited} ms past the server)"
+                    ));
+                }
+                Ok(())
+            }
+            Err(reason) => {
+                self.files
+                    .event(&format!("dartq analyze: plugin sidecar failed ({reason})"));
+                self.stop("sidecar-fault");
+                self.start(launch, client, "sidecar-fault", &Diff::default())
+            }
+        }
     }
 
     /// The fresh-spawn arm of [`Host::start`]: exactly the start the
@@ -1355,6 +1447,7 @@ impl Host {
         launch: &Launch,
         client: &UnixStream,
         why: &'static str,
+        overlay: Option<(&Path, &str)>,
     ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         // Under the disk floor even after a budget pass: the server still
@@ -1372,7 +1465,7 @@ impl Host {
         }
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        let started = Server::start(launch, &roots, self.budget, || sample(disk, brake));
+        let started = Server::start(launch, &roots, overlay, self.budget, || sample(disk, brake));
         let server = started?;
         self.files.event(&format!(
             "dartq analyze: analyzer pid {} started ({why})",
@@ -1398,7 +1491,12 @@ impl Host {
     /// the standby for the next ask; an adoption that faults kills the
     /// standby (`warm-fault`) and falls to a fresh spawn; a budget or
     /// yield surfaces as the fresh start's own fault would.
-    fn start_by_adoption(&mut self, launch: &Launch, client: &UnixStream) -> Result<(), Fault> {
+    fn start_by_adoption(
+        &mut self,
+        launch: &Launch,
+        client: &UnixStream,
+        overlay: Option<(&Path, &str)>,
+    ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         let standby = self.standby.take().expect("the admit checked a standby");
         let pid = standby.pid();
@@ -1407,7 +1505,7 @@ impl Host {
         self.standby_lease = None;
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        match Server::adopt(standby, launch, &roots, || sample(disk, brake)) {
+        match Server::adopt(standby, launch, &roots, overlay, || sample(disk, brake)) {
             Ok(server) => {
                 // The standby's original pid is the serving pid — the
                 // continuity the events log proves adoption by.
@@ -1434,7 +1532,7 @@ impl Host {
                     "dartq analyze: analyzer pid {pid} stopped (warm-fault)"
                 ));
                 drop(lease);
-                self.start_fresh(launch, client, "warm-miss")
+                self.start_fresh(launch, client, "warm-miss", overlay)
             }
         }
     }
@@ -1993,6 +2091,7 @@ fn record_key(
     roots: &[PathBuf],
     aims: &[crate::Aim],
     face: Option<&Face>,
+    mode: &[u8],
 ) -> [u8; 16] {
     let mut hasher = blake3::Hasher::new();
     crate::add(&mut hasher, spec.sdk_root.as_os_str().as_encoded_bytes());
@@ -2014,6 +2113,10 @@ fn record_key(
     });
     crate::add(&mut hasher, &face_tag);
     crate::add(&mut hasher, crate::binary_identity().as_bytes());
+    // The plugin mode that rendered it: a sidecar answer and a
+    // main-server-plugins answer never stand in for each other, and a
+    // sidecar answer is pinned to its host's build inputs.
+    crate::add(&mut hasher, mode);
     let mut key = [0u8; 16];
     key.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     key
@@ -2739,6 +2842,7 @@ mod tests {
             max_roots: 3,
             warm,
             warm_ttl_secs: ttl,
+            plugin_sidecar: None,
         };
         assert_eq!(
             warm_config_with(&spec(0, 0), None, None),
@@ -2891,6 +2995,7 @@ mod tests {
             max_roots: 3,
             warm: 0,
             warm_ttl_secs: 0,
+            plugin_sidecar: None,
         }
     }
 
@@ -2915,7 +3020,7 @@ mod tests {
                    face: Option<&Face>| {
             let spec = record_spec(version, roots, packages);
             let roots: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-            record_key(&spec, &roots, aims, face)
+            record_key(&spec, &roots, aims, face, b"main")
         };
         let base = key(
             "3.13.7",
@@ -2989,6 +3094,18 @@ mod tests {
             ),
             "a package-config override"
         );
+        // The plugin mode: a sidecar answer is never a main-server one,
+        // and one host key's answer is never another's.
+        let spec = record_spec("3.13.7", &["/w/a"], None);
+        let roots = [PathBuf::from("/w/a")];
+        let aims = std::slice::from_ref(&dir);
+        let sidecar = record_key(&spec, &roots, aims, Some(&lon), b"sidecar:k1");
+        assert_ne!(base, sidecar, "the sidecar mode");
+        assert_ne!(
+            sidecar,
+            record_key(&spec, &roots, aims, Some(&lon), b"sidecar:k2"),
+            "another host key"
+        );
     }
 
     /// The key's shape legs: another aims shape, another face (and the
@@ -3009,7 +3126,7 @@ mod tests {
         let key = |aims: &[crate::Aim], face: Option<&Face>| {
             let spec = record_spec("3.13.7", &["/w/a"], None);
             let roots: Vec<PathBuf> = vec![PathBuf::from("/w/a")];
-            record_key(&spec, &roots, aims, face)
+            record_key(&spec, &roots, aims, face, b"main")
         };
         let base = key(std::slice::from_ref(&dir), Some(&lon));
         assert_ne!(

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- analyze (official path): the plugin sidecar. On a workspace whose
+  context-root `analysis_options.yaml` configures new-style `plugins:`,
+  the resident daemon starts the analysis server under an options
+  overlay with that section blanked (every line, column and offset
+  unchanged) and runs the plugins in a dartq-hosted copy of the
+  official `PluginServer` over the analysis roots instead of the whole
+  pub workspace, with a file byte store. The two error maps merge per
+  file — server rows, then plugin rows — through the existing report
+  and faces. The host is built once per plugin set
+  (`~/.cache/dartq/plugin-host/<key>`, keyed by the SDK, the plugin
+  sources and every local plugin package's content) and shared by all
+  worktrees; it absorbs edits as content overlays and file additions
+  and deletions as watch events, so only the main server restarts on a
+  move. Only the shape proven against analyzer 12.1 is admitted (Dart
+  3.12 with `analysis_server_plugin` 0.3.14, a plain `plugins:` map of
+  version/path sources, no plugins on the include chain, in nested
+  options or under legacy `analyzer: plugins:`); anything else, a
+  failed build or a host fault runs the server's own plugins as before.
+  `--stats` names the state (`plugin sidecar on (host <key>)` /
+  `off (<reason>)`), `DARTQ_PLUGIN_SIDECAR=0` or
+  `analyzer.official.plugin_sidecar: false` turns it off, and answered-
+  turn records key on the mode and host.
+
 ## [0.1.30] - 2026-11-19
 
 ### Fixed

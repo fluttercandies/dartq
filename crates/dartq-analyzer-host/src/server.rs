@@ -152,7 +152,15 @@ impl Launch {
 /// answer line reuses while the list is unchanged (`None` = stale, the
 /// next render rebuilds them — the error list's own edit epoch).
 struct FileErrors {
+    /// The server's pushed rows, then the plugin sidecar's
+    /// ([`Server::merge_plugin_rows`]) — one file's report rows in the
+    /// order the server's own plugin merge lists them.
     rows: Vec<Row>,
+    /// How many of `rows` the server pushed; the rest are the sidecar's.
+    server: usize,
+    /// Whether the server pushed this file at all — an entry only the
+    /// sidecar filled is no analyzed file of the server's.
+    served: bool,
     segs: Option<FileSeg>,
 }
 
@@ -354,11 +362,12 @@ impl Server {
     pub fn start(
         launch: &Launch,
         roots: &[PathBuf],
+        overlay: Option<(&Path, &str)>,
         budget: Option<u64>,
         mut brake: impl FnMut() -> bool,
     ) -> Result<Self, Fault> {
         let mut server = Self::spawn_and_connect(launch, budget)?;
-        let settled = server.set_roots_initial(roots, &mut brake);
+        let settled = server.set_roots_initial(roots, overlay, &mut brake);
         if let Err(fault) = settled {
             server.kill();
             return Err(fault);
@@ -434,6 +443,7 @@ impl Server {
         mut standby: Self,
         launch: &Launch,
         roots: &[PathBuf],
+        overlay: Option<(&Path, &str)>,
         mut brake: impl FnMut() -> bool,
     ) -> Result<Self, Fault> {
         if standby.launch.sdk != launch.sdk || standby.launch.packages != launch.packages {
@@ -447,7 +457,7 @@ impl Server {
         // The standby's spawn was background warm work, not this ask's
         // wait — the adoption's own cost is the roots assignment below.
         standby.spawn_ms = 0;
-        let settled = standby.set_roots_initial(roots, &mut brake);
+        let settled = standby.set_roots_initial(roots, overlay, &mut brake);
         if let Err(fault) = settled {
             standby.kill();
             return Err(fault);
@@ -484,18 +494,31 @@ impl Server {
         Ok(())
     }
 
-    /// The first roots assignment: subscriptions on, `analysis.
-    /// setAnalysisRoots` over `roots`, the settle past it. A fresh spawn's
-    /// handshake tail, and an adoption's whole arm.
+    /// The first roots assignment: subscriptions on, the options
+    /// `overlay` (the plugin sidecar's — `(path, content)`) pushed and
+    /// settled, `analysis.setAnalysisRoots` over `roots`, the settle past
+    /// it. A fresh spawn's handshake tail, and an adoption's whole arm.
+    /// The overlay lands before any context exists, so the first context
+    /// build reads it. Its push turns the status busy with nothing to
+    /// analyze — the cycle only ends inside the roots' analysis — so the
+    /// overlay waits for its response alone, and the roots' settle is the
+    /// one completion signal, exactly as without an overlay.
     pub(crate) fn set_roots_initial(
         &mut self,
         roots: &[PathBuf],
+        overlay: Option<(&Path, &str)>,
         brake: &mut dyn FnMut() -> bool,
     ) -> Result<(), Fault> {
         self.send(
             "server.setSubscriptions",
             json!({"subscriptions": ["STATUS"]}),
         )?;
+        if let Some((path, content)) = overlay {
+            self.call(
+                "analysis.updateContent",
+                json!({"files": {path.display().to_string(): {"type": "add", "content": content}}}),
+            )?;
+        }
         let included: Vec<String> = analysis_included(roots)
             .iter()
             .map(|root| root_spelling(root))
@@ -555,28 +578,23 @@ impl Server {
         Ok(())
     }
 
-    /// Hands changed Dart files to the server and waits for the analysis.
+    /// Hands changed Dart files to the server — their [`read_overlays`]
+    /// — and waits for the analysis.
     ///
     /// # Errors
     ///
     /// [`Fault`] as in [`Server::start`].
     pub fn changed(
         &mut self,
-        files: &[PathBuf],
+        overlays: &[(PathBuf, Option<String>)],
         mut brake: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
-        // Each changed file's bytes as of this push (the caller read the
-        // freshness stat just above): an add overlay pins exactly what
-        // was on disk, so the server never analyzes a half-written save;
-        // a file that cannot be read back (deleted mid-request, or not
-        // UTF-8) falls back to the remove overlay and the server re-reads
-        // it from disk. Each entry is a `changeFile` either way.
-        let changes: serde_json::Map<String, Value> = files
+        let changes: serde_json::Map<String, Value> = overlays
             .iter()
-            .map(|file| {
-                let overlay = match std::fs::read_to_string(file) {
-                    Ok(content) => json!({"type": "add", "content": content}),
-                    Err(_) => json!({"type": "remove"}),
+            .map(|(file, content)| {
+                let overlay = match content {
+                    Some(content) => json!({"type": "add", "content": content}),
+                    None => json!({"type": "remove"}),
                 };
                 (file.display().to_string(), overlay)
             })
@@ -584,6 +602,15 @@ impl Server {
         let mark = self.mark();
         self.call("analysis.updateContent", json!({"files": changes}))?;
         self.settle(mark, &mut brake)
+    }
+
+    /// Merges the plugin sidecar's rows: each named file's sidecar share
+    /// replaced (an empty list clears it), its server share untouched.
+    pub(crate) fn merge_plugin_rows(&self, files: Vec<(Arc<str>, Vec<Row>)>) {
+        let mut state = self.shared.state.lock();
+        for (file, rows) in files {
+            state.merge_plugin(file, rows);
+        }
     }
 
     /// Waits out an analysis the server started on its own (its file
@@ -847,6 +874,20 @@ fn tree_rss(_pid: u32) -> u64 {
     0
 }
 
+/// Each changed file's bytes as of now — the caller read the freshness
+/// stat just above: an add overlay pins exactly what was on disk, so the
+/// server (and the plugin sidecar, which gets the same bytes) never
+/// analyzes a half-written save; a file that cannot be read back
+/// (deleted mid-request, or not UTF-8) is `None`, the remove overlay
+/// under which the server re-reads it from disk. Each entry is a
+/// `changeFile` either way.
+pub(crate) fn read_overlays(files: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
+    files
+        .iter()
+        .map(|file| (file.clone(), std::fs::read_to_string(file).ok()))
+        .collect()
+}
+
 /// dartdev's root spelling: the realpath with trailing separators trimmed.
 fn root_spelling(root: &Path) -> String {
     let spelled = root.display().to_string();
@@ -891,7 +932,7 @@ fn root_spelling(root: &Path) -> String {
 /// `excluded` parameter (always empty upstream) are unchanged — only the
 /// `included` list is narrowed. A descendant that survives the guards
 /// is kept verbatim.
-fn analysis_included(roots: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn analysis_included(roots: &[PathBuf]) -> Vec<PathBuf> {
     // Sort shallow-first (ties by path) so an ancestor is always judged
     // before its descendants — a dropped descendant never shields a
     // deeper one — and the kept set comes out in one canonical order no
@@ -1240,7 +1281,9 @@ fn scoped_report(files: &FxHashMap<Arc<str>, FileErrors>, aims: &[crate::Aim]) -
     for aim in aims {
         if let crate::Aim::File(file) = aim
             && file.extension().is_some_and(|ext| ext == "dart")
-            && !files.contains_key(file.display().to_string().as_str())
+            && !files
+                .get(file.display().to_string().as_str())
+                .is_some_and(|errors| errors.served)
         {
             return None;
         }
@@ -1419,12 +1462,71 @@ impl State {
         for aim in aims {
             if let crate::Aim::File(file) = aim
                 && file.extension().is_some_and(|ext| ext == "dart")
-                && !self.files.contains_key(file.display().to_string().as_str())
+                && !self
+                    .files
+                    .get(file.display().to_string().as_str())
+                    .is_some_and(|errors| errors.served)
             {
                 return None;
             }
         }
         Some(())
+    }
+
+    /// One file's server push: its server share replaced, the sidecar's
+    /// share kept.
+    fn push_server(&mut self, file: Arc<str>, rows: Vec<Row>) {
+        self.epoch += 1;
+        match self.files.get_mut(&file) {
+            Some(errors) => {
+                let server = rows.len();
+                drop(errors.rows.splice(..errors.server, rows));
+                errors.server = server;
+                errors.served = true;
+                errors.segs = None;
+            }
+            None => {
+                let server = rows.len();
+                self.files.insert(
+                    file,
+                    FileErrors {
+                        rows,
+                        server,
+                        served: true,
+                        segs: None,
+                    },
+                );
+            }
+        }
+    }
+
+    /// One file's sidecar rows: its sidecar share replaced, the server's
+    /// kept. Rows for a file the server never pushed open an entry the
+    /// served gate does not count.
+    fn merge_plugin(&mut self, file: Arc<str>, mut rows: Vec<Row>) {
+        for row in &mut rows {
+            row.location.file = Arc::clone(&file);
+        }
+        match self.files.get_mut(&file) {
+            Some(errors) => {
+                errors.rows.truncate(errors.server);
+                errors.rows.extend(rows);
+                errors.segs = None;
+            }
+            None if rows.is_empty() => return,
+            None => {
+                self.files.insert(
+                    file,
+                    FileErrors {
+                        rows,
+                        server: 0,
+                        served: false,
+                        segs: None,
+                    },
+                );
+            }
+        }
+        self.epoch += 1;
     }
 }
 
@@ -1570,8 +1672,7 @@ fn apply(state: &mut State, message: Message<'_>) {
                         row.location.file = Arc::clone(&file);
                         row.shrink();
                     }
-                    state.epoch += 1;
-                    state.files.insert(file, FileErrors { rows, segs: None });
+                    state.push_server(file, rows);
                 }
                 other => {
                     let error = match other {
@@ -1678,6 +1779,111 @@ mod tests {
             r#"{"event":"server.error","params":{"isFatal":false,"message":"boom","stackTrace":""}}"#,
         );
         assert_eq!(state.fault.as_deref(), Some("server.error: boom"));
+    }
+
+    /// The plugin sidecar's merge: per file, the server's rows then the
+    /// sidecar's, each side replaced on its own — a server push keeps the
+    /// sidecar share, a sidecar merge keeps the server share; a file only
+    /// the sidecar filled never passes the served gate, and the rendered
+    /// line is dartdev's order over the union.
+    #[test]
+    fn plugin_rows_merge_beside_the_servers_and_render_in_order() {
+        let row = |file: &str, offset: u32, severity: &str, code: &str| Row {
+            severity: severity.into(),
+            kind: "STATIC_WARNING".into(),
+            location: crate::report::Location {
+                file: file.into(),
+                offset,
+                length: 1,
+                start_line: Some(1),
+                start_column: Some(offset + 1),
+                end_line: Some(1),
+                end_column: Some(offset + 2),
+            },
+            message: format!("m{offset}"),
+            correction: None,
+            code: code.into(),
+            url: None,
+            context_messages: Vec::new(),
+        };
+        let push = |state: &mut State, file: &str, rows: &[Row]| {
+            let errors = serde_json::to_string(rows).expect("rows");
+            feed(
+                state,
+                &format!(
+                    r#"{{"event":"analysis.errors","params":{{"file":"{file}","errors":{errors}}}}}"#
+                ),
+            );
+        };
+        let codes = |state: &State, file: &str| -> Vec<String> {
+            state.files[file]
+                .rows
+                .iter()
+                .map(|row| row.code.clone())
+                .collect()
+        };
+        let a = "/p/lib/a.dart";
+        let mut state = State::default();
+        push(&mut state, a, &[row(a, 5, "INFO", "s1")]);
+        state.merge_plugin(a.into(), vec![row(a, 1, "ERROR", "p1")]);
+        assert_eq!(codes(&state, a), ["s1", "p1"], "server rows first");
+        push(
+            &mut state,
+            a,
+            &[row(a, 5, "INFO", "s1"), row(a, 7, "INFO", "s2")],
+        );
+        assert_eq!(
+            codes(&state, a),
+            ["s1", "s2", "p1"],
+            "a server push keeps the plugin share"
+        );
+        state.merge_plugin(a.into(), vec![row(a, 2, "WARNING", "p2")]);
+        assert_eq!(
+            codes(&state, a),
+            ["s1", "s2", "p2"],
+            "a merge replaces only the plugin share"
+        );
+        state.merge_plugin(a.into(), Vec::new());
+        assert_eq!(codes(&state, a), ["s1", "s2"], "an empty merge clears it");
+        state.merge_plugin(a.into(), vec![row(a, 2, "WARNING", "p2")]);
+
+        // A file only the sidecar filled: its rows report, but it is not
+        // a served file; an empty merge for an unknown file adds nothing.
+        let b = "/p/lib/b.dart";
+        state.merge_plugin(b.into(), vec![row(b, 0, "INFO", "p3")]);
+        state.merge_plugin("/p/lib/c.dart".into(), Vec::new());
+        assert!(!state.files.contains_key("/p/lib/c.dart"));
+        let file_aim = |path: &str| crate::Aim::File(PathBuf::from(path));
+        assert!(state.served(&[file_aim(a)]).is_some());
+        assert!(state.served(&[file_aim(b)]).is_none());
+        push(&mut state, b, &[]);
+        assert!(
+            state.served(&[file_aim(b)]).is_some(),
+            "the server's push serves it"
+        );
+        assert_eq!(codes(&state, b), ["p3"]);
+
+        let Some(Wire::Line(line)) = state.render(&[]) else {
+            panic!("a report line");
+        };
+        let answer: serde_json::Value = serde_json::from_slice(&line).expect("json");
+        let order: Vec<&str> = answer["Report"]["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["code"].as_str().expect("code"))
+            .collect();
+        assert_eq!(
+            order,
+            ["p2", "s1", "s2", "p3"],
+            "dartdev order over the union"
+        );
+        // The merge moved the epoch: a later render is not a stale hit.
+        state.merge_plugin(b.into(), Vec::new());
+        let Some(Wire::Line(line)) = state.render(&[]) else {
+            panic!("a report line");
+        };
+        assert!(!String::from_utf8_lossy(&line).contains("p3"));
     }
 
     /// The errors arm's single parse: the borrowed params slice feeds
@@ -1896,6 +2102,8 @@ mod tests {
                 file.into(),
                 FileErrors {
                     rows: vec![row(file)],
+                    server: 1,
+                    served: true,
                     segs: None,
                 },
             );
@@ -1904,6 +2112,8 @@ mod tests {
             "/p/lib/skip.dart".into(),
             FileErrors {
                 rows: Vec::new(),
+                server: 0,
+                served: true,
                 segs: None,
             },
         );

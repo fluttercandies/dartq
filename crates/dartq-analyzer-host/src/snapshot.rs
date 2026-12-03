@@ -117,12 +117,40 @@ pub struct Diff {
     /// Whether the change set needs the contexts rebuilt: a file appeared
     /// or vanished, or a non-Dart input the analyzer reads changed.
     pub rebuild: bool,
+    /// The Dart files that appeared or vanished — the `rebuild` share the
+    /// plugin sidecar's host absorbs as watch events instead of a restart.
+    pub moved: Vec<PathBuf>,
+    /// Whether a non-Dart analyzer input appeared, vanished or changed —
+    /// the `rebuild` share no watch event can carry.
+    pub inputs: bool,
 }
 
 impl Diff {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && !self.rebuild
+    }
+
+    /// Records a Dart file that appeared or vanished.
+    fn moved(&mut self, path: &Path) {
+        self.rebuild = true;
+        self.moved.push(path.to_path_buf());
+    }
+
+    /// Records a non-Dart analyzer input that moved.
+    fn input(&mut self) {
+        self.rebuild = true;
+        self.inputs = true;
+    }
+
+    /// The appear/vanish arm shared by every diff site: a `.dart` file is
+    /// a move, an analyzer input an input change, anything else nothing.
+    fn appeared_or_vanished(&mut self, path: &Path) {
+        if is_dart(path) {
+            self.moved(path);
+        } else if analyzer_input(path) {
+            self.input();
+        }
     }
 }
 
@@ -615,14 +643,14 @@ impl Snapshot {
         if is_dart(path) {
             diff.changed.push(path.to_path_buf());
         } else if analyzer_input(path) {
-            diff.rebuild = true;
+            diff.input();
         }
     }
 
     /// The diff classification of a vanished path: the walk's add/remove
     /// arms mark `rebuild` for a `.dart` or an analyzer input.
     fn classify_gone(diff: &mut Diff, path: &Path) {
-        diff.rebuild |= is_dart(path) || analyzer_input(path);
+        diff.appeared_or_vanished(path);
     }
 
     /// `binary_search` on the sorted entry vector.
@@ -747,17 +775,17 @@ impl Snapshot {
                         if is_dart(&b.path) {
                             diff.changed.push(b.path.to_path_buf());
                         } else if analyzer_input(&b.path) {
-                            diff.rebuild = true;
+                            diff.input();
                         }
                     }
                 }
                 Ordering::Less => {
                     let gone = old.next().expect("peeked");
-                    diff.rebuild |= is_dart(&gone.path) || analyzer_input(&gone.path);
+                    diff.appeared_or_vanished(&gone.path);
                 }
                 Ordering::Greater => {
                     let added = new.next().expect("peeked");
-                    diff.rebuild |= is_dart(&added.path) || analyzer_input(&added.path);
+                    diff.appeared_or_vanished(&added.path);
                 }
             }
         }
@@ -1106,19 +1134,26 @@ mod tests {
             first.diff(&edited),
             Diff {
                 changed: vec![dep.join("lib/d.dart")],
-                rebuild: false
+                ..Diff::default()
             }
         );
 
         fs::write(app.join("lib/b.dart"), "var b;").expect("write");
         let added = take();
-        assert!(edited.diff(&added).rebuild, "a new Dart file rebuilds");
+        let diff = edited.diff(&added);
+        assert!(diff.rebuild, "a new Dart file rebuilds");
+        assert_eq!(diff.moved, vec![app.join("lib/b.dart")], "as a move");
+        assert!(!diff.inputs);
         fs::remove_file(app.join("lib/b.dart")).expect("rm");
-        assert!(added.diff(&take()).rebuild, "a deleted Dart file rebuilds");
+        let diff = added.diff(&take());
+        assert!(diff.rebuild, "a deleted Dart file rebuilds");
+        assert_eq!(diff.moved, vec![app.join("lib/b.dart")], "as a move");
 
         let before = take();
         fs::write(app.join("pubspec.yaml"), "name: app2").expect("write");
-        assert!(before.diff(&take()).rebuild, "a pubspec change rebuilds");
+        let diff = before.diff(&take());
+        assert!(diff.rebuild, "a pubspec change rebuilds");
+        assert!(diff.inputs && diff.moved.is_empty(), "as an input change");
     }
 
     /// The stamp set (#4278): the walk's recorded paths in path order

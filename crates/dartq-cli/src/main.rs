@@ -1911,7 +1911,9 @@ fn official_face(
                     },
                     root: root.clone(),
                 }),
-                metrics: face.metrics_json.is_some(),
+                // `--stats` rides the legs too: the plugin sidecar's state
+                // is a leg.
+                metrics: face.metrics_json.is_some() || face.stats,
             };
             match dartq_analyzer_host::analyze(&request) {
                 dartq_analyzer_host::Outcome::Report {
@@ -1928,6 +1930,7 @@ fn official_face(
                             "dartq analyze: engine official (Dart {}, {arm})",
                             sdk.version
                         );
+                        print_sidecar(legs.as_ref());
                     }
                     let run =
                         OfficialRun::of_report(report, ask.fatal_warnings, ask.fatal_infos, root);
@@ -1953,6 +1956,7 @@ fn official_face(
                             "dartq analyze: engine official (Dart {}, resident)",
                             sdk.version
                         );
+                        print_sidecar(meta.legs.as_ref());
                     }
                     let legs = meta.legs.clone();
                     let code = face_finish(
@@ -4391,6 +4395,15 @@ fn parse_file_selector(text: &str) -> Result<dartq_commands::explain::FileSelect
     })
 }
 
+/// The `--stats` line of the official path's plugin sidecar — `on` with
+/// its host, or `off` with the reason the main server runs the plugins;
+/// nothing when the workspace configures none.
+fn print_sidecar(legs: Option<&dartq_analyzer_host::Legs>) {
+    if let Some(sidecar) = legs.and_then(|legs| legs.sidecar.as_deref()) {
+        eprintln!("dartq analyze: plugin sidecar {sidecar}");
+    }
+}
+
 /// One JSON object at exit.
 /// A failed write is an internal error (4) at the call site, never silent —
 /// a run without its metrics file would corrupt benchmark data.
@@ -5875,6 +5888,7 @@ mod tests {
             files: 3,
             diagnostics: 5,
             max_rss_bytes: 1 << 20,
+            sidecar: None,
         };
         write_official_metrics(
             &path,
@@ -7013,7 +7027,11 @@ mod tests {
         };
         match fvm_face(&argv(&["fvm", "flutter", "--help"])) {
             Some(FvmFace::Flutter(args)) => {
-                assert_eq!(args, argv(&["--help"]).as_slice(), "flutter's flag is its own")
+                assert_eq!(
+                    args,
+                    argv(&["--help"]).as_slice(),
+                    "flutter's flag is its own"
+                )
             }
             other => panic!("expected the flutter face, got {}", fvm_face_name(&other)),
         }

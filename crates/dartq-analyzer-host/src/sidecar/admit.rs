@@ -1,0 +1,649 @@
+//! Admission: whether a workspace's plugins run in the sidecar, and the
+//! options overlay that takes them away from the main server.
+//!
+//! Only one shape is admitted — the one whose analyzer semantics were
+//! read in analyzer 12.1 and proven by differential runs:
+//!
+//! * a top-level `plugins:` map in the context root's options file (the
+//!   nearest `analysis_options.yaml` above every analysis root), each
+//!   value a version string or a map of `path`/`version`/`diagnostics`
+//!   with exactly one source — the forms `_PluginsOptionsValidator`
+//!   accepts silently, so blanking the section changes no diagnostic of
+//!   the options file itself;
+//! * no `plugins:` anywhere on that file's `include:` chain, no legacy
+//!   `analyzer: plugins:`, and no other options file under the roots
+//!   whose own text or include chain carries either.
+//!
+//! Anything else refuses with the reason, and the main server keeps
+//! running the plugins as `dart analyze` does.
+
+use std::path::{Component, Path, PathBuf};
+
+use serde_yaml::{Mapping, Value};
+
+/// The options file name the analyzer discovers per directory.
+const OPTIONS: &str = "analysis_options.yaml";
+
+/// How deep an `include:` chain is followed before the shape counts as
+/// unproven.
+const INCLUDE_DEPTH: usize = 16;
+
+/// An admitted workspace: where its plugins come from and the main
+/// server's view of the options file without them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// The context root's options file, the one whose `plugins:` moves.
+    pub options: PathBuf,
+    /// `options` with the `plugins:` section blanked — the main server's
+    /// overlay.
+    pub overlay: String,
+    /// The configured plugins in options order.
+    pub plugins: Vec<Plugin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plugin {
+    pub name: String,
+    pub source: Source,
+}
+
+/// A plugin's package source, as the analyzer's `_getSource` reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A hosted version constraint.
+    Version(String),
+    /// A local package, absolute (a relative `path:` resolves against the
+    /// options file's directory, lexically normalized).
+    Path(PathBuf),
+}
+
+/// The admission decision over `roots` (canonical analysis roots):
+/// `Ok(None)` when the context root's options configure no plugins (the
+/// sidecar has nothing to do), `Ok(Some)` when the shape is admitted,
+/// `Err(reason)` when plugins exist in a shape the sidecar does not
+/// serve.
+pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
+    let mut found = roots.iter().map(|root| nearest_options(root));
+    let Some(options) = found.next().flatten() else {
+        return Ok(None);
+    };
+    if found.any(|other| other.as_ref() != Some(&options)) {
+        return Err("the analysis roots sit under different options files".into());
+    }
+    let text = std::fs::read_to_string(&options)
+        .map_err(|error| format!("{}: {error}", options.display()))?;
+    let map = parse(&text, &options)?;
+    let Some(plugins) = map.get("plugins") else {
+        return Ok(None);
+    };
+    let plugins = plugins_of(plugins, options.parent().expect("a file has a parent"))?;
+    if legacy_plugins(&map) {
+        return Err(format!(
+            "{} also configures legacy analyzer plugins",
+            options.display()
+        ));
+    }
+    let mut seen = vec![options.clone()];
+    let config = package_config(&options);
+    for include in includes(&map, &options, config.as_deref())? {
+        chain_clean(&include, &mut seen, 1, config.as_deref())?;
+    }
+    for nested in nested_options(roots) {
+        if nested != options {
+            let config = package_config(&nested);
+            chain_clean(&nested, &mut seen.clone(), 0, config.as_deref())?;
+        }
+    }
+    let overlay = blank(&text, "plugins")
+        .ok_or_else(|| format!("{}: the plugins section is not a block", options.display()))?;
+    // The overlay is the original minus exactly the `plugins` key, or it
+    // is not used: whatever the text scan missed (quoted keys, anchors
+    // the section defines, flow styles) shows up here.
+    let mut expected = map;
+    expected.remove("plugins");
+    let blanked = match serde_yaml::from_str::<Value>(&overlay) {
+        Ok(Value::Mapping(map)) => map,
+        Ok(Value::Null) => Mapping::new(),
+        _ => Mapping::from_iter([(Value::Null, Value::Null)]),
+    };
+    if blanked != expected {
+        return Err(format!(
+            "{}: blanking the plugins section changes other options",
+            options.display()
+        ));
+    }
+    Ok(Some(Plan {
+        options,
+        overlay,
+        plugins,
+    }))
+}
+
+/// The nearest options file at or above `root` — the context root's
+/// options file the analyzer's locator finds.
+fn nearest_options(root: &Path) -> Option<PathBuf> {
+    let start = if root.is_dir() { root } else { root.parent()? };
+    start
+        .ancestors()
+        .map(|dir| dir.join(OPTIONS))
+        .find(|candidate| candidate.is_file())
+}
+
+fn parse(text: &str, path: &Path) -> Result<Mapping, String> {
+    match serde_yaml::from_str::<Value>(text) {
+        Ok(Value::Mapping(map)) => Ok(map),
+        Ok(Value::Null) => Ok(Mapping::new()),
+        Ok(_) => Err(format!("{}: not a map", path.display())),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+/// The admitted `plugins:` forms, in options order.
+fn plugins_of(plugins: &Value, base: &Path) -> Result<Vec<Plugin>, String> {
+    let Value::Mapping(plugins) = plugins else {
+        return Err("plugins is not a map".into());
+    };
+    if plugins.is_empty() {
+        return Err("plugins is empty".into());
+    }
+    plugins
+        .iter()
+        .map(|(name, value)| {
+            let Value::String(name) = name else {
+                return Err("a plugin name is not a string".into());
+            };
+            if name == "dependency_overrides" {
+                return Err("plugins declares dependency_overrides".into());
+            }
+            let source = match value {
+                Value::String(constraint) => Source::Version(constraint.clone()),
+                Value::Mapping(map) => source_of(name, map, base)?,
+                _ => return Err(format!("plugin {name}: unsupported value")),
+            };
+            Ok(Plugin {
+                name: name.clone(),
+                source,
+            })
+        })
+        .collect()
+}
+
+fn source_of(name: &str, map: &Mapping, base: &Path) -> Result<Source, String> {
+    let mut source = None;
+    for (key, value) in map {
+        let key = key.as_str().unwrap_or_default();
+        let next = match (key, value) {
+            ("diagnostics", _) => continue,
+            ("version", Value::String(constraint)) => Source::Version(constraint.clone()),
+            ("path", Value::String(path)) => Source::Path(normalize(&base.join(path))),
+            _ => return Err(format!("plugin {name}: unsupported key {key:?}")),
+        };
+        if source.replace(next).is_some() {
+            return Err(format!("plugin {name}: more than one source"));
+        }
+    }
+    source.ok_or_else(|| format!("plugin {name}: no source"))
+}
+
+/// `path.normalize`: `.` dropped, `..` folded, no symlink resolution —
+/// the absolute spelling the analyzer writes into the plugin's pubspec.
+pub(super) fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn legacy_plugins(map: &Mapping) -> bool {
+    map.get("analyzer")
+        .and_then(Value::as_mapping)
+        .is_some_and(|analyzer| analyzer.contains_key("plugins"))
+}
+
+/// Whether `file` and its include chain configure no plugins of either
+/// kind. `seen` breaks include cycles; `depth` bounds the chain;
+/// `config` resolves the chain's `package:` includes.
+fn chain_clean(
+    file: &Path,
+    seen: &mut Vec<PathBuf>,
+    depth: usize,
+    config: Option<&Path>,
+) -> Result<(), String> {
+    if seen.iter().any(|done| done == file) {
+        // The root options file reached again is the plugins section
+        // re-entering through an include — never clean.
+        return if seen.first().is_some_and(|root| root == file) && depth > 0 {
+            Err(format!(
+                "{} is included by another options file",
+                file.display()
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    if depth > INCLUDE_DEPTH {
+        return Err(format!("{}: include chain too deep", file.display()));
+    }
+    seen.push(file.to_path_buf());
+    let text =
+        std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let map = parse(&text, file)?;
+    if map.contains_key("plugins") || legacy_plugins(&map) {
+        return Err(format!("{} configures plugins", file.display()));
+    }
+    for include in includes(&map, file, config)? {
+        chain_clean(&include, seen, depth + 1, config)?;
+    }
+    Ok(())
+}
+
+/// The files `map`'s `include:` names (a string or a list), resolved
+/// against `file`: relative paths against its directory, `package:` URIs
+/// through `config` — the package config of the options file that
+/// opened the chain, the one its analysis context resolves with (an
+/// included file in the pub cache has none of its own).
+fn includes(map: &Mapping, file: &Path, config: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    let names: Vec<&str> = match map.get("include") {
+        None => return Ok(Vec::new()),
+        Some(Value::String(name)) => vec![name],
+        Some(Value::Sequence(list)) => list
+            .iter()
+            .map(|item| item.as_str().ok_or("an include is not a string"))
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(format!("{}: unsupported include", file.display())),
+    };
+    let dir = file.parent().expect("a file has a parent");
+    names
+        .into_iter()
+        .map(|name| match name.strip_prefix("package:") {
+            Some(uri) => config
+                .and_then(|config| package_file(config, uri))
+                .ok_or_else(|| format!("{}: cannot resolve include {name}", file.display())),
+            None => Ok(normalize(&dir.join(name))),
+        })
+        .collect()
+}
+
+/// The nearest `.dart_tool/package_config.json` above an options file.
+fn package_config(options: &Path) -> Option<PathBuf> {
+    options
+        .parent()?
+        .ancestors()
+        .map(|dir| dir.join(".dart_tool").join("package_config.json"))
+        .find(|candidate| candidate.is_file())
+}
+
+/// `package:<name>/<path>` through `config`.
+fn package_file(config: &Path, uri: &str) -> Option<PathBuf> {
+    let (name, rest) = uri.split_once('/')?;
+    let (root, lib) = crate::sidecar::package_root(config, name)?;
+    Some(root.join(lib).join(rest))
+}
+
+/// Every options file under `roots`, through the directories the
+/// analyzer's walk enters (dot-prefixed names skipped) and symlinked
+/// directories followed once.
+fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut visited = Vec::new();
+    for root in roots.iter().filter(|root| root.is_dir()) {
+        walk(root, &mut visited, &mut found);
+    }
+    found
+}
+
+fn walk(dir: &Path, visited: &mut Vec<PathBuf>, found: &mut Vec<PathBuf>) {
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if visited.contains(&canonical) {
+        return;
+    }
+    visited.push(canonical);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        let path = entry.path();
+        if name == OPTIONS {
+            found.push(path);
+        } else if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            walk(&path, visited, found);
+        }
+    }
+}
+
+/// `text` with the top-level `key:` block blanked: the key line and every
+/// following line until the next top-level content line, each character
+/// replaced by as many spaces as it has UTF-16 code units — every line,
+/// column and offset the analyzer computes (UTF-16, as Dart strings
+/// count) stays where it was. Line breaks are kept. `None` when the key
+/// is not a plain top-level key exactly once.
+pub(crate) fn blank(text: &str, key: &str) -> Option<String> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        lines.push((start, line));
+        start += line.len();
+    }
+    let opens = |line: &str| {
+        line.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\r', '\n', '#']))
+    };
+    let mut heads = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, line))| opens(line));
+    let (head, _) = heads.next()?;
+    if heads.next().is_some() {
+        return None;
+    }
+    let end = lines[head + 1..]
+        .iter()
+        .find(|(_, line)| !line.starts_with([' ', '\t', '\r', '\n', '#']))
+        .map_or(text.len(), |(offset, _)| *offset);
+    let from = lines[head].0;
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..from]);
+    for c in text[from..end].chars() {
+        if c == '\n' || c == '\r' {
+            out.push(c);
+        } else {
+            out.extend(std::iter::repeat_n(' ', c.len_utf16()));
+        }
+    }
+    out.push_str(&text[end..]);
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16_lines(text: &str) -> Vec<usize> {
+        text.split('\n')
+            .map(|line| line.encode_utf16().count())
+            .collect()
+    }
+
+    /// The overlay moves nothing: the same line count, every line the
+    /// same UTF-16 length, the text after the section byte-identical —
+    /// so every line/column/offset the analyzer reports on the options
+    /// file is the one it reports on the original.
+    #[test]
+    fn blanking_keeps_lines_columns_and_offsets() {
+        let text = "include: package:flutter_lints/flutter.yaml\n\nplugins:\n  demo_lints:\n    path: tools/demo_lints\n    # 示例说明 😀 comment\n    diagnostics:\n      a_rule: error\n# trailing comment\n  other_lint: 3.1.4\n\nanalyzer:\n  exclude:\n    - build/**\n";
+        let out = blank(text, "plugins").expect("a plain section");
+        assert_eq!(utf16_lines(&out), utf16_lines(text));
+        assert_eq!(out.encode_utf16().count(), text.encode_utf16().count());
+        let tail = text.find("\nanalyzer:").expect("tail");
+        assert_eq!(out[out.len() - (text.len() - tail)..], text[tail..]);
+        assert!(out.starts_with("include: package:flutter_lints/flutter.yaml\n\n"));
+        assert!(!out.contains("plugins") && !out.contains("riverpod"));
+        let parsed: Value = serde_yaml::from_str(&out).expect("still yaml");
+        assert!(parsed.get("plugins").is_none());
+        assert!(parsed.get("analyzer").is_some());
+    }
+
+    #[test]
+    fn blanking_refuses_what_it_cannot_prove() {
+        assert_eq!(blank("analyzer:\n  plugins:\n    - x\n", "plugins"), None);
+        assert_eq!(blank("plugins_x: 1\n", "plugins"), None);
+        assert_eq!(blank("plugins: {}\nplugins: {}\n", "plugins"), None);
+        assert_eq!(
+            blank("plugins: {a: '1'}\nlinter: {}", "plugins").as_deref(),
+            Some("                 \nlinter: {}")
+        );
+        // A section at the end of a file without a trailing newline.
+        assert_eq!(
+            blank("plugins:\n  a: '1'", "plugins").as_deref(),
+            Some("        \n        ")
+        );
+    }
+
+    fn tree(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        for (path, text) in files {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        }
+        (dir, root)
+    }
+
+    const PLUGINS: &str = "plugins:\n  local:\n    path: tools/lints\n    diagnostics:\n      r: error\n  hosted: ^1.0.0\n  pinned:\n    version: 2.0.0\n";
+
+    /// The admitted shape: every accepted value form, a relative path
+    /// resolved against the options file, the overlay equal to the
+    /// original minus `plugins`.
+    #[test]
+    fn the_admitted_shape_plans_every_source_form() {
+        let (_dir, root) = tree(&[
+            (
+                "analysis_options.yaml",
+                &format!("{PLUGINS}linter:\n  rules: [a]\n"),
+            ),
+            ("pkg/lib/a.dart", ""),
+        ]);
+        let plan = admit(&[root.join("pkg")])
+            .expect("admitted")
+            .expect("plugins");
+        assert_eq!(plan.options, root.join("analysis_options.yaml"));
+        assert_eq!(
+            plan.plugins,
+            vec![
+                Plugin {
+                    name: "local".into(),
+                    source: Source::Path(root.join("tools/lints"))
+                },
+                Plugin {
+                    name: "hosted".into(),
+                    source: Source::Version("^1.0.0".into())
+                },
+                Plugin {
+                    name: "pinned".into(),
+                    source: Source::Version("2.0.0".into())
+                },
+            ]
+        );
+        assert!(plan.overlay.ends_with("linter:\n  rules: [a]\n"));
+    }
+
+    /// No `plugins:` is nothing to do — not a refusal.
+    #[test]
+    fn no_plugins_is_no_plan() {
+        let (_dir, root) = tree(&[("analysis_options.yaml", "linter:\n  rules: [a]\n")]);
+        assert_eq!(admit(std::slice::from_ref(&root)), Ok(None));
+        let (_dir, bare) = tree(&[("lib/a.dart", "")]);
+        assert_eq!(admit(std::slice::from_ref(&bare)), Ok(None));
+    }
+
+    /// The refusal matrix: every shape outside the proven one names its
+    /// reason instead of planning.
+    #[test]
+    fn every_unproven_shape_refuses() {
+        let decide = |files: &[(&str, &str)], roots: &[&str]| {
+            let (_dir, root) = tree(files);
+            let roots: Vec<PathBuf> = roots.iter().map(|r| root.join(r)).collect();
+            admit(&roots)
+        };
+        let cases: Vec<(&str, Vec<(&str, String)>, Vec<&str>)> = vec![
+            (
+                "plugins list",
+                vec![("analysis_options.yaml", "plugins:\n  - a\n".into())],
+                vec![""],
+            ),
+            (
+                "empty",
+                vec![("analysis_options.yaml", "plugins: {}\n".into())],
+                vec![""],
+            ),
+            (
+                "git key",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    git: x\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "hosted key",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    version: '1'\n    hosted: h\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "two sources",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    version: '1'\n    path: p\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "no source",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    diagnostics: {}\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "overrides",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  dependency_overrides: {}\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "legacy",
+                vec![(
+                    "analysis_options.yaml",
+                    format!("{PLUGINS}analyzer:\n  plugins: [x]\n"),
+                )],
+                vec![""],
+            ),
+            (
+                "include has plugins",
+                vec![
+                    (
+                        "analysis_options.yaml",
+                        format!("include: base.yaml\n{PLUGINS}"),
+                    ),
+                    ("base.yaml", "plugins:\n  b: '1'\n".into()),
+                ],
+                vec![""],
+            ),
+            (
+                "include unresolvable",
+                vec![(
+                    "analysis_options.yaml",
+                    format!("include: package:missing/x.yaml\n{PLUGINS}"),
+                )],
+                vec![""],
+            ),
+            (
+                "nested plugins",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pkg/analysis_options.yaml", "plugins:\n  b: '1'\n".into()),
+                ],
+                vec![""],
+            ),
+            (
+                "nested includes root",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    (
+                        "pkg/sub/analysis_options.yaml",
+                        "include: ../../analysis_options.yaml\n".into(),
+                    ),
+                ],
+                vec!["pkg"],
+            ),
+            (
+                "nested legacy",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    (
+                        "pkg/sub/analysis_options.yaml",
+                        "analyzer:\n  plugins: [x]\n".into(),
+                    ),
+                ],
+                vec!["pkg"],
+            ),
+            (
+                "split roots",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("b/analysis_options.yaml", "linter: {}\n".into()),
+                    ("a/x.dart", String::new()),
+                ],
+                vec!["a", "b"],
+            ),
+            (
+                "anchor",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins: &p\n  a: '1'\nother: *p\n".into(),
+                )],
+                vec![""],
+            ),
+        ];
+        for (name, files, roots) in cases {
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            let decided = decide(&files, &roots);
+            assert!(decided.is_err(), "{name}: {decided:?}");
+        }
+    }
+
+    /// Clean includes and clean nested options pass: a relative include,
+    /// a `package:` include whose own `package:` include resolves through
+    /// the workspace's package config (a pub-cache file has none of its
+    /// own), and a nested options file without plugins.
+    #[test]
+    fn clean_includes_and_nested_options_admit() {
+        let config = r#"{"configVersion":2,"packages":[
+            {"name":"lints","rootUri":"../../cache/lints","packageUri":"lib/"},
+            {"name":"core","rootUri":"../../cache/core","packageUri":"lib/"}]}"#;
+        let (_dir, root) = tree(&[
+            (
+                "ws/analysis_options.yaml",
+                &format!("include:\n  - base.yaml\n  - package:lints/recommended.yaml\n{PLUGINS}"),
+            ),
+            ("ws/base.yaml", "linter:\n  rules: [a]\n"),
+            (
+                "cache/lints/lib/recommended.yaml",
+                "include: package:core/core.yaml\nlinter:\n  rules: [b]\n",
+            ),
+            ("cache/core/lib/core.yaml", "linter:\n  rules: [c]\n"),
+            ("ws/.dart_tool/package_config.json", config),
+            ("ws/pkg/analysis_options.yaml", "include: ../base.yaml\n"),
+        ]);
+        let plan = admit(&[root.join("ws")]).expect("admitted");
+        assert!(plan.is_some());
+        // The same chain with a plugins section at its far end refuses.
+        std::fs::write(
+            root.join("cache/core/lib/core.yaml"),
+            "plugins:\n  x: '1'\n",
+        )
+        .expect("write");
+        assert!(admit(&[root.join("ws")]).is_err());
+    }
+}

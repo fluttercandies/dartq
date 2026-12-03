@@ -110,6 +110,10 @@ pub struct Legs {
     /// The server process tree's sampled peak RSS over its life, bytes.
     #[serde(default)]
     pub max_rss_bytes: u64,
+    /// The plugin sidecar's state for this ask — `on (host <key>)` or
+    /// `off (<reason>)`; `None` when the workspace configures no plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<String>,
 }
 
 /// The counts the client needs to finish the run beside the rendered

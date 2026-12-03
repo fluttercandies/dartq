@@ -195,6 +195,7 @@ pub fn analyze(request: &Request) -> Outcome {
         // meaning "not declared", never "off".
         warm: request.warm,
         warm_ttl_secs: request.warm_ttl_secs,
+        plugin_sidecar: sidecar_switch(),
     };
     #[cfg(unix)]
     {
@@ -282,6 +283,16 @@ pub fn analyze(request: &Request) -> Outcome {
     }
 }
 
+/// The client's `DARTQ_PLUGIN_SIDECAR`: `0` off, `1` on, anything else
+/// unset.
+fn sidecar_switch() -> Option<bool> {
+    match std::env::var("DARTQ_PLUGIN_SIDECAR").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
 fn absolute(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -346,7 +357,7 @@ fn direct_drive(
     };
     let budget = (spec.budget > 0).then_some(spec.budget);
     let drive_started = std::time::Instant::now();
-    let started = crate::server::Server::start(&launch, &spec.roots, budget, || false);
+    let started = crate::server::Server::start(&launch, &spec.roots, None, budget, || false);
     let server = match started {
         Ok(server) => server,
         // A budget kill is not retried per run: the child would need the
@@ -902,6 +913,7 @@ mod tests {
             max_roots: 0,
             warm: 0,
             warm_ttl_secs: 0,
+            plugin_sidecar: None,
         };
         let request = direct_lease_request("/repo:a", &spec, 1 << 30, true);
         assert_eq!(

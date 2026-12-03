@@ -16,12 +16,15 @@
 //!   ask, fall back to one directly-driven server per run when the daemon
 //!   cannot serve, and to a per-run `dart analyze` only past that;
 //! * [`daemon`] is the serving side; `disk` keeps the servers' caches
-//!   inside the machine's disk budget.
+//!   inside the machine's disk budget;
+//! * [`sidecar`] runs a workspace's analyzer plugins in a dartq-hosted
+//!   official plugin server over the analysis roots, beside a main
+//!   server whose options overlay switched them off.
 //!
 //! One daemon serves one key: the SDK (root and version), the dartq binary,
 //! the analysis roots and the package config override. Plugins are the
 //! server's own decision, read from the options files as `dart analyze`
-//! reads them.
+//! reads them — unless the sidecar admits the workspace's plugin shape.
 //! Clients of one key queue on the daemon's single server, the server's
 //! stdin has one writer, and the daemon exits after its idle timeout.
 
@@ -111,6 +114,8 @@ mod disk;
 pub mod face;
 pub mod report;
 pub mod server;
+#[cfg(unix)]
+pub mod sidecar;
 pub mod snapshot;
 pub mod support;
 #[cfg(unix)]
@@ -193,6 +198,11 @@ pub struct Spec {
     /// `0` resolves daemon-side to the default (900 s).
     #[serde(default)]
     pub warm_ttl_secs: u32,
+    /// The plugin sidecar switch the client's environment set
+    /// (`DARTQ_PLUGIN_SIDECAR`); `None` leaves it to `dartq.yaml` and the
+    /// default (on). A set switch keys its own daemon.
+    #[serde(default)]
+    pub plugin_sidecar: Option<bool>,
 }
 
 impl Spec {
@@ -206,6 +216,9 @@ impl Spec {
     pub fn dir(&self) -> PathBuf {
         let mut hasher = self.answer_key();
         add(&mut hasher, binary_identity().as_bytes());
+        if let Some(on) = self.plugin_sidecar {
+            add(&mut hasher, if on { b"sidecar:on" } else { b"sidecar:off" });
+        }
         cache_root()
             .join(DAEMONS)
             .join(hex::encode(&hasher.finalize().as_bytes()[..8]))
@@ -503,6 +516,7 @@ mod tests {
             max_roots: 3,
             warm: 0,
             warm_ttl_secs: 0,
+            plugin_sidecar: None,
         };
         let a = spec("/sdks/a", &["/w/a"], true);
         let b = spec("/sdks/a", &["/w/b"], true);
@@ -535,6 +549,7 @@ mod tests {
             max_roots: 3,
             warm: 0,
             warm_ttl_secs: 0,
+            plugin_sidecar: None,
         };
         let mut override_1 = plain.clone();
         override_1.packages = Some(PathBuf::from("/w/a/.dart_tool/package_config.json"));
