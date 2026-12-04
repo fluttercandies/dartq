@@ -1733,6 +1733,20 @@ mod tests {
     // the pre-workspace assembly silently dropped.
     const ROOT_OVERRIDES: &str = "dependency_overrides:\n  ext:\n    path: ../ext\n";
 
+    /// Pins the mtime chain the freshness face reads: `pubspec.yaml` strictly
+    /// older than `pubspec.lock`, and the config no older than the lock.
+    /// Files written within one filesystem timestamp tick tie, and a tie
+    /// reads as stale. The content baseline excuses that only when every
+    /// entry's pubspec is readable, so a config with a missing entry (the
+    /// ghost fixtures) depends on these mtimes alone.
+    fn pin_mtime_chain(root: &Path) {
+        let at = |secs| FileTime::from_unix_time(secs, 0);
+        set_file_mtime(root.join("pubspec.yaml"), at(1_000)).expect("pubspec mtime");
+        set_file_mtime(root.join("pubspec.lock"), at(2_000)).expect("lock mtime");
+        set_file_mtime(root.join(".dart_tool/package_config.json"), at(3_000))
+            .expect("config mtime");
+    }
+
     /// Turns the standalone fixture into a pub workspace: root declares
     /// `packages/a`, the member opts in, and the root's overrides file
     /// carries a path override — the faces `engine_config` must honor.
@@ -1798,6 +1812,7 @@ mod tests {
             r#"{"configVersion": 2, "packages": [{"name": "fixture", "rootUri": "../", "languageVersion": "3.5"}, {"name": "ghost", "rootUri": "../ghost", "languageVersion": "3.5"}], "generator": "pub", "generatorVersion": "3.13.1"}"#,
         )
 .expect("config");
+        pin_mtime_chain(&root);
 
         let root = root.canonicalize().expect("root");
         let (_, _, _, _, advisory, _) = package_assembly(&root).expect("assembly");
@@ -1895,6 +1910,7 @@ mod tests {
             r#"{"configVersion": 2, "packages": [{"name": "fixture", "rootUri": "../", "languageVersion": "3.5"}, {"name": "ghost", "rootUri": "../ghost", "languageVersion": "3.5"}], "generator": "pub", "generatorVersion": "3.13.1"}"#,
         )
 .expect("config");
+        pin_mtime_chain(&root);
 
         let root = root.canonicalize().expect("root");
         let (_, _, _, _, advisory, _) = package_assembly(&root).expect("assembly");
