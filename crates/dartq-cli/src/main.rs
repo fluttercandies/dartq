@@ -4472,7 +4472,7 @@ fn write_official_metrics(
     let analyze_ms = if legs.is_some() {
         first_pass_ms
     } else {
-        run_wall.map_or(0, |wall| elapsed_ms(wall))
+        run_wall.map_or(0, elapsed_ms)
     };
     let metrics = serde_json::json!({
         "schema_version": dartq_commands::SCHEMA_VERSION,
@@ -7031,13 +7031,13 @@ mod tests {
                     args,
                     argv(&["--help"]).as_slice(),
                     "flutter's flag is its own"
-                )
+                );
             }
             other => panic!("expected the flutter face, got {}", fvm_face_name(&other)),
         }
         match fvm_face(&argv(&["fvm", "dart", "analyze", "pkg/"])) {
             Some(FvmFace::Dart(args)) => {
-                assert_eq!(args, argv(&["analyze", "pkg/"]).as_slice())
+                assert_eq!(args, argv(&["analyze", "pkg/"]).as_slice());
             }
             other => panic!("expected the dart face, got {}", fvm_face_name(&other)),
         }

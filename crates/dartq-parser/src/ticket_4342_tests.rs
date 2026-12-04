@@ -13,7 +13,7 @@
 //! arguments then re-parse through `parseArguments`, whose own annotation
 //! loop (type_info_impl.dart:1438-1450) reports one
 //! `annotation_on_type_argument` per annotation — the rows the oracle
-//! pins for corpus ErrorParserTest/test_constructorPartial{,2,3}.
+//! pins for corpus `ErrorParserTest/test_constructorPartial{,2,3`}.
 //!
 //! The bug this pins against: a single-skip annotation handling left the
 //! SECOND annotation as the group's follower, the optional-position veto
@@ -203,7 +203,7 @@ fn shape(log: &ShapeLog) -> Vec<&str> {
 // The family — upstream's constructor-reference (field) recovery
 // ------------------------------------------------------------------
 
-/// `class C { C< }` (corpus ErrorParserTest/test_constructorPartial):
+/// `class C { C< }` (corpus `ErrorParserTest/test_constructorPartial`):
 /// the empty group recovers as the field type `C<...>` — one synthetic
 /// type argument, a synthetic field name at the `}`, and the oracle's
 /// three syntactic rows (`expected_token` on the last real token inside
@@ -235,7 +235,7 @@ fn constructor_partial_bare_lt_recovers_as_field() {
     );
 }
 
-/// `class C { C<@Foo }` (corpus test_constructorPartial2): one annotation
+/// `class C { C<@Foo }` (corpus `test_constructorPartial2)`: one annotation
 /// — `parseArguments`' annotation loop reports
 /// `annotation_on_type_argument` over the whole `@Foo`, the `;` anchor is
 /// the group's last real token (`Foo`), and the field shape holds.
@@ -266,7 +266,7 @@ fn constructor_partial_single_annotation_recovers_as_field() {
     );
 }
 
-/// `class C { C<@Foo @Bar() }` (corpus test_constructorPartial3): the
+/// `class C { C<@Foo @Bar() }` (corpus `test_constructorPartial3)`: the
 /// regression case — CONSECUTIVE annotations (the second with argument
 /// list) must be skipped by the group scan the way upstream's inner loop
 /// does (type_info_impl.dart:1359-1362), so the group ends on the `)`,
@@ -347,7 +347,7 @@ fn consecutive_annotations_then_type_still_parses_the_type() {
 // The boundary control — the closed group stays method-shaped
 // ------------------------------------------------------------------
 
-/// `class D { D<int> }` (oracle probe, test_constructorPartial's closed
+/// `class D { D<int> }` (oracle probe, `test_constructorPartial`'s closed
 /// sibling): the simple1 fast shape (`<int>` with a real `>` closer)
 /// vetoes at the `}` follower (`looksLikeName` fails) and the member
 /// dispatch's `<` arm takes the METHOD shape — upstream's own answer

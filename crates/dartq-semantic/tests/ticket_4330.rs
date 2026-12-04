@@ -22,6 +22,7 @@
     clippy::too_many_lines,
     clippy::semicolon_if_nothing_returned
 )]
+use std::fmt::Write as _;
 use std::path::Path;
 
 use dartq_language::{Feature, FeatureSet, LanguageVersion};
@@ -391,6 +392,7 @@ fn register_plan_replay_microbench() {
     const FILES: usize = 64;
     const CONTAINERS: usize = 40;
     const MEMBERS: usize = 30;
+    const ROUNDS: u32 = 2;
     let strings = StringTable::new();
     let mut files = FileTable::new();
     let set = FeatureSet::for_language_version(LanguageVersion::new(3, 15));
@@ -416,18 +418,18 @@ fn register_plan_replay_microbench() {
         let file = files.intern(Path::new(&format!("f{at}.dart")));
         let mut source = String::new();
         for m in 0..CONTAINERS {
-            source.push_str(&format!("class C{at}_{m} {{"));
+            let _ = write!(source, "class C{at}_{m} {{");
             for k in 0..MEMBERS {
-                source.push_str(&format!(" int f{k} = 0; void m{k}() {{}}"));
+                let _ = write!(source, " int f{k} = 0; void m{k}() {{}}");
             }
             source.push_str(" }\n");
         }
-        source.push_str(&format!("typedef Alias{at} = C{at}_0;\n"));
-        source.push_str(&format!("int topFn{at}(C{at}_0 x) => 0;\n"));
+        let _ = writeln!(source, "typedef Alias{at} = C{at}_0;");
+        let _ = writeln!(source, "int topFn{at}(C{at}_0 x) => 0;");
         if at + 1 < FILES {
-            source.push_str(&format!("class Chain{at} extends C{}_0 {{}}\n", at + 1));
+            let _ = writeln!(source, "class Chain{at} extends C{}_0 {{}}", at + 1);
         } else {
-            source.push_str(&format!("class Chain{at} {{}}\n"));
+            let _ = writeln!(source, "class Chain{at} {{}}");
         }
         let scanned = scan(
             &source,
@@ -437,7 +439,11 @@ fn register_plan_replay_microbench() {
             },
             file,
         );
-        assert!(scanned.diagnostics.is_empty());
+        assert!(
+            scanned.diagnostics.is_empty(),
+            "scan diagnostics: {:?}",
+            scanned.diagnostics
+        );
         let elements = collect(&source, &scanned.tokens, features, &strings);
         index.insert(file, elements.clone());
         builder.unit(lib, file);
@@ -567,7 +573,6 @@ fn register_plan_replay_microbench() {
     // each snapshot registers the whole file set — FILES x FILES
     // registrations per sweep, the shape the plan amortizes. `fan`'s own
     // snapshot keeps the equivalence fold.
-    const ROUNDS: u32 = 2;
     let inline_start = std::time::Instant::now();
     let mut inline_types = None;
     for _ in 0..ROUNDS {

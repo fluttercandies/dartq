@@ -634,7 +634,7 @@ fn pool_join(
                 });
             }
             Ok(Answer::Face { meta, bytes }) => {
-                let mut meta = meta;
+                let mut meta = *meta;
                 meta.legs = legs.take();
                 let stdout = read_face(&mut reader, bytes).ok()?;
                 return Some(PoolAnswer::Face {
@@ -716,7 +716,7 @@ fn ask(
                 });
             }
             Ok(Answer::Face { meta, bytes }) => {
-                let mut meta = meta;
+                let mut meta = *meta;
                 meta.legs = legs.take();
                 let stdout = read_face(&mut reader, bytes)
                     .map_err(|error| format!("no face payload: {error}"))?

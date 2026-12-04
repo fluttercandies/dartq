@@ -214,12 +214,12 @@ fn method_callee_reports_at_selector() {
     );
 }
 
-/// A LOCAL function callee (`void h<T>(T x) {}` inside `main`, then
-/// `h(f)`) reports at `h` on the oracle (probed this lane) — the engine's
-/// callee-kind coverage does not yet carry a local declaration's
-/// parameters into the argument-inference seam, so the pin is deferred:
-/// an under-report seam, not a posture divergence (everything the gate
-/// needs exists once the local callee feeds the seam).
+// A LOCAL function callee (`void h<T>(T x) {}` inside `main`, then
+// `h(f)`) reports at `h` on the oracle (probed this lane) — the engine's
+// callee-kind coverage does not yet carry a local declaration's
+// parameters into the argument-inference seam, so the pin is deferred:
+// an under-report seam, not a posture divergence (everything the gate
+// needs exists once the local callee feeds the seam).
 
 /// A named formal carries the same face (`g(x: f)` over
 /// `void g<T>({T? x})` — probed).

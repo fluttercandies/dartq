@@ -1238,11 +1238,7 @@ fn options_exclude_matches(ancestor: &Path, descendant: &Path) -> bool {
     // `analysis_options.yaml` (if any) governs its children, not the
     // descendant folder itself — it is not a candidate.
     let mut dir = ancestor.to_path_buf();
-    loop {
-        let rel = match descendant.strip_prefix(&dir) {
-            Ok(rel) => rel,
-            Err(_) => break,
-        };
+    while let Ok(rel) = descendant.strip_prefix(&dir) {
         let Some(first) = rel.components().next() else {
             break;
         };

@@ -1,7 +1,7 @@
 //! Corpus slice: `non_constant_set_element` — an element of a const set (or
 //! map) literal that is not a constant. RED per `conformance/status.tsv`;
 //! the slice pins the const-eval faces (deferred if-elements, the spread's
-//! SetOrMap classification) burned by ticket #4339.
+//! `SetOrMap` classification) burned by ticket #4339.
 //!
 //! The family exceeds the ~60-case single-fn budget, so it is sub-sliced
 //! into one `#[test]` per extracted `TestClass` subdir plus the flat

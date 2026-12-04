@@ -143,7 +143,7 @@ pub(crate) struct SwitchTracker {
     /// The set is per-HEAD: `switch_member_head_begin` clears it, so a
     /// same-name binder in a later head never inherits an earlier head's
     /// mask.
-    pub(crate) bound_binder_names: std::collections::HashSet<StringId>,
+    pub(crate) bound_binder_names: rustc_hash::FxHashSet<StringId>,
 }
 
 impl SwitchTracker {
@@ -159,7 +159,7 @@ impl SwitchTracker {
             pending_const: None,
             switch_kw_latch: None,
             root_begin: 0,
-            bound_binder_names: std::collections::HashSet::new(),
+            bound_binder_names: rustc_hash::FxHashSet::default(),
         }
     }
 

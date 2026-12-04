@@ -649,7 +649,7 @@ fn fingerprint_tree(root: &Path) -> u64 {
             return;
         };
         let mut entries: Vec<_> = entries.flatten().collect();
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let name = entry.file_name();
             if name == ".dart_tool" || name == ".git" {

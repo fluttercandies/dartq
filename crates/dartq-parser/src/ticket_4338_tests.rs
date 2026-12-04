@@ -11,16 +11,16 @@
 //!
 //! 2. Generic-metadata anchor: the `annotationWithTypeArgumentsUninstantiated`
 //!    report anchors on the LAST CONSUMED token of the annotation's name
-//!    chain (`reportRecoverableError(token, …)`, parser_impl.dart:1424) —
+//!    chain (`reportRecoverableError(token, …)`, `parser_impl.dart:1424`) —
 //!    the constructor-selector continuation when the period branch ran
 //!    (`@p<A>.B.ctor()` anchors on the `B`, corpus
-//!    GenericMetadataParserTest/test_typeArguments_after_prefix oracle row
+//!    `GenericMetadataParserTest/test_typeArguments_after_prefix` oracle row
 //!    2:7 len 1; `@GenericClass<int, String>.new` on the `new`, corpus
-//!    constructor_new_error_test oracle rows 25:28/40:33 len 3), never on
+//!    `constructor_new_error_test` oracle rows 25:28/40:33 len 3), never on
 //!    the type-argument closer.
 //!
 //! 3. Enum-argument recovery (`@a( enum E { v }`, corpus
-//!    partial_code/annotation test_annotation_topLevel_leftParen_enum):
+//!    `partial_code/annotation` `test_annotation_topLevel_leftParen_enum`):
 //!    the parser rows are the frozen oracle set and the reserved keyword is
 //!    used AS the identifier (`Use the keyword as the identifier`,
 //!    identifier_context_impl.dart:1100-1106) — the identifier event
@@ -118,8 +118,8 @@ fn parse(source: &'static str) -> MetadataLog {
 // Face 1 — type-variable metadata events
 // ------------------------------------------------------------------
 
-/// `f<@a E>() {}` (corpus TopLevelParserTest/
-/// test_parseCompilationUnitMember_function_generic_noReturnType_annotated):
+/// `f<@a E>() {}` (corpus `TopLevelParserTest`/
+/// `test_parseCompilationUnitMember_function_generic_noReturnType_annotated`):
 /// the Complex variable walk fires the metadata star INSIDE the group, in
 /// the official order — `beginTypeVariables`, then the star/annotation
 /// pair for `@a`, then the variable's own identifier events.
@@ -185,9 +185,9 @@ fn type_variable_metadata_events_simple1_group() {
 }
 
 /// `extension type E<@Unresolved T>(int it) {}` (corpus
-/// ExtensionTypeResolutionTest/test_typeParameter_metadata_undefined): the
+/// `ExtensionTypeResolutionTest/test_typeParameter_metadata_undefined`): the
 /// extension-type declaration's variable group fires the same metadata
-/// event set (parse_extension_type_declaration → parse_variables).
+/// event set (`parse_extension_type_declaration` → `parse_variables`).
 #[test]
 fn extension_type_type_variable_metadata_events() {
     let log = parse("extension type E<@Unresolved T>(int it) {}\n");
@@ -227,9 +227,9 @@ fn extension_type_type_variable_metadata_events() {
 }
 
 /// `Function<@a T>()? x;` (corpus
-/// GenericFunctionTypeResolutionTest/test_metadata_typeParameter): the GFT
+/// `GenericFunctionTypeResolutionTest/test_metadata_typeParameter`): the GFT
 /// suffix's variable group fires the metadata events at parse time
-/// (ComplexType::parse_type → parse_variables per `Function` starter).
+/// (`ComplexType::parse_type` → `parse_variables` per `Function` starter).
 #[test]
 fn gft_type_variable_metadata_events() {
     let log = parse("Function<@a T>()? x;\n");
@@ -265,7 +265,7 @@ fn gft_type_variable_metadata_events() {
 // ------------------------------------------------------------------
 
 /// `@p<A>.B.ctor() class C {}` (corpus
-/// GenericMetadataParserTest/test_typeArguments_after_prefix, oracle rows
+/// `GenericMetadataParserTest/test_typeArguments_after_prefix`, oracle rows
 /// 2:7 / 2:8 / 2:16): the uninstantiated report anchors on the
 /// constructor-selector continuation `B` (offset 6), never on the `>`
 /// closer (offset 4) — and the parser row set is exactly the oracle's
@@ -289,7 +289,7 @@ fn uninstantiated_anchor_after_constructor_continuation() {
 }
 
 /// `@GenericClass<int, String>.new` continuation face (corpus
-/// constructor_new_error_test, oracle anchor 25:28 len 3 = the `new`): the
+/// `constructor_new_error_test`, oracle anchor 25:28 len 3 = the `new`): the
 /// `new`-after-dot rewrite keeps the real token, so the anchor is the
 /// three-character `new` (8..11), not the `>` closer (6..7).
 #[test]
@@ -316,7 +316,7 @@ fn uninstantiated_anchor_after_new_continuation() {
 }
 
 /// `@p.A.ctor<B>() class C {}` (corpus
-/// test_typeArguments_after_constructorName): no uninstantiated row at all
+/// `test_typeArguments_after_constructorName`): no uninstantiated row at all
 /// (the type arguments sit after the third name segment, so
 /// `hasTypeArguments` is false upstream) and the synthetic `<unnamed>`
 /// name the cascade splices for the `()` group carries the `(` offset
@@ -343,8 +343,8 @@ fn constructor_name_type_arguments_cascade_synthetic_anchor() {
 // Face 3 — enum-argument recovery
 // ------------------------------------------------------------------
 
-/// `@a( enum E { v }` (corpus partial_code/annotation
-/// test_annotation_topLevel_leftParen_enum, oracle rows 2:5/2:10/2:12/
+/// `@a( enum E { v }` (corpus `partial_code/annotation`
+/// `test_annotation_topLevel_leftParen_enum`, oracle rows 2:5/2:10/2:12/
 /// 3:1×2): the parser rows are the frozen oracle set, and the reserved
 /// keyword argument is USED AS the identifier — the identifier event
 /// carries the real `enum` token (4..8), the upstream

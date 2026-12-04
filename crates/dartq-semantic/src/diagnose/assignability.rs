@@ -2687,9 +2687,7 @@ impl<'a> Engine<'a> {
                                             self.core_element_read_ty(row, container, &recv)
                                         })
                                         .unwrap_or_else(|| self.object_instance_read_ty(row));
-                                    if resolved != Ty::UNKNOWN {
-                                        resolved
-                                    } else {
+                                    if resolved == Ty::UNKNOWN {
                                         // The Invalid-receiver arm of the
                                         // same fork: every consult missed
                                         // on a receiver whose own head
@@ -2706,6 +2704,8 @@ impl<'a> Engine<'a> {
                                             }
                                             _ => resolved,
                                         }
+                                    } else {
+                                        resolved
                                     }
                                 }
                             }
@@ -2732,14 +2732,14 @@ impl<'a> Engine<'a> {
                         // (extensions could still claim the name) is the
                         // Gap sentinel, never the Invalid face.
                         let resolved = self.object_instance_read_ty(row);
-                        if resolved != Ty::UNKNOWN {
-                            resolved
-                        } else {
+                        if resolved == Ty::UNKNOWN {
                             match self.member_recv_tys.get(&row.range.offset) {
                                 Some(Ty::Dynamic) => Ty::Dynamic,
                                 Some(Ty::Invalid) => Ty::Invalid,
                                 _ => resolved,
                             }
+                        } else {
+                            resolved
                         }
                     }
                 }

@@ -695,7 +695,7 @@ fn wide_idempotent_resave_leaves_every_entry_file_untouched() {
     let parked = FileTime::from_system_time(SystemTime::now() - Duration::from_hours(1));
     for entry in &saved {
         set_file_mtime(
-            &dir.join(format!("{}.entry", hex::encode(entry.key.id()))),
+            dir.join(format!("{}.entry", hex::encode(entry.key.id()))),
             parked,
         )
         .expect("park entry mtime");

@@ -173,7 +173,7 @@ fn the_cache_key_is_stable_and_content_addressed() {
         name: "p".to_owned(),
         source: OfficialSource::Path(PathBuf::from("/p")),
     };
-    let one = pubspec_yaml(host, shim, &[plugin.clone()], &[]);
+    let one = pubspec_yaml(host, shim, std::slice::from_ref(&plugin), &[]);
     let two = pubspec_yaml(host, shim, &[plugin], &[]);
     assert_eq!(
         content_hash(&one),
@@ -190,9 +190,7 @@ fn the_host_locator_requires_the_shim_layout() {
     // The env override must point at a directory carrying the shim.
     let empty = TempDir::new("host-empty");
     assert!(
-        host_package_with(Some(empty.path().as_os_str())).is_none()
-            || host_package_with(Some(empty.path().as_os_str()))
-                .is_some_and(|dir| dir != empty.path())
+        host_package_with(Some(empty.path().as_os_str())).is_none_or(|dir| dir != empty.path())
     );
 
     let hostish = TempDir::new("host-shape");
@@ -239,7 +237,7 @@ fn write_official_plugin(root: &Path, name: &str) {
 /// must surface).
 fn official_plugin_main(name: &str) -> String {
     format!(
-        r#"import 'package:analysis_server_plugin/plugin.dart';
+        r"import 'package:analysis_server_plugin/plugin.dart';
 import 'package:analysis_server_plugin/registry.dart';
 import 'package:analyzer/analysis_rule/analysis_rule.dart';
 import 'package:analyzer/analysis_rule/rule_context.dart';
@@ -284,7 +282,7 @@ class _Visitor extends SimpleAstVisitor<void> {{
     rule.reportAtNode(node);
   }}
 }}
-"#
+"
     )
 }
 
@@ -317,7 +315,13 @@ fn snapshot_keys_track_embedded_content() {
     };
 
     let key = |dir: &TempDir, host: &TempDir| {
-        super::snapshot_key(dir.path(), entry, host.path(), &[plugin.clone()], &[])
+        super::snapshot_key(
+            dir.path(),
+            entry,
+            host.path(),
+            std::slice::from_ref(&plugin),
+            &[],
+        )
     };
     let base = key(&dir, &host);
     assert_eq!(base, key(&dir, &host), "stable across calls");
@@ -465,14 +469,14 @@ fn spawn_cold_start_timing() {
     }];
 
     let boot = Instant::now();
-    let discovered = match bootstrap(&declared, &[]) {
-        Ok(discovered) => discovered,
+    match bootstrap(&declared, &[]) {
+        Ok(_) => {}
         Err(error @ crate::BootstrapError::Pub { .. }) => {
             println!("skipping: pub could not resolve the bootstrap package: {error}");
             return;
         }
         Err(error) => panic!("bootstrap failed: {error}"),
-    };
+    }
     let bootstrap_cold = boot.elapsed();
     let boot = Instant::now();
     let discovered = bootstrap(&declared, &[]).expect("cached bootstrap");

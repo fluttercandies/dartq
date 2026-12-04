@@ -102,7 +102,7 @@ pub(crate) enum Answer {
     /// payload, `bytes` the payload's length (the client reads exactly
     /// that many bytes after the header's newline).
     Face {
-        meta: crate::face::FaceMeta,
+        meta: Box<crate::face::FaceMeta>,
         bytes: u32,
     },
     Fault(String),
@@ -202,7 +202,7 @@ pub(crate) fn face_header(meta: &crate::face::FaceMeta, bytes: usize) -> Option<
         return None;
     }
     let mut line = serde_json::to_vec(&Answer::Face {
-        meta: meta.clone(),
+        meta: Box::new(meta.clone()),
         bytes: u32::try_from(bytes).ok()?,
     })
     .expect("an answer serializes");

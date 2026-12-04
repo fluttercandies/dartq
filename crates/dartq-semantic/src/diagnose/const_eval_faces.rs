@@ -4193,7 +4193,7 @@ impl<'a> Engine<'a> {
     /// or a non-function declaration answers `None`.
     fn function_tearoff_ty(&self, name: StringId) -> Option<Ty> {
         if let Some(sig) = self.local_fn_sig(name) {
-            return Some(self.fn_sig_ty(&sig));
+            return Some(self.fn_sig_ty(sig));
         }
         if self.frames.iter().any(|f| f.locals.contains(&name)) {
             return None;
