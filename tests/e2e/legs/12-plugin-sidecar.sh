@@ -9,10 +9,12 @@
 # live server cannot take in place (the restart fallback), and after the
 # plugin's own source changed (the host rebuilds under its new key) —
 # and the switch's off arm reports it too, through the main server's own
-# plugin. The host's per-library result cache serves a dead daemon's
-# successor, and drops what a dependency's API change, an input file the
-# plugin read (live host and dead daemon alike) or a plugin whose code
-# reads the clock invalidates.
+# plugin — and over a pub workspace whose member package's options
+# include the root options file (inheriting its plugins), cold, after a
+# member edit and after a member file is added. The host's per-library
+# result cache serves a dead daemon's successor, and drops what a
+# dependency's API change, an input file the plugin read (live host and
+# dead daemon alike) or a plugin whose code reads the clock invalidates.
 #
 # Needs the real Dart SDK on a verified line (3.12.x) and
 # analysis_server_plugin 0.3.14 in the pub cache (`dart pub get --offline`
@@ -88,7 +90,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -444,6 +446,61 @@ var foo3 = 3;
   dq sc-off "${env_dart[@]}" DARTQ_PLUGIN_SIDECAR=0
   assert_contains "$(err_of sc-off)" "plugin sidecar off" "the off switch says so"
   sidecar_same sc-oracle-plugin sc-off "off: the main server's plugins, the same set"
+
+  # A pub workspace whose member package's options include the root
+  # options file: the member inherits the root's plugins (dart analyze
+  # runs them there), and the sidecar serves that shape too.
+  local members="$E2E_WORK/sidecar-members"
+  wf "$members/pubspec.yaml" 'name: sidecar_members
+environment:
+  sdk: ^3.12.0
+workspace:
+  - packages/inner
+'
+  wf "$members/analysis_options.yaml" 'plugins:
+  probe_lints:
+    path: ../sidecar/tools/probe_lints
+    diagnostics:
+      no_foo: warning
+'
+  wf "$members/lib/a.dart" 'var foo = 1;
+'
+  wf "$members/packages/inner/pubspec.yaml" 'name: inner
+resolution: workspace
+environment:
+  sdk: ^3.12.0
+'
+  wf "$members/packages/inner/analysis_options.yaml" 'include: ../../analysis_options.yaml
+'
+  wf "$members/packages/inner/lib/i.dart" 'var fooInner = 1;
+int unused() => missing;
+'
+  if ( cd "$members" && "$dart" pub get --offline ) >"$EVIDENCE/sc-members-pubget.log" 2>&1; then
+    oracle_members() { ( cd "$members" && "$dart" analyze --format=json . ) >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"; }
+    dq_members() {
+      ( cd "$members" && "${env_dart[@]}" "$DARTQ" analyze --stats --scope workspace --format json . ) \
+        >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"
+    }
+    oracle_members sc-oracle-members
+    dq_members sc-members
+    assert_contains "$(err_of sc-members)" "plugin sidecar on" "a member inheriting the root's plugins keeps the sidecar"
+    sidecar_same sc-oracle-members sc-members "inherited plugins: the same set as dart analyze"
+    assert_contains "$(grep -o '"code":"no_foo"[^}]*packages/inner/lib/i.dart' "$EVIDENCE/sc-members.out")" \
+      "packages/inner/lib/i.dart" "the inherited plugin reports in the member"
+    wf "$members/packages/inner/lib/i.dart" 'var fooInner = 1;
+var fooEdited = 2;
+'
+    oracle_members sc-oracle-members-edit
+    dq_members sc-members-edit
+    sidecar_same sc-oracle-members-edit sc-members-edit "inherited plugins after a member edit: the same set"
+    wf "$members/packages/inner/lib/j.dart" 'var fooAdded = 3;
+'
+    oracle_members sc-oracle-members-add
+    dq_members sc-members-add
+    sidecar_same sc-oracle-members-add sc-members-add "inherited plugins after a member file add: the same set"
+  else
+    bad "the member workspace resolves offline" "see sc-members-pubget.log"
+  fi
 
   # A plugin that does not build: the host build fails (its marker spares
   # the next run the attempt), the server runs its own plugins, and the

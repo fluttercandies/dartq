@@ -357,7 +357,9 @@ fn direct_drive(
     };
     let budget = (spec.budget > 0).then_some(spec.budget);
     let drive_started = std::time::Instant::now();
-    let started = crate::server::Server::start(&launch, &spec.roots, None, budget, || false);
+    // One answer and the child exits: no later deletion for overlays to
+    // take in place.
+    let started = crate::server::Server::start(&launch, &spec.roots, None, false, budget, || false);
     let server = match started {
         Ok(server) => server,
         // A budget kill is not retried per run: the child would need the

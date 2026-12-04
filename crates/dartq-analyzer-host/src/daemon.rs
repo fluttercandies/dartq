@@ -1465,18 +1465,25 @@ impl Host {
         why: &'static str,
         diff: &Diff,
     ) -> Result<(), Fault> {
-        let overlay = self.sidecar.begin(&self.roots(), &launch.sdk, diff);
+        let roots = self.roots();
+        let overlay = self.sidecar.begin(&roots, &launch.sdk, diff);
+        // A server that runs analyzer plugins itself is never protected
+        // (see `crate::server`): only the sidecar's overlay, or no
+        // plugins anywhere, keeps them out of it.
+        let protect = overlay.is_some() || crate::sidecar::admit::plugin_free(&roots);
         let overlay = overlay
             .as_ref()
             .map(|overlay| (overlay.path.as_path(), overlay.text.as_str()));
         let started =
             match standby_admit(self.warm, self.standby.is_some(), self.sdk_facts_current()) {
-                None => self.start_fresh(launch, client, why, overlay),
-                Some(Adopt::Adopt) => self.start_by_adoption(launch, client, overlay),
-                Some(Adopt::Miss) => self.start_fresh(launch, client, "warm-miss", overlay),
+                None => self.start_fresh(launch, client, why, overlay, protect),
+                Some(Adopt::Adopt) => self.start_by_adoption(launch, client, overlay, protect),
+                Some(Adopt::Miss) => {
+                    self.start_fresh(launch, client, "warm-miss", overlay, protect)
+                }
                 Some(Adopt::StaleSdk) => {
                     self.stop_standby("warm-stale-sdk");
-                    self.start_fresh(launch, client, "warm-miss", overlay)
+                    self.start_fresh(launch, client, "warm-miss", overlay, protect)
                 }
             };
         if started.is_ok()
@@ -1535,6 +1542,7 @@ impl Host {
         client: &UnixStream,
         why: &'static str,
         overlay: Option<(&Path, &str)>,
+        protect: bool,
     ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         // Under the disk floor even after a budget pass: the server still
@@ -1552,7 +1560,9 @@ impl Host {
         }
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        let started = Server::start(launch, &roots, overlay, self.budget, || sample(disk, brake));
+        let started = Server::start(launch, &roots, overlay, protect, self.budget, || {
+            sample(disk, brake)
+        });
         let server = started?;
         self.files.event(&format!(
             "dartq analyze: analyzer pid {} started ({why})",
@@ -1583,6 +1593,7 @@ impl Host {
         launch: &Launch,
         client: &UnixStream,
         overlay: Option<(&Path, &str)>,
+        protect: bool,
     ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         let standby = self.standby.take().expect("the admit checked a standby");
@@ -1592,7 +1603,9 @@ impl Host {
         self.standby_lease = None;
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        match Server::adopt(standby, launch, &roots, overlay, || sample(disk, brake)) {
+        match Server::adopt(standby, launch, &roots, overlay, protect, || {
+            sample(disk, brake)
+        }) {
             Ok(server) => {
                 // The standby's original pid is the serving pid — the
                 // continuity the events log proves adoption by.
@@ -1619,7 +1632,7 @@ impl Host {
                     "dartq analyze: analyzer pid {pid} stopped (warm-fault)"
                 ));
                 drop(lease);
-                self.start_fresh(launch, client, "warm-miss", overlay)
+                self.start_fresh(launch, client, "warm-miss", overlay, protect)
             }
         }
     }

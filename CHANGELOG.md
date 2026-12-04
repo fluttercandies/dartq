@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- analyze (plugin sidecar): a pub workspace whose member packages'
+  options files include the root options file — inheriting its
+  `plugins:` — is admitted. The analyzer composes a context's plugins
+  from the root options file alone (`AnalysisDriver.pluginsOptions`)
+  and `PluginServer` runs each library under its own file's
+  `pluginConfigurations`, an include merging the root's section in;
+  the host reads the files as they are on disk and so inherits exactly
+  what `dart analyze` does, while the main server reads the root
+  through its overlay. The member's own options diagnostics do not
+  move: `plugins_in_inner_options` only reads a primary source's own
+  map, and the included root validates as a non-primary source. A
+  nested file under a package outside the workspace still refuses. On
+  a large Flutter monorepo (22,859 files, four members whose options include the root's)
+  the sidecar used to refuse this shape; a whole-workspace cold
+  `dartq analyze` now reports the same 116 diagnostics as `dart analyze`.
+- analyze (official): the start overlays go in after
+  `analysis.setAnalysisRoots` answers, read while the server builds
+  its contexts. The overlay file system scans every overlay for each
+  folder listing and folder existence check, so 25,000 overlays
+  standing while the contexts were built cost 130 s of
+  `setAnalysisRoots` on a large Flutter monorepo (186 s, against 44 s); pushed past it,
+  they cost 13–20 s. A whole-workspace cold start over warm caches
+  takes 111 s instead of 238 s.
+- analyze (plugin sidecar): the nested options walk keeps its visited
+  directories in a hash set (28 s to 2 s over a large monorepo's 20,000
+  directories).
+
+### Fixed
+
+- analyze (official): a server that runs analyzer plugins itself — the
+  sidecar off, refused or failed — gets no start overlays and the
+  one-shot direct drive none at all. Bulk overlays ended its first
+  analysis's busy status while the plugins were still analyzing: on
+  a large Flutter monorepo, the server reported idle at 118 s with 7 of the 116 plugin
+  diagnostics, where `dart analyze` stays busy to 465 s. Such a
+  server's deletions restart it.
+- analyze (plugin sidecar): the host's first analysis may take up to
+  an hour, the main server's own bound, instead of 10 minutes. A host
+  without a byte store or result cache yet (a new plugin source key or
+  resolution) needs over 10 minutes on a large Flutter monorepo beside the main server's
+  first analysis, and the timeout added the main server's plugin run
+  on top.
+
 ## [0.1.31] - 2026-12-04
 
 ### Added

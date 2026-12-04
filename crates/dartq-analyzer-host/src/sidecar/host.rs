@@ -23,7 +23,12 @@ use crate::report::Row;
 pub(crate) struct Limits {
     /// `plugin.versionCheck`: a handshake, no analysis.
     pub handshake: Duration,
-    /// `analysis.setContextRoots`: the roots' whole first analysis.
+    /// `analysis.setContextRoots`: the roots' whole first analysis — the
+    /// main server's own first-analysis bound: a host with no byte store
+    /// and no result cache yet (a new plugin source key) resolves every
+    /// library itself, over 10 minutes on a 22,000-file workspace beside
+    /// the main server's own first analysis, and a timeout there costs
+    /// the main server's plugin run on top.
     pub analysis: Duration,
     /// An incremental request's base, plus `per_file` for each file it
     /// names — never more than a first analysis.
@@ -37,7 +42,7 @@ pub(crate) struct Limits {
 impl Limits {
     pub(crate) const DEFAULT: Self = Self {
         handshake: Duration::from_secs(30),
-        analysis: Duration::from_mins(10),
+        analysis: Duration::from_hours(1),
         incremental: Duration::from_mins(1),
         per_file: Duration::from_secs(1),
         build: Duration::from_mins(5),

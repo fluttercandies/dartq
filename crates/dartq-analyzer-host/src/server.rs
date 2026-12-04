@@ -17,7 +17,8 @@
 //! cycle that ended before it is not the change's analysis).
 //!
 //! Every Dart file under the analysis roots carries an overlay from the
-//! first roots assignment on ([`Server::protect`]). The reason is the
+//! first roots assignment's answer on ([`Server::protect`]; pushed after
+//! it, not before, for the overlay file system's sake). The reason is the
 //! server's own file watcher: a deletion it sees for a file without an
 //! overlay runs `AnalysisDriver.removeFile`, which drops every
 //! `FileState` and the linked library context — seconds of re-linking on
@@ -28,7 +29,13 @@
 //! ([`Server::verify_overlays`]), so the server never analyzes content
 //! the daemon's diff cannot see change. A vanished file under the roots
 //! that holds no overlay (its read failed, or it lies past the overlay
-//! budget) is beyond this path: the daemon restarts the server.
+//! budget) is beyond this path: the daemon restarts the server. A server
+//! that runs analyzer plugins itself gets no such overlays: pushed in
+//! bulk, before or after the roots assignment, they end its first
+//! analysis's busy status while its plugins are still analyzing — on a
+//! 22,000-file workspace the status turned idle at 118 s with 7 of the
+//! 116 plugin diagnostics in, where `dart analyze` stays busy to 465 s
+//! and reports all of them. Its deletions restart it.
 //! Configuration edits get a fresh server too: `analysis.reanalyze`
 //! rebuilds the contexts asynchronously after its response, and the
 //! server's own file watcher interleaves flushes and analysis cycles of
@@ -403,6 +410,10 @@ pub struct Server {
     included: Vec<PathBuf>,
     /// The Dart files that carry an `AddContentOverlay`.
     overlaid: FxHashSet<PathBuf>,
+    /// Whether roots assignments overlay every Dart file
+    /// ([`Server::protect`]) — never while the server runs analyzer
+    /// plugins itself.
+    protecting: bool,
     /// The overlays [`Server::protect`] pushed, each with the stat its
     /// bytes were read under, until [`Server::verify_overlays`] checks
     /// them against the freshness baseline.
@@ -423,11 +434,12 @@ impl Server {
         launch: &Launch,
         roots: &[PathBuf],
         overlay: Option<(&Path, &str)>,
+        protect: bool,
         budget: Option<u64>,
         mut brake: impl FnMut() -> bool,
     ) -> Result<Self, Fault> {
         let mut server = Self::spawn_and_connect(launch, budget)?;
-        let settled = server.set_roots_initial(roots, overlay, &mut brake);
+        let settled = server.set_roots_initial(roots, overlay, protect, &mut brake);
         if let Err(fault) = settled {
             server.kill();
             return Err(fault);
@@ -481,6 +493,7 @@ impl Server {
             roots_legs: None,
             included: Vec::new(),
             overlaid: FxHashSet::default(),
+            protecting: false,
             unverified: Vec::new(),
         };
         server.await_connected(launch.sdk.version)?;
@@ -507,6 +520,7 @@ impl Server {
         launch: &Launch,
         roots: &[PathBuf],
         overlay: Option<(&Path, &str)>,
+        protect: bool,
         mut brake: impl FnMut() -> bool,
     ) -> Result<Self, Fault> {
         if standby.launch.sdk != launch.sdk || standby.launch.packages != launch.packages {
@@ -520,7 +534,7 @@ impl Server {
         // The standby's spawn was background warm work, not this ask's
         // wait — the adoption's own cost is the roots assignment below.
         standby.spawn_ms = 0;
-        let settled = standby.set_roots_initial(roots, overlay, &mut brake);
+        let settled = standby.set_roots_initial(roots, overlay, protect, &mut brake);
         if let Err(fault) = settled {
             standby.kill();
             return Err(fault);
@@ -565,13 +579,16 @@ impl Server {
     /// build reads it. Its push turns the status busy with nothing to
     /// analyze — the cycle only ends inside the roots' analysis — so the
     /// overlay waits for its response alone, and the roots' settle is the
-    /// one completion signal, exactly as without an overlay.
+    /// one completion signal, exactly as without an overlay. `protect`
+    /// is this server's [`Server::protect`] posture for its life.
     pub(crate) fn set_roots_initial(
         &mut self,
         roots: &[PathBuf],
         overlay: Option<(&Path, &str)>,
+        protect: bool,
         brake: &mut dyn FnMut() -> bool,
     ) -> Result<(), Fault> {
+        self.protecting = protect;
         self.send(
             "server.setSubscriptions",
             json!({"subscriptions": ["STATUS"]}),
@@ -582,27 +599,7 @@ impl Server {
                 json!({"files": {path.display().to_string(): {"type": "add", "content": content}}}),
             )?;
         }
-        self.included = analysis_included(roots);
-        self.protect()?;
-        let included: Vec<String> = self
-            .included
-            .iter()
-            .map(|root| root_spelling(root))
-            .collect();
-        let mark = self.mark();
-        let called = Instant::now();
-        self.call(
-            "analysis.setAnalysisRoots",
-            json!({"included": included, "excluded": []}),
-        )?;
-        let roots_ms = u64::try_from(called.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let settling = Instant::now();
-        self.settle(mark, brake)?;
-        self.roots_legs = Some((
-            roots_ms,
-            u64::try_from(settling.elapsed().as_millis()).unwrap_or(u64::MAX),
-        ));
-        Ok(())
+        self.assign_roots(roots, brake)
     }
 
     /// Replaces the server's analysis roots — the pooled daemon's
@@ -617,26 +614,7 @@ impl Server {
         roots: &[PathBuf],
         mut brake: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
-        self.included = analysis_included(roots);
-        self.protect()?;
-        let included: Vec<String> = self
-            .included
-            .iter()
-            .map(|root| root_spelling(root))
-            .collect();
-        let mark = self.mark();
-        let called = Instant::now();
-        self.call(
-            "analysis.setAnalysisRoots",
-            json!({"included": included, "excluded": []}),
-        )?;
-        let roots_ms = u64::try_from(called.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let settling = Instant::now();
-        self.settle(mark, &mut brake)?;
-        self.roots_legs = Some((
-            roots_ms,
-            u64::try_from(settling.elapsed().as_millis()).unwrap_or(u64::MAX),
-        ));
+        self.assign_roots(roots, &mut brake)?;
         // The served set changed (a join or an eviction): the pushed
         // notifications during the re-analysis already bumped the epoch,
         // and this drop is the belt to that suspender — a line rendered
@@ -647,21 +625,76 @@ impl Server {
         Ok(())
     }
 
-    /// Overlays every Dart file under the included roots that carries no
-    /// overlay yet, up to [`PROTECT_CAP`] bytes. A file read under a
-    /// moving stat, or not UTF-8, stays on disk.
-    fn protect(&mut self) -> Result<(), Fault> {
-        let files: Vec<(PathBuf, Stat)> = crate::snapshot::dart_files(&self.included)
-            .into_iter()
-            .filter(|(path, _)| !self.overlaid.contains(path))
+    /// `analysis.setAnalysisRoots` over `roots` and the settle past it,
+    /// every Dart file under them overlaid on the way
+    /// ([`Server::protect`]): the files are read while the server builds
+    /// its contexts, and pushed once it answered.
+    fn assign_roots(
+        &mut self,
+        roots: &[PathBuf],
+        brake: &mut dyn FnMut() -> bool,
+    ) -> Result<(), Fault> {
+        self.included = analysis_included(roots);
+        let included: Vec<String> = self
+            .included
+            .iter()
+            .map(|root| root_spelling(root))
             .collect();
-        let read: Vec<(PathBuf, Stat, String)> = files
-            .into_par_iter()
-            .filter_map(|(path, stat)| {
-                let content = std::fs::read_to_string(&path).ok()?;
-                (crate::snapshot::stat(&path) == Some(stat)).then_some((path, stat, content))
-            })
-            .collect();
+        let (walked, overlaid) = (self.included.clone(), self.overlaid.clone());
+        let protect = self.protecting;
+        let mut mark = self.mark();
+        let called = Instant::now();
+        let (answered, read) = std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                if !protect {
+                    return Vec::new();
+                }
+                let files = crate::snapshot::dart_files(&walked)
+                    .into_iter()
+                    .filter(|(path, _)| !overlaid.contains(path))
+                    .collect();
+                read_stable(files)
+            });
+            let answered = self.call(
+                "analysis.setAnalysisRoots",
+                json!({"included": included, "excluded": []}),
+            );
+            (
+                answered,
+                reader.join().expect("the overlay reader panicked"),
+            )
+        });
+        answered?;
+        let roots_ms = u64::try_from(called.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // The push's response is the settle's baseline: the roots'
+        // analysis and the overlays' changes end at one idle past it.
+        if let Some(pushed) = self.protect(read)? {
+            mark = pushed;
+        }
+        let settling = Instant::now();
+        self.settle(mark, brake)?;
+        self.roots_legs = Some((
+            roots_ms,
+            u64::try_from(settling.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ));
+        Ok(())
+    }
+
+    /// Overlays the `read` files — Dart files under the included roots
+    /// that carry no overlay yet, each read under a stable stat — up to
+    /// [`PROTECT_CAP`] bytes, and returns the status counters as of the
+    /// push's response (`None` when nothing was pushed).
+    ///
+    /// The push follows `analysis.setAnalysisRoots`, never precedes it:
+    /// the overlay file system answers every folder listing and folder
+    /// existence check by scanning all overlays
+    /// (`OverlayResourceProvider._overlaysInFolder` / `_hasOverlayIn`),
+    /// so overlays standing while the server builds its contexts cost
+    /// folders × overlays — 130 s of a 22,000-file workspace's
+    /// `setAnalysisRoots` (20,000 folders, 25,000 overlays), against
+    /// 13–20 s for the same push past it, where each overlay is a
+    /// `changeFile` of unchanged bytes.
+    fn protect(&mut self, read: Vec<(PathBuf, Stat, String)>) -> Result<Option<Mark>, Fault> {
         let mut bytes = 0;
         let mut changes = serde_json::Map::new();
         for (path, stat, content) in read {
@@ -677,10 +710,10 @@ impl Server {
             self.unverified.push((path, stat));
         }
         if changes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.call("analysis.updateContent", json!({ "files": changes }))
-            .map(drop)
+            .map(Some)
     }
 
     /// The overlays [`Server::protect`] pushed whose bytes the freshness
@@ -1029,6 +1062,18 @@ impl Drop for Server {
             self.kill();
         }
     }
+}
+
+/// `files` read as UTF-8, each kept only when its stat after the read is
+/// the one the walk saw — a file moving under the read stays on disk.
+fn read_stable(files: Vec<(PathBuf, Stat)>) -> Vec<(PathBuf, Stat, String)> {
+    files
+        .into_par_iter()
+        .filter_map(|(path, stat)| {
+            let content = std::fs::read_to_string(&path).ok()?;
+            (crate::snapshot::stat(&path) == Some(stat)).then_some((path, stat, content))
+        })
+        .collect()
 }
 
 fn watched(included: &[PathBuf], path: &Path) -> bool {
@@ -2278,6 +2323,32 @@ mod tests {
             vec![(moved, Some("var moved = 1;\n".into())), (untracked, None),],
             "the moved file reads again, the untracked one leaves the overlays"
         );
+    }
+
+    /// The overlay read keeps a file only as the walk saw it: an
+    /// unreadable, non-UTF-8 or rewritten file stays on disk.
+    #[test]
+    fn overlays_read_only_files_whose_stat_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (kept, latin, gone, moved) = (
+            dir.path().join("kept.dart"),
+            dir.path().join("latin.dart"),
+            dir.path().join("gone.dart"),
+            dir.path().join("moved.dart"),
+        );
+        std::fs::write(&kept, "var kept;\n").expect("kept");
+        std::fs::write(&latin, b"var caf\xe9;\n").expect("latin");
+        std::fs::write(&gone, "var gone;\n").expect("gone");
+        std::fs::write(&moved, "var v;\n").expect("moved");
+        let files: Vec<(PathBuf, Stat)> = [&kept, &latin, &gone, &moved]
+            .into_iter()
+            .map(|file| (file.clone(), crate::snapshot::stat(file).expect("stat")))
+            .collect();
+        std::fs::remove_file(&gone).expect("remove");
+        std::fs::write(&moved, "var moved = 1;\n").expect("rewrite");
+        let read = read_stable(files);
+        assert_eq!(read.len(), 1, "{read:?}");
+        assert_eq!((&read[0].0, read[0].2.as_str()), (&kept, "var kept;\n"));
     }
 
     #[test]

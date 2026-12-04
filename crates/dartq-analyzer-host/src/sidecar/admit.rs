@@ -12,13 +12,31 @@
 //!   the options file itself;
 //! * no `plugins:` anywhere on that file's `include:` chain, no legacy
 //!   `analyzer: plugins:`, and no other options file under the roots
-//!   whose own text or include chain carries either.
+//!   whose own text or include chain carries either — except that a
+//!   nested options file of the root's own context (every package in
+//!   between a pub workspace member) may include the root options file
+//!   and so inherit its plugins.
+//!
+//! The inheritance is the analyzer's own per-file plugin configuration:
+//! the server composes the plugin isolate from the context root's options
+//! file alone (`AnalysisDriver.pluginsOptions`), and `PluginServer` runs,
+//! for each library, the `pluginConfigurations` of that file's own
+//! options — an include merges the root's `plugins:` in, its relative
+//! `path:` rewritten against the root's directory. The sidecar host reads
+//! the files as they are on disk, so a nested file inherits there exactly
+//! what it inherits under `dart analyze`; the main server reads the
+//! included root through its overlay, so it inherits nothing there. The
+//! nested file's own diagnostics stay put: `plugins_in_inner_options`
+//! looks at a primary source's own map only, and the included root is
+//! validated as a non-primary source whose admitted `plugins:` forms
+//! report nothing.
 //!
 //! Anything else refuses with the reason, and the main server keeps
 //! running the plugins as `dart analyze` does.
 
 use std::path::{Component, Path, PathBuf};
 
+use rustc_hash::FxHashSet;
 use serde_yaml::{Mapping, Value};
 
 /// The options file name the analyzer discovers per directory.
@@ -87,12 +105,13 @@ pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
     let mut seen = vec![options.clone()];
     let config = package_config(&options);
     for include in includes(&map, &options, config.as_deref())? {
-        chain_clean(&include, &mut seen, 1, config.as_deref())?;
+        chain_clean(&include, &mut seen, 1, config.as_deref(), false)?;
     }
     for nested in nested_options(roots) {
         if nested != options {
             let config = package_config(&nested);
-            chain_clean(&nested, &mut seen.clone(), 0, config.as_deref())?;
+            let inherits = same_context(&nested, &options);
+            chain_clean(&nested, &mut seen.clone(), 0, config.as_deref(), inherits)?;
         }
     }
     let overlay = blank(&text, "plugins")
@@ -118,6 +137,22 @@ pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
         overlay,
         plugins,
     }))
+}
+
+/// Whether no options file the analysis of `roots` reads configures
+/// plugins of either kind: the nearest one above each root and every
+/// nested one under them, include chains followed. A file that cannot be
+/// read or parsed counts as configuring them.
+pub(crate) fn plugin_free(roots: &[PathBuf]) -> bool {
+    let clean = |file: &PathBuf| {
+        let config = package_config(file);
+        chain_clean(file, &mut Vec::new(), 0, config.as_deref(), false).is_ok()
+    };
+    let nearest: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| nearest_options(root))
+        .collect();
+    nearest.iter().all(clean) && nested_options(roots).iter().all(clean)
 }
 
 /// The nearest options file at or above `root` — the context root's
@@ -210,17 +245,24 @@ fn legacy_plugins(map: &Mapping) -> bool {
 
 /// Whether `file` and its include chain configure no plugins of either
 /// kind. `seen` breaks include cycles; `depth` bounds the chain;
-/// `config` resolves the chain's `package:` includes.
+/// `config` resolves the chain's `package:` includes. `inherits` lets
+/// the chain reach the root options file: a nested options file of the
+/// root's own context that includes it inherits exactly its plugins.
+///
+/// An included file that does not exist is clean: the analyzer reports
+/// `include_file_not_found` on the include and merges nothing — the same
+/// under the overlay, which never touches that file.
 fn chain_clean(
     file: &Path,
     seen: &mut Vec<PathBuf>,
     depth: usize,
     config: Option<&Path>,
+    inherits: bool,
 ) -> Result<(), String> {
     if seen.iter().any(|done| done == file) {
         // The root options file reached again is the plugins section
-        // re-entering through an include — never clean.
-        return if seen.first().is_some_and(|root| root == file) && depth > 0 {
+        // re-entering through an include — clean only as an inheritance.
+        return if seen.first().is_some_and(|root| root == file) && depth > 0 && !inherits {
             Err(format!(
                 "{} is included by another options file",
                 file.display()
@@ -233,16 +275,51 @@ fn chain_clean(
         return Err(format!("{}: include chain too deep", file.display()));
     }
     seen.push(file.to_path_buf());
-    let text =
-        std::fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if depth > 0 && error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(());
+        }
+        Err(error) => return Err(format!("{}: {error}", file.display())),
+    };
     let map = parse(&text, file)?;
     if map.contains_key("plugins") || legacy_plugins(&map) {
         return Err(format!("{} configures plugins", file.display()));
     }
     for include in includes(&map, file, config)? {
-        chain_clean(&include, seen, depth + 1, config)?;
+        chain_clean(&include, seen, depth + 1, config, inherits)?;
     }
     Ok(())
+}
+
+/// Whether `nested` belongs to the analysis context of the root options
+/// file `options`: it sits under that file's directory and every
+/// `pubspec.yaml` from its own directory up to (not including) the root's
+/// is a pub workspace member (`resolution: workspace`) — one workspace,
+/// one context, whose plugins the analyzer composes from the root
+/// options file alone (`AnalysisDriver.pluginsOptions`). A package of its
+/// own in between is another context; its inheritance is not admitted.
+fn same_context(nested: &Path, options: &Path) -> bool {
+    let root = options.parent().expect("a file has a parent");
+    let Some(dir) = nested.parent() else {
+        return false;
+    };
+    if !dir.starts_with(root) {
+        return false;
+    }
+    dir.ancestors()
+        .take_while(|ancestor| *ancestor != root)
+        .map(|ancestor| ancestor.join("pubspec.yaml"))
+        .filter(|pubspec| pubspec.is_file())
+        .all(|pubspec| workspace_member(&pubspec))
+}
+
+/// Whether a pubspec declares `resolution: workspace`.
+fn workspace_member(pubspec: &Path) -> bool {
+    std::fs::read_to_string(pubspec)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
+        .is_some_and(|map| map.get("resolution").and_then(Value::as_str) == Some("workspace"))
 }
 
 /// The files `map`'s `include:` names (a string or a list), resolved
@@ -293,21 +370,20 @@ fn package_file(config: &Path, uri: &str) -> Option<PathBuf> {
 /// directories followed once.
 fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut visited = Vec::new();
+    let mut visited = FxHashSet::default();
     for root in roots.iter().filter(|root| root.is_dir()) {
         walk(root, &mut visited, &mut found);
     }
     found
 }
 
-fn walk(dir: &Path, visited: &mut Vec<PathBuf>, found: &mut Vec<PathBuf>) {
+fn walk(dir: &Path, visited: &mut FxHashSet<PathBuf>, found: &mut Vec<PathBuf>) {
     let Ok(canonical) = std::fs::canonicalize(dir) else {
         return;
     };
-    if visited.contains(&canonical) {
+    if !visited.insert(canonical) {
         return;
     }
-    visited.push(canonical);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -568,15 +644,38 @@ mod tests {
                 vec![""],
             ),
             (
-                "nested includes root",
+                "nested package includes root",
                 vec![
                     ("analysis_options.yaml", PLUGINS.into()),
+                    ("pkg/sub/pubspec.yaml", "name: sub\n".into()),
                     (
                         "pkg/sub/analysis_options.yaml",
                         "include: ../../analysis_options.yaml\n".into(),
                     ),
                 ],
                 vec!["pkg"],
+            ),
+            (
+                "root includes itself back",
+                vec![
+                    (
+                        "analysis_options.yaml",
+                        format!("include: base.yaml\n{PLUGINS}"),
+                    ),
+                    ("base.yaml", "include: analysis_options.yaml\n".into()),
+                ],
+                vec![""],
+            ),
+            (
+                "nested inherits and adds plugins",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    (
+                        "pkg/analysis_options.yaml",
+                        "include: ../analysis_options.yaml\nplugins:\n  b: '1'\n".into(),
+                    ),
+                ],
+                vec![""],
             ),
             (
                 "nested legacy",
@@ -654,5 +753,70 @@ mod tests {
         )
         .expect("write");
         assert!(admit(&[root.join("ws")]).is_err());
+    }
+
+    /// The pub-workspace shape: member packages whose options include the
+    /// root options file (directly or through a clean file) inherit its
+    /// plugins and admit — the plan is the root's alone. A nested file
+    /// whose relative include names nothing is clean too.
+    #[test]
+    fn workspace_members_inheriting_the_root_admit() {
+        let (_dir, root) = tree(&[
+            (
+                "analysis_options.yaml",
+                &format!("{PLUGINS}linter:\n  rules: [a]\n"),
+            ),
+            ("pubspec.yaml", "name: ws\nworkspace:\n  - packages/a\n"),
+            (
+                "packages/a/pubspec.yaml",
+                "name: a\nresolution: workspace\n",
+            ),
+            (
+                "packages/a/analysis_options.yaml",
+                "include: ../../analysis_options.yaml\n",
+            ),
+            ("packages/a/lib/a.dart", ""),
+            (
+                "tool/analysis_options.yaml",
+                "include: [mid.yaml, missing.yaml]\n",
+            ),
+            ("tool/mid.yaml", "include: ../analysis_options.yaml\n"),
+        ]);
+        let plan = admit(std::slice::from_ref(&root))
+            .expect("admitted")
+            .expect("plugins");
+        assert_eq!(plan.options, root.join("analysis_options.yaml"));
+        assert_eq!(plan.plugins.len(), 3);
+        // The member left the workspace: its inheritance is another
+        // context's and refuses.
+        std::fs::write(root.join("packages/a/pubspec.yaml"), "name: a\n").expect("write");
+        assert!(admit(std::slice::from_ref(&root)).is_err());
+    }
+
+    /// Plugins anywhere the analysis reads options — the nearest file
+    /// above a root, a nested one, any include chain, legacy or new —
+    /// make the tree not plugin-free; an unreadable file counts too.
+    #[test]
+    fn plugin_free_looks_at_every_options_file_and_chain() {
+        let (_dir, root) = tree(&[
+            ("analysis_options.yaml", "include: base.yaml\n"),
+            ("base.yaml", "linter:\n  rules: [a]\n"),
+            ("pkg/analysis_options.yaml", "linter: {}\n"),
+            ("pkg/lib/a.dart", ""),
+        ]);
+        assert!(plugin_free(std::slice::from_ref(&root)));
+        assert!(plugin_free(&[root.join("pkg")]));
+        let (_bare_dir, bare) = tree(&[("lib/a.dart", "")]);
+        assert!(plugin_free(std::slice::from_ref(&bare)));
+        for (file, text) in [
+            ("base.yaml", "plugins:\n  p: '1'\n"),
+            ("pkg/analysis_options.yaml", "analyzer:\n  plugins: [x]\n"),
+            ("pkg/analysis_options.yaml", "not: [yaml"),
+        ] {
+            let original = std::fs::read_to_string(root.join(file)).expect("read");
+            std::fs::write(root.join(file), text).expect("write");
+            assert!(!plugin_free(std::slice::from_ref(&root)), "{file}: {text}");
+            std::fs::write(root.join(file), original).expect("restore");
+        }
     }
 }
