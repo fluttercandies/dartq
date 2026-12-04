@@ -228,7 +228,9 @@ fn broken_framing_ends_the_session() {
     // processed, and the exit code says "protocol violation" (#947 F10),
     // never a clean close.
     h.send_raw(b"X-Drop: it\r\n\r\norphan body");
-    h.send_raw(&framed(&request(1, "dartq/analyze", json!({}))));
+    // The session may already be gone; a refused send is the expected
+    // outcome here, and the transcript assertions below still apply.
+    h.try_send_raw(&framed(&request(1, "dartq/analyze", json!({}))));
     let (code, transcript) = h.join_ended();
 
     assert_eq!(code, dartq_daemon::EXIT_PROTOCOL);

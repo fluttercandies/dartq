@@ -357,6 +357,14 @@ impl Harness {
         self.client.send(bytes.to_vec()).expect("client send");
     }
 
+    /// Sends raw bytes to a session that may already have ended on a
+    /// transport fault: once the server drops its end, the send fails and
+    /// this returns `false`. Use it only where a dead session is a valid
+    /// outcome, such as a frame that must never be processed.
+    pub fn try_send_raw(&mut self, bytes: &[u8]) -> bool {
+        self.client.send(bytes.to_vec()).is_ok()
+    }
+
     /// The full decoded transcript so far.
     #[must_use]
     pub fn transcript(&self) -> Vec<Value> {
