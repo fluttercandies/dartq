@@ -693,8 +693,10 @@ fn fvm_version_root(version: &str) -> Result<PathBuf, ConfigError> {
             "cannot resolve fvm version `{version}`: no home directory"
         )));
     };
-    Ok(dartq_toolchain::fvm_version_dir(Some(home.as_path()), version)
-        .unwrap_or_else(|| home.join(".fvm").join("versions").join(version)))
+    Ok(
+        dartq_toolchain::fvm_version_dir(Some(home.as_path()), version)
+            .unwrap_or_else(|| home.join(".fvm").join("versions").join(version)),
+    )
 }
 
 /// Dedup by exact root, first occurrence wins (axis order stays the

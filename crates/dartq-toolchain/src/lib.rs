@@ -222,7 +222,12 @@ fn non_recursing(tool: &Tool, path: &Path, own: Option<&Path>) -> Option<PathBuf
 /// refusal names the config-free fix (the fvm pin itself, or an env
 /// override).
 fn non_recursing_raw(name: &str, path: &Path, own: Option<&Path>) -> Option<PathBuf> {
-    non_recursing_named(name, "the project's .fvmrc or DARTQ_FLUTTER/DARTQ_DART", path, own)
+    non_recursing_named(
+        name,
+        "the project's .fvmrc or DARTQ_FLUTTER/DARTQ_DART",
+        path,
+        own,
+    )
 }
 
 /// The fork-bomb refusal core: canonicalize `path`, refuse it when it IS
@@ -274,7 +279,8 @@ pub enum FvmrcPin {
 /// see [`FvmrcPin::Flavor`].
 #[must_use]
 pub fn fvmrc_version(content: &str) -> FvmrcPin {
-    if let Ok(serde_json::Value::Object(object)) = serde_json::from_str::<serde_json::Value>(content)
+    if let Ok(serde_json::Value::Object(object)) =
+        serde_json::from_str::<serde_json::Value>(content)
     {
         if let Some(flavor) = object
             .get("flavor")
@@ -285,9 +291,7 @@ pub fn fvmrc_version(content: &str) -> FvmrcPin {
             return FvmrcPin::Flavor(flavor.to_owned());
         }
         return match object.get("flutter").and_then(|value| value.as_str()) {
-            Some(version) if !version.trim().is_empty() => {
-                FvmrcPin::Pin(version.trim().to_owned())
-            }
+            Some(version) if !version.trim().is_empty() => FvmrcPin::Pin(version.trim().to_owned()),
             _ => FvmrcPin::Skip,
         };
     }
@@ -331,8 +335,7 @@ pub fn fvmrc_versions(dir: &Path) -> impl Iterator<Item = String> + '_ {
 /// the walk.
 fn fvmrc_tool_binary(cwd: Option<&Path>, home: Option<&Path>, tool: &str) -> Option<PathBuf> {
     for version in fvmrc_versions(cwd?) {
-        if let Some(bin) = fvm_version_dir(home, &version)
-            .map(|root| root.join("bin").join(tool))
+        if let Some(bin) = fvm_version_dir(home, &version).map(|root| root.join("bin").join(tool))
             && bin.is_file()
         {
             return Some(bin);
@@ -546,7 +549,14 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_in(&DART, None, Some(exe.into_os_string()), None, None, Vec::new()),
+            resolve_in(
+                &DART,
+                None,
+                Some(exe.into_os_string()),
+                None,
+                None,
+                Vec::new()
+            ),
             None
         );
     }
@@ -659,23 +669,13 @@ mod tests {
         home.install(".fvm", "3.0.0", "dart");
         let project = scratch.0.join("parent/child");
         fs::create_dir_all(&project).expect("project");
-        fs::write(
-            scratch.0.join("parent/.fvmrc"),
-            "{\"flutter\": \"3.0.0\"}",
-        )
-        .expect("outer fvmrc");
+        fs::write(scratch.0.join("parent/.fvmrc"), "{\"flutter\": \"3.0.0\"}")
+            .expect("outer fvmrc");
         fs::write(project.join(".fvmrc"), "{\n  \"flutter\": \"3.29.3\"\n}\n")
             .expect("inner fvmrc");
         let path = scratch.sdk("path");
         assert_eq!(
-            resolve_in(
-                &DART,
-                None,
-                None,
-                Some(&project),
-                Some(&home.0),
-                vec![path]
-            ),
+            resolve_in(&DART, None, None, Some(&project), Some(&home.0), vec![path]),
             Some(fs::canonicalize(&pinned).expect("pin resolves")),
             "the nearest .fvmrc pins the version, beating PATH"
         );
@@ -701,16 +701,29 @@ mod tests {
         fs::create_dir_all(&child).expect("child");
         fs::write(outer.join(".fvmrc"), "3.29.3").expect("outer fvmrc");
         assert_eq!(
-            resolve_in(&FLUTTER, None, None, Some(&child), Some(&home.0), Vec::new()),
+            resolve_in(
+                &FLUTTER,
+                None,
+                None,
+                Some(&child),
+                Some(&home.0),
+                Vec::new()
+            ),
             Some(canonical_pin.clone()),
             "the legacy bare ancestor pin resolves"
         );
 
         // The real-world JSON shape answers the same way.
-        fs::write(child.join(".fvmrc"), "{\n  \"flutter\": \"3.29.3\"\n}\n")
-            .expect("json fvmrc");
+        fs::write(child.join(".fvmrc"), "{\n  \"flutter\": \"3.29.3\"\n}\n").expect("json fvmrc");
         assert_eq!(
-            resolve_in(&FLUTTER, None, None, Some(&child), Some(&home.0), Vec::new()),
+            resolve_in(
+                &FLUTTER,
+                None,
+                None,
+                Some(&child),
+                Some(&home.0),
+                Vec::new()
+            ),
             Some(canonical_pin.clone()),
             "the fvm 3.x JSON pin resolves"
         );
@@ -718,7 +731,14 @@ mod tests {
         // An empty JSON pin defers to the ancestor's.
         fs::write(child.join(".fvmrc"), "{\"flutter\": \"\"}").expect("empty json fvmrc");
         assert_eq!(
-            resolve_in(&FLUTTER, None, None, Some(&child), Some(&home.0), Vec::new()),
+            resolve_in(
+                &FLUTTER,
+                None,
+                None,
+                Some(&child),
+                Some(&home.0),
+                Vec::new()
+            ),
             Some(canonical_pin.clone()),
             "an empty JSON pin defers to the ancestor's installed pin"
         );
@@ -726,7 +746,14 @@ mod tests {
         // An uninstalled pin nearer the cwd defers to the ancestor's too.
         fs::write(child.join(".fvmrc"), "{\"flutter\": \"9.9.9\"}").expect("uninstalled fvmrc");
         assert_eq!(
-            resolve_in(&FLUTTER, None, None, Some(&child), Some(&home.0), Vec::new()),
+            resolve_in(
+                &FLUTTER,
+                None,
+                None,
+                Some(&child),
+                Some(&home.0),
+                Vec::new()
+            ),
             Some(canonical_pin),
             "the uninstalled pin defers to the ancestor's installed pin"
         );
@@ -781,7 +808,14 @@ mod tests {
         let flavored = "{\"flutter\": \"3.19.0\", \"flavor\": \"prod\"}";
         fs::write(child.join(".fvmrc"), flavored).expect("flavored fvmrc");
         assert_eq!(
-            resolve_in(&FLUTTER, None, None, Some(&child), Some(&home.0), Vec::new()),
+            resolve_in(
+                &FLUTTER,
+                None,
+                None,
+                Some(&child),
+                Some(&home.0),
+                Vec::new()
+            ),
             Some(fs::canonicalize(&pinned).expect("pin resolves")),
             "the flavor declaration defers to the ancestor's plain pin"
         );
@@ -791,14 +825,7 @@ mod tests {
         fs::write(bare.join(".fvmrc"), flavored).expect("lone flavored fvmrc");
         let path = scratch.sdk("flavor-path");
         assert_eq!(
-            resolve_in(
-                &FLUTTER,
-                None,
-                None,
-                Some(&bare),
-                Some(&home.0),
-                vec![path]
-            ),
+            resolve_in(&FLUTTER, None, None, Some(&bare), Some(&home.0), vec![path]),
             Some(scratch.0.join("flavor-path/flutter")),
             "a lone flavor declaration falls through to PATH"
         );
