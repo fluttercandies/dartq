@@ -9,7 +9,10 @@
 # live server cannot take in place (the restart fallback), and after the
 # plugin's own source changed (the host rebuilds under its new key) —
 # and the switch's off arm reports it too, through the main server's own
-# plugin.
+# plugin. The host's per-library result cache serves a dead daemon's
+# successor, and drops what a dependency's API change, an input file the
+# plugin read (live host and dead daemon alike) or a plugin whose code
+# reads the clock invalidates.
 #
 # Needs the real Dart SDK on a verified line (3.12.x) and
 # analysis_server_plugin 0.3.14 in the pub cache (`dart pub get --offline`
@@ -31,6 +34,27 @@ for d in doc.get("diagnostics", []):
 for row in sorted(rows):
     print("|".join(map(str, row)))
 PYEOF
+}
+
+# sidecar_stop_daemons — kills the resident daemons (their server and
+# host children go with them) and waits until they are gone.
+sidecar_stop_daemons() {
+  local state pid
+  for state in "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/state.json; do
+    [ -f "$state" ] || continue
+    pid="$(cat "$state")"
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 100); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+  done
+}
+
+# sidecar_served ID — the result cache's served count on one run's
+# `--stats` line (0 when it names none).
+sidecar_served() {
+  grep -o 'results: [0-9]* served' "$EVIDENCE/$1.err" | grep -o '[0-9][0-9]*' | tail -1 | grep . || echo 0
 }
 
 # sidecar_same ID_ORACLE ID_DARTQ DESCRIPTION — the two runs' row sets
@@ -64,7 +88,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, off, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -102,7 +126,9 @@ import 'package:analyzer/analysis_rule/rule_context.dart';
 import 'package:analyzer/analysis_rule/rule_visitor_registry.dart';
 import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/dart/ast/visitor.dart';
+import 'package:analyzer/dart/element/type.dart';
 import 'package:analyzer/error/error.dart';
+import 'dart:io';
 
 final plugin = _Probe();
 
@@ -113,6 +139,77 @@ class _Probe extends Plugin {
   @override
   void register(PluginRegistry registry) {
     registry.registerWarningRule(NoFoo());
+    registry.registerWarningRule(FooHasBar());
+    registry.registerWarningRule(Listed());
+  }
+}
+
+// Looks into another library's class only while the rule runs.
+class FooHasBar extends AnalysisRule {
+  FooHasBar() : super(name: 'foo_has_bar', description: code.problemMessage);
+
+  static const LintCode code = LintCode('foo_has_bar', 'A foo whose type has bar.');
+
+  @override
+  LintCode get diagnosticCode => code;
+
+  @override
+  void registerNodeProcessors(RuleVisitorRegistry registry, RuleContext context) {
+    registry.addVariableDeclaration(this, _BarVisitor(this));
+  }
+}
+
+class _BarVisitor extends SimpleAstVisitor<void> {
+  _BarVisitor(this.rule);
+  final FooHasBar rule;
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    var type = node.declaredFragment?.element.type;
+    if (node.name.lexeme.startsWith('foo') &&
+        type is InterfaceType &&
+        type.element.getMethod('bar') != null) {
+      rule.reportAtToken(node.name);
+    }
+  }
+}
+
+// Reads listed.txt beside the package's pubspec once per process.
+class Listed extends AnalysisRule {
+  Listed() : super(name: 'listed', description: code.problemMessage);
+
+  static const LintCode code = LintCode('listed', 'This name is listed.');
+  static final _names = <String, Set<String>>{};
+
+  @override
+  LintCode get diagnosticCode => code;
+
+  @override
+  void registerNodeProcessors(RuleVisitorRegistry registry, RuleContext context) {
+    var root = context.package?.root.path;
+    if (root == null) return;
+    var path = '\$root/listed.txt';
+    var names = _names.putIfAbsent(path, () => _read(path));
+    registry.addVariableDeclaration(this, _ListedVisitor(this, names));
+  }
+
+  static Set<String> _read(String path) {
+    var file = File(path);
+    if (!file.existsSync()) return {};
+    return file.readAsLinesSync().map((line) => line.trim()).toSet();
+  }
+}
+
+class _ListedVisitor extends SimpleAstVisitor<void> {
+  _ListedVisitor(this.rule, this.names);
+  final Listed rule;
+  final Set<String> names;
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    if (names.contains(node.name.lexeme)) {
+      rule.reportAtToken(node.name);
+    }
   }
 }
 
@@ -148,6 +245,18 @@ int unused() => missing;
   wf "$ws/lib/b.dart" "import 'c.dart';
 var bar = cValue;
 "
+  wf "$ws/lib/t.dart" 'class Thing {
+  void baz() {}
+}
+'
+  wf "$ws/lib/u.dart" "import 't.dart';
+var fooThing = Thing();
+"
+  wf "$ws/lib/v.dart" 'var fooListed = 1;
+var plain = 2;
+'
+  wf "$ws/listed.txt" 'fooListed
+'
   if ! ( cd "$ws" && "$dart" pub get --offline ) >"$EVIDENCE/sc-pubget.log" 2>&1; then
     skip "the fixture does not resolve offline (see sc-pubget.log)"
     return
@@ -167,6 +276,68 @@ var bar = cValue;
 
   dq sc-rerun "${env_dart[@]}"
   sidecar_same sc-oracle-cold sc-rerun "unchanged re-run: the same set"
+
+  # The result cache: a dead daemon's successor, one file edited, gets
+  # every other library from the host's cache.
+  sidecar_stop_daemons
+  wf "$ws/lib/a.dart" 'var foo = 1;
+int unused() => missing;
+var tail = 0;
+'
+  oracle sc-oracle-cached
+  dq sc-cached "${env_dart[@]}"
+  sidecar_same sc-oracle-cached sc-cached "a dead daemon's successor: the same set"
+  if [ "$(sidecar_served sc-cached)" -gt 0 ]; then
+    ok "the successor's host served libraries from its cache"
+  else
+    bad "the successor's host served libraries from its cache" "$(err_of sc-cached | tail -3)"
+  fi
+  if ls "$XDG_CACHE_HOME"/dartq/plugin-host/*/plugin-inputs.json >/dev/null 2>&1 &&
+    grep -q 'listed.txt' "$XDG_CACHE_HOME"/dartq/plugin-host/*/plugin-inputs.json; then
+    ok "the plugin's file read is a recorded input"
+  else
+    bad "the plugin's file read is a recorded input" "no listed.txt in plugin-inputs.json"
+  fi
+
+  # A dependency's API change reaches the library whose rule looked into
+  # it, cached or not.
+  wf "$ws/lib/t.dart" 'class Thing {
+  void baz() {}
+  void bar() {}
+}
+'
+  oracle sc-oracle-api
+  dq sc-api "${env_dart[@]}"
+  sidecar_same sc-oracle-api sc-api "a dependency's API change: the same set"
+  assert_contains "$(cat "$EVIDENCE/sc-api.out")" "foo_has_bar" "the rule sees the new member"
+  sidecar_stop_daemons
+  wf "$ws/lib/t.dart" 'class Thing {
+  void baz() {}
+}
+'
+  oracle sc-oracle-api-cold
+  dq sc-api-cold "${env_dart[@]}"
+  sidecar_same sc-oracle-api-cold sc-api-cold "the API change reverted under a dead daemon: the same set"
+
+  # An input the plugin read: the live host restarts (its static holds
+  # the old list), and a dead daemon's successor misses the old entries.
+  wf "$ws/listed.txt" 'plain
+'
+  oracle sc-oracle-listed
+  dq sc-listed "${env_dart[@]}"
+  sidecar_same sc-oracle-listed sc-listed "an input file change under a live host: the same set"
+  assert_contains "$(cat "$EVIDENCE/sc-listed.out")" '"code":"listed"' "the rule reads the new list"
+  # (One Dart edit keeps the answered-turn record from serving it.)
+  sidecar_stop_daemons
+  wf "$ws/listed.txt" 'fooListed
+'
+  wf "$ws/lib/a.dart" 'var foo = 1;
+int unused() => missing;
+'
+  oracle sc-oracle-listed-cold
+  dq sc-listed-cold "${env_dart[@]}"
+  sidecar_same sc-oracle-listed-cold sc-listed-cold "an input file change under a dead daemon: the same set"
+  assert_contains "$(err_of sc-listed-cold)" "results: 0 served" "the moved input left no entry standing"
 
   wf "$ws/lib/a.dart" 'var foo = 1;
 var foo2 = 2;
@@ -251,6 +422,20 @@ var foo3 = 3;
   assert_contains "$(cat "$EVIDENCE/sc-plugin.out")" "Never name a variable foo" \
     "the rebuilt host reports the edited rule"
 
+  # Plugin code that reads the clock: the rebuilt host runs without the
+  # result cache, and still answers the oracle's set.
+  printf '// DateTime.now() would make the rules time-dependent.\n' >>"$ws/tools/probe_lints/lib/main.dart"
+  sidecar_stop_daemons
+  oracle sc-oracle-clock
+  dq sc-clock "${env_dart[@]}"
+  sidecar_same sc-oracle-clock sc-clock "a plugin reading the clock: the same set"
+  if grep -q '^off: .*DateTime.now' "$XDG_CACHE_HOME"/dartq/plugin-host/*/result-cache &&
+    [ "$(sidecar_served sc-clock)" = 0 ]; then
+    ok "a plugin reading the clock runs without the result cache"
+  else
+    bad "a plugin reading the clock runs without the result cache" "$(err_of sc-clock | tail -3)"
+  fi
+
   # The hosts are a cache face of their own.
   "$DARTQ" cache stats >"$EVIDENCE/sc-cache.out" 2>&1
   assert_contains "$(cat "$EVIDENCE/sc-cache.out")" '"face":"plugin-host"' \
@@ -276,9 +461,5 @@ var foo3 = 3;
 
   # The resident daemons (and their server and host children, one
   # process group each) go before the zero-orphan sweep.
-  local state
-  for state in "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/state.json; do
-    [ -f "$state" ] && kill "$(cat "$state")" 2>/dev/null
-  done
-  sleep 1
+  sidecar_stop_daemons
 }

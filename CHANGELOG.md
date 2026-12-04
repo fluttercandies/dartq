@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- analyze (plugin sidecar): a per-library plugin result cache in the
+  host's byte store. A library's plugin diagnostics are reused when its
+  key (the library's and its parts' content, the options signature and
+  plugin configurations, its package and pubspec, the SDK, the input
+  generation) matches and two requirement manifests still hold against
+  the element model: the driver's own for the library's resolution and
+  one recorded while the rules ran — the analyzer's fine-grained check
+  for reusing its own diagnostics. Files and directories plugin code
+  touches through `dart:io` (recorded with `IOOverrides` while plugins
+  register, start and run rules) are process-wide inputs in
+  `plugin-inputs.json`: any change starts a new generation, a live host
+  whose inputs moved restarts, and an answered-turn record is pinned to
+  them. Plugin code naming `Platform.environment`, `Process`, a socket,
+  `DateTime.now` or `Random` builds a host without the cache. On a large Flutter monorepo's
+  largest package (2545 libraries) a function-body edit takes 0.34 s (1.28 s
+  before) and a public API change of a library 1039 others import 1.30 s
+  (8.85 s); a dead daemon's successor with one file edited is bound by
+  the main server, 16.4 s (28.5 s). Filling an empty cache costs the
+  first analysis 34.6 s (28.5 s). `--stats` counts the libraries served
+  and analyzed.
 - test (flutter): runtime-proven cache guards. A drifting, HTTP or
   wall-clock read reachable through the import closure no longer refuses
   the suite: every call site of one (`SecureSocket.startConnect`,
@@ -67,6 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- analyze (plugin sidecar): a live host kept answering from what its
+  plugins had cached of a file or directory they read (an export file, a
+  directory listing) after it changed; it now restarts.
 - test: a pub workspace member's keys no longer follow the paths its
   workspace's `pubspec.yaml`, `pubspec.lock` and `package_config.json` name
   (`lib/`, member directories): every suite keyed on every file of its

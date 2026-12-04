@@ -16,7 +16,10 @@
 //! plugin sources it was built from (every request re-stats them,
 //! [`Sidecar::refresh`]), and every refusal, build failure, timeout or
 //! host fault runs the main server with its plugins — `dart analyze`'s
-//! own path — with the reason on the `--stats` line.
+//! own path — with the reason on the `--stats` line. The host's result
+//! cache reuses a library's plugin diagnostics only under the analyzer's
+//! own fine-grained requirement check and the process's recorded inputs
+//! ([`inputs`]); a live host whose inputs moved is restarted.
 //!
 //! Host work runs on its own thread ([`Job`]) under bounds scaled to the
 //! work ([`Limits`]): a request never waits on a build or a host past
@@ -26,6 +29,7 @@
 pub(crate) mod admit;
 pub(crate) mod build;
 mod host;
+mod inputs;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -107,6 +111,8 @@ struct Live {
     roots: Vec<PathBuf>,
     options: PathBuf,
     host: Host,
+    /// The files and directories the host's plugin code read.
+    external: inputs::Watch,
     /// The artifact's in-use lock, released after the host is gone.
     _lock: File,
 }
@@ -255,6 +261,9 @@ pub(crate) struct Sidecar {
     broken: Option<String>,
     /// The last decision's stats line.
     status: Option<String>,
+    /// The result cache's `(served, analyzed)` libraries of the last
+    /// settle, when it served or analyzed any.
+    results: Option<(u64, u64)>,
 }
 
 impl Sidecar {
@@ -274,6 +283,7 @@ impl Sidecar {
             serving: None,
             broken: None,
             status: None,
+            results: None,
         }
     }
 
@@ -334,7 +344,8 @@ impl Sidecar {
         match self.decide(roots, sdk) {
             Decision::Host { key, .. } => {
                 let id = build::resolved(&self.hosts, &key).unwrap_or(key);
-                tag(Some(&id))
+                let inputs = inputs::digest(&self.hosts.join(&id), true);
+                tag(Some(&format!("{id}:{inputs}")))
             }
             _ => tag(None),
         }
@@ -346,13 +357,17 @@ impl Sidecar {
     }
 
     /// The record tag of the mode the current main server serves: the
-    /// artifact the rows came from, resolution included.
+    /// artifact the rows came from, resolution included, and the inputs
+    /// its plugin code read as it read them.
     pub(crate) fn served_tag(&self) -> Vec<u8> {
         let Some(serving) = &self.serving else {
             return tag(None);
         };
         match &self.live {
-            Some(live) if live.key == serving.key => tag(Some(&live.id)),
+            Some(live) if live.key == serving.key => {
+                let inputs = inputs::digest(&self.hosts.join(&live.id), false);
+                tag(Some(&format!("{}:{inputs}", live.id)))
+            }
             _ => tag(Some(&serving.key)),
         }
     }
@@ -366,6 +381,7 @@ impl Sidecar {
         // A job no settle took (its server's start failed) is superseded.
         self.abandon();
         self.broken = None;
+        self.results = None;
         let (plan, key, inputs) = match self.decide(roots, sdk) {
             Decision::Idle => {
                 self.stop();
@@ -386,6 +402,7 @@ impl Sidecar {
                 && live.options == plan.options
                 && !diff.inputs
         });
+        let reuse = reuse.and_then(|mut live| (!live.external.moved()).then_some(live));
         self.job = Some(match reuse {
             Some(live) => {
                 let mut moved = diff.moved.clone();
@@ -413,16 +430,19 @@ impl Sidecar {
     /// The per-request check that the serving host still runs the plugin
     /// sources its key was computed from — one stat per input file, the
     /// path plugins and their local dependencies wherever they live
-    /// (inside the roots or not). When one moved and the key with it,
-    /// the host stops and a new one builds and analyzes in the
-    /// background; its rows replace every plugin row at the next settle.
-    /// The main server is untouched. A new key that cannot be served
-    /// breaks the settle: the main server restarts with its plugins.
+    /// (inside the roots or not) — over the inputs its plugin code read
+    /// as it read them. When a source moved and the key with it, or an
+    /// input moved (the plugins' statics may hold the old content), the
+    /// host stops and a new one builds and analyzes in the background;
+    /// its rows replace every plugin row at the next settle. The main
+    /// server is untouched. A new key that cannot be served breaks the
+    /// settle: the main server restarts with its plugins.
     pub(crate) fn refresh(&mut self, sdk: &Sdk) {
         let Some(serving) = &self.serving else {
             return;
         };
-        if !serving.inputs.moved() {
+        let external = self.live.as_mut().is_some_and(|live| live.external.moved());
+        if !serving.inputs.moved() && !external {
             return;
         }
         let (key, inputs) = match build::key(&serving.plan, sdk) {
@@ -436,7 +456,7 @@ impl Sidecar {
         let blocked = if unchanged { None } else { self.blocked(&key) };
         let serving = self.serving.as_mut().expect("checked above");
         serving.inputs = inputs;
-        if unchanged {
+        if unchanged && !external {
             return;
         }
         serving.key.clone_from(&key);
@@ -512,6 +532,8 @@ impl Sidecar {
         } else {
             server.merge_plugin_rows(live.host.drain());
         }
+        let results = live.host.results();
+        self.results = (results != (0, 0)).then_some(results);
         Ok(())
     }
 
@@ -564,6 +586,7 @@ impl Sidecar {
                 let host = Host::start(
                     &artifact.exe,
                     &artifact.dir.join("byte-store"),
+                    artifact.result_cache(),
                     &sdk.root,
                     &roots,
                     &plan.options,
@@ -576,6 +599,7 @@ impl Sidecar {
                     roots,
                     options: plan.options,
                     host,
+                    external: inputs::Watch::new(&artifact.dir),
                     _lock: lock,
                 })
             },
@@ -625,10 +649,17 @@ impl Sidecar {
         self.broken = None;
     }
 
-    /// The `--stats` line's tail: `on (host <key>)` or `off (<reason>)`;
-    /// `None` when no plugins are configured.
+    /// The `--stats` line's tail: `on (host <key>)` or `off (<reason>)`,
+    /// then the result cache's counts of the last settle; `None` when no
+    /// plugins are configured.
     pub(crate) fn status(&self) -> Option<String> {
-        self.status.clone()
+        let status = self.status.clone()?;
+        Some(match self.results {
+            Some((served, analyzed)) => {
+                format!("{status}, results: {served} served, {analyzed} analyzed")
+            }
+            None => status,
+        })
     }
 
     /// The live host's sampled peak RSS.
@@ -984,6 +1015,7 @@ mod tests {
                 Host::start(
                     &exe,
                     &store,
+                    false,
                     Path::new("/"),
                     &[],
                     Path::new("/o"),

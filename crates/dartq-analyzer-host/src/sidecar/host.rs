@@ -66,6 +66,10 @@ struct State {
     /// answers are no longer the oracle's.
     fault: Option<Failure>,
     stderr: String,
+    /// The libraries the result cache served and analyzed since the last
+    /// [`Host::results`].
+    served: u64,
+    analyzed: u64,
 }
 
 #[derive(Default)]
@@ -87,7 +91,8 @@ pub(crate) struct Host {
 }
 
 impl Host {
-    /// Spawns `exe` with its byte store at `byte_store`, then runs the
+    /// Spawns `exe` with its byte store at `byte_store` (and its result
+    /// cache in it when `result_cache`), then runs the
     /// handshake and the first analysis over `roots`: `plugin.versionCheck`
     /// and `analysis.setContextRoots` (one context root per included root,
     /// the context root's options file named), each under its bound in
@@ -97,6 +102,7 @@ impl Host {
     pub(crate) fn start(
         exe: &Path,
         byte_store: &Path,
+        result_cache: bool,
         sdk_root: &Path,
         roots: &[PathBuf],
         options: &Path,
@@ -107,8 +113,12 @@ impl Host {
         // directory, which it never creates itself.
         std::fs::create_dir_all(byte_store)
             .map_err(|error| Failure::Transient(format!("{}: {error}", byte_store.display())))?;
-        let mut child = Command::new(exe)
-            .env(super::build::BYTE_STORE_ENV, byte_store)
+        let mut child = Command::new(exe);
+        child.env(super::build::BYTE_STORE_ENV, byte_store);
+        if result_cache {
+            child.env(super::build::RESULT_CACHE_ENV, "1");
+        }
+        let mut child = child
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -256,6 +266,16 @@ impl Host {
             .iter()
             .map(|(file, rows)| (Arc::clone(file), rows.clone()))
             .collect()
+    }
+
+    /// The libraries the result cache served and analyzed since the last
+    /// call: `(served, analyzed)`, both zero for a host without it.
+    pub(crate) fn results(&self) -> (u64, u64) {
+        let mut state = self.shared.state.lock();
+        (
+            std::mem::take(&mut state.served),
+            std::mem::take(&mut state.analyzed),
+        )
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -436,6 +456,17 @@ fn apply(state: &mut State, message: Message<'_>) {
                 .unwrap_or_default();
             let text = params["message"].as_str().unwrap_or_default();
             state.fault = Some(Failure::Fixed(format!("plugin.error: {text}")));
+        }
+        Some("dartq.result") => {
+            let served = message
+                .params
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .is_some_and(|params| params["served"] == true);
+            if served {
+                state.served += 1;
+            } else {
+                state.analyzed += 1;
+            }
         }
         Some(_) => {}
         None => {

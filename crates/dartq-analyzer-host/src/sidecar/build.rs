@@ -16,8 +16,12 @@
 //! `dependency_overrides` entry: a copy of the resolved
 //! `analysis_server_plugin` whose `NullByteStore` becomes a file byte
 //! store (upstream's own comment says the plugin process should use
-//! one). An absent anchor leaves the copy unpatched — the host is then
-//! upstream's byte for byte, only hungrier.
+//! one), with the per-library result cache (`result_cache.dart`) hooked
+//! around the rules and `_analyzeLibrary`. An absent byte-store anchor
+//! leaves the copy unpatched — the host is then upstream's byte for byte,
+//! only hungrier; an absent hook anchor leaves the cache out. The build
+//! records in `result-cache` whether the host may serve it: not when
+//! plugin code names an input the host cannot record ([`UNOBSERVABLE`]).
 //!
 //! Locks: `<key>.lock` (exclusive) serializes a key's builders
 //! machine-wide; `<id>.lock` is held shared by every running host of an
@@ -52,8 +56,70 @@ ByteStore _dartqByteStore() {
 }
 ";
 const PATCH_IMPORTS: &str = "import 'dart:io' as dartq_io;\nimport 'package:analyzer/src/dart/analysis/file_byte_store.dart';\n";
+/// The result cache's hooks in the byte-store-patched text: each anchor,
+/// the times it occurs, and its replacement. The rules run under the
+/// input recorder with their requirements recorded (the begin and end
+/// pair), plugins register and start under the recorder, and
+/// `_analyzeLibrary` asks the cache.
+const CACHE_HOOKS: &[(&str, usize, &str)] = &[
+    (
+        "    for (var configuration in analysisOptions.pluginConfigurations) {\n      runZonedGuarded(\n",
+        1,
+        "    var dartqRules = _dartqRulesBegin(libraryResult);\n    for (var configuration in analysisOptions.pluginConfigurations) {\n      dartq_io.IOOverrides.runWithIOOverrides(() => runZonedGuarded(\n",
+    ),
+    (
+        "          print: (_, _, _, line) => _print(configuration.name, line),\n        ),\n      );\n    }\n",
+        1,
+        "          print: (_, _, _, line) => _print(configuration.name, line),\n        ),\n      ), _dartqInputs);\n    }\n    _dartqRulesEnd(libraryPath, libraryResult, dartqRules);\n",
+    ),
+    (
+        "      plugin.register(registry);\n",
+        2,
+        "      dartq_io.IOOverrides.runWithIOOverrides(\n        () => plugin.register(registry),\n        _dartqInputs,\n      );\n",
+    ),
+    (
+        "_plugins.map((p) => p.start())",
+        1,
+        "_plugins.map((p) => dartq_io.IOOverrides.runWithIOOverrides(p.start, _dartqInputs))",
+    ),
+    (
+        "    var analysisErrorsByPath = await _computeAnalysisErrors(\n",
+        1,
+        "    var analysisErrorsByPath = await _dartqAnalysisErrors(\n",
+    ),
+];
+/// The code the hooks call, appended after the byte-store tail.
+const CACHE_TAIL: &str = include_str!("result_cache.dart");
+const CACHE_IMPORTS: &str = "import 'dart:convert' as dartq_convert;
+import 'dart:math' as dartq_math;
+import 'package:analyzer/file_system/physical_file_system.dart' as dartq_physical;
+import 'package:analyzer/src/dart/analysis/driver.dart' as dartq_driver;
+import 'package:analyzer/src/dart/analysis/driver_based_analysis_context.dart' as dartq_context;
+import 'package:analyzer/src/dart/analysis/file_state.dart' as dartq_files;
+import 'package:analyzer/src/dart/analysis/library_diagnostics.dart' as dartq_diagnostics;
+import 'package:analyzer/src/fine/requirements.dart' as dartq_fine;
+import 'package:analyzer/src/summary/api_signature.dart' as dartq_signature;
+import 'package:analyzer/src/util/performance/operation_performance.dart' as dartq_performance;
+import 'package:analyzer/src/workspace/pub.dart' as dartq_pub;
+";
+/// Identifiers whose use in plugin code is an input the host cannot
+/// record — the environment, other processes, the network, the clock,
+/// randomness — with whether a longer identifier ending in one counts
+/// too (`RawSocket`, `ServerSocket`).
+const UNOBSERVABLE: &[(&str, bool)] = &[
+    ("Platform.environment", false),
+    ("Process", false),
+    ("Socket", true),
+    ("DateTime.now", false),
+    ("Random", false),
+];
+/// The artifact file saying whether its host serves the result cache:
+/// `on`, or `off: <reason>`.
+const RESULT_CACHE: &str = "result-cache";
 /// The byte-store environment variable the patch reads.
 pub(crate) const BYTE_STORE_ENV: &str = "DARTQ_PLUGIN_BYTE_STORE";
+/// The environment variable turning the patched host's result cache on.
+pub(crate) const RESULT_CACHE_ENV: &str = "DARTQ_PLUGIN_RESULT_CACHE";
 /// How long one `dart pub get` / `dart compile exe` may run. Builds run
 /// off the daemon's request path, so this bounds a hung step, not a wait.
 const STEP_TIMEOUT: Duration = Duration::from_mins(5);
@@ -131,6 +197,17 @@ pub(crate) fn key(plan: &Plan, sdk: &Sdk) -> Result<(String, Inputs), String> {
     crate::add(&mut hasher, TEMPLATE.as_bytes());
     crate::add(&mut hasher, PATCH_WITH.as_bytes());
     crate::add(&mut hasher, PATCH_TAIL.as_bytes());
+    for (anchor, count, with) in CACHE_HOOKS {
+        crate::add(&mut hasher, anchor.as_bytes());
+        crate::add(&mut hasher, &count.to_le_bytes());
+        crate::add(&mut hasher, with.as_bytes());
+    }
+    crate::add(&mut hasher, CACHE_TAIL.as_bytes());
+    crate::add(&mut hasher, CACHE_IMPORTS.as_bytes());
+    for (word, suffix) in UNOBSERVABLE {
+        crate::add(&mut hasher, word.as_bytes());
+        crate::add(&mut hasher, &[u8::from(*suffix)]);
+    }
     for leg in ["version", "revision"] {
         let text = std::fs::read(sdk.root.join(leg)).unwrap_or_default();
         crate::add(&mut hasher, &text);
@@ -235,6 +312,12 @@ impl Artifact {
             exe: dir.join("bin").join("host"),
             dir,
         }
+    }
+
+    /// Whether the artifact's host serves the per-library result cache:
+    /// its build hooked it in and found no plugin input it cannot record.
+    pub(crate) fn result_cache(&self) -> bool {
+        std::fs::read_to_string(self.dir.join(RESULT_CACHE)).is_ok_and(|text| text.trim() == "on")
     }
 
     /// Whether the artifact landed and names the resolution its id does
@@ -362,7 +445,7 @@ fn build(root: &Path, plan: &Plan, sdk: &Sdk, key: &str, tmp: &Path) -> Result<A
     if let Some(reason) = failed_id(root, &id) {
         return Err(Failure::Fixed(reason));
     }
-    match compile(sdk, tmp, &pubspec, &lock_text) {
+    match compile(plan, sdk, tmp, &pubspec, &lock_text) {
         Ok(()) => {}
         Err(Failure::Fixed(reason)) => {
             let _ = std::fs::write(root.join(format!("{id}.failed")), &reason);
@@ -376,9 +459,9 @@ fn build(root: &Path, plan: &Plan, sdk: &Sdk, key: &str, tmp: &Path) -> Result<A
     Ok(artifact)
 }
 
-/// The resolved package's verification, the patched override and the
-/// AOT compile.
-fn compile(sdk: &Sdk, dir: &Path, pubspec: &str, lock: &str) -> Result<(), Failure> {
+/// The resolved package's verification, the patched override, the
+/// result cache's verdict and the AOT compile.
+fn compile(plan: &Plan, sdk: &Sdk, dir: &Path, pubspec: &str, lock: &str) -> Result<(), Failure> {
     let version = locked_version(lock, "analysis_server_plugin")
         .ok_or_else(|| Failure::Fixed("pubspec.lock names no analysis_server_plugin".into()))?;
     let sdk_version = sdk.version.to_string();
@@ -395,7 +478,13 @@ fn compile(sdk: &Sdk, dir: &Path, pubspec: &str, lock: &str) -> Result<(), Failu
         .ok_or_else(|| transient("the package config names no analysis_server_plugin"))?;
     let copy = dir.join("asp");
     copy_package(&asp, &copy)?;
-    patch(&copy.join("lib").join("src").join("plugin_server.dart"))?;
+    let cache = patch(&copy.join("lib").join("src").join("plugin_server.dart"))?;
+    let verdict = match (cache, unobservable(plan, &config)) {
+        (false, _) => "off: the result cache's anchors moved".to_owned(),
+        (true, Some(reason)) => format!("off: {reason}"),
+        (true, None) => "on".to_owned(),
+    };
+    write(&dir.join(RESULT_CACHE), &format!("{verdict}\n"))?;
     write(
         &dir.join("pubspec.yaml"),
         &format!("{pubspec}\ndependency_overrides:\n  analysis_server_plugin:\n    path: asp\n"),
@@ -640,25 +729,97 @@ fn copy_package(from: &Path, to: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The byte-store patch, or nothing when an anchor moved.
-fn patch(file: &Path) -> Result<(), Failure> {
+/// The byte-store patch, or nothing when an anchor moved; `Ok(true)`
+/// when the result cache's hooks went in with it.
+fn patch(file: &Path) -> Result<bool, Failure> {
     let text = std::fs::read_to_string(file)
         .map_err(|error| transient(format!("{}: {error}", file.display())))?;
-    if let Some(patched) = patched(&text) {
-        write(file, &patched)?;
-    }
-    Ok(())
+    let Some((patched, cache)) = patched(&text) else {
+        return Ok(false);
+    };
+    write(file, &patched)?;
+    Ok(cache)
 }
 
-fn patched(text: &str) -> Option<String> {
+/// The byte-store patch, plus the result cache when every hook's anchor
+/// occurs exactly as often as expected (else the byte-store patch alone,
+/// the host as before). `None` when a byte-store anchor moved.
+fn patched(text: &str) -> Option<(String, bool)> {
     if text.matches(PATCH_ANCHOR).count() != 1 || text.matches(PATCH_IMPORT_ANCHOR).count() != 1 {
         return None;
     }
-    let text = text.replace(PATCH_ANCHOR, PATCH_WITH).replace(
+    let mut text = text.replace(PATCH_ANCHOR, PATCH_WITH);
+    let cache = CACHE_HOOKS
+        .iter()
+        .all(|(anchor, count, _)| text.matches(anchor).count() == *count);
+    let mut imports = String::from(PATCH_IMPORTS);
+    let mut tail = String::from(PATCH_TAIL);
+    if cache {
+        for (anchor, _, with) in CACHE_HOOKS {
+            text = text.replace(anchor, with);
+        }
+        imports.push_str(CACHE_IMPORTS);
+        tail.push_str(CACHE_TAIL);
+    }
+    let text = text.replace(
         PATCH_IMPORT_ANCHOR,
-        &format!("{PATCH_IMPORT_ANCHOR}{PATCH_IMPORTS}"),
+        &format!("{PATCH_IMPORT_ANCHOR}{imports}"),
     );
-    Some(format!("{text}{PATCH_TAIL}"))
+    Some((format!("{text}{tail}"), cache))
+}
+
+/// Why the result cache stays off for `plan`'s plugins: the first
+/// [`UNOBSERVABLE`] identifier their code names — each plugin package
+/// as `config` resolved it and every local package a path plugin pulls
+/// in, `lib/` only. Comments and strings count: a false alarm only
+/// costs the cache.
+fn unobservable(plan: &Plan, config: &Path) -> Option<String> {
+    let mut packages = Vec::new();
+    for plugin in &plan.plugins {
+        match &plugin.source {
+            Source::Path(path) => {
+                if let Err(reason) = local_packages(path, &mut packages) {
+                    return Some(reason);
+                }
+            }
+            Source::Version(_) => match super::package_root(config, &plugin.name) {
+                Some((root, _)) => packages.push(root),
+                None => return Some(format!("{} has no resolved root", plugin.name)),
+            },
+        }
+    }
+    for package in packages {
+        let mut files = Vec::new();
+        list_files(&package.join("lib"), &mut files);
+        files.sort();
+        for file in files
+            .iter()
+            .filter(|file| file.extension().is_some_and(|ext| ext == "dart"))
+        {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if let Some(word) = UNOBSERVABLE
+                .iter()
+                .find(|(word, suffix)| names(&text, word, *suffix))
+            {
+                return Some(format!("{} uses {}", file.display(), word.0));
+            }
+        }
+    }
+    None
+}
+
+/// Whether `text` names `word` as an identifier (or, with `suffix`, as
+/// the end of one).
+fn names(text: &str, word: &str, suffix: bool) -> bool {
+    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back().is_none_or(|c| !ident(c));
+        let after = text[at + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !ident(c));
+        after && (suffix || before)
+    })
 }
 
 fn write(path: &Path, text: &str) -> Result<(), Failure> {
@@ -992,13 +1153,94 @@ mod tests {
     #[test]
     fn the_byte_store_patch_needs_its_anchors() {
         let upstream = "import 'package:analyzer/src/dart/analysis/byte_store.dart';\nclass P {\n  late final ByteStore _byteStore = MemoryCachingByteStore(\n    NullByteStore(),\n    1024 * 1024 * 256,\n  );\n}\n";
-        let out = patched(upstream).expect("anchored");
+        let (out, cache) = patched(upstream).expect("anchored");
+        assert!(!cache, "no hook anchors: the byte store alone");
         assert!(out.contains("    _dartqByteStore(),\n    1024 * 1024 * 256,"));
         assert!(out.contains("import 'dart:io' as dartq_io;"));
+        assert!(!out.contains("dartq_fine"));
         assert!(out.ends_with(PATCH_TAIL));
         assert_eq!(
             patched(&upstream.replace("NullByteStore(),", "Other(),")),
             None
         );
+    }
+
+    /// The result cache goes in only when every hook's anchor occurs as
+    /// often as expected; otherwise the host is the byte-store patch's.
+    #[test]
+    fn the_result_cache_needs_every_hook_anchor() {
+        let mut upstream = String::from(
+            "import 'package:analyzer/src/dart/analysis/byte_store.dart';\nclass P {\n  late final ByteStore _byteStore = MemoryCachingByteStore(\n    NullByteStore(),\n    1024 * 1024 * 256,\n  );\n",
+        );
+        for (anchor, count, _) in CACHE_HOOKS {
+            for _ in 0..*count {
+                upstream.push_str(anchor);
+            }
+        }
+        upstream.push_str("}\n");
+        let (out, cache) = patched(&upstream).expect("anchored");
+        assert!(cache);
+        for (anchor, _, with) in CACHE_HOOKS {
+            assert!(out.contains(with), "{with}");
+            assert!(!out.contains(anchor) || with.contains(anchor), "{anchor}");
+        }
+        assert!(
+            out.contains("import 'package:analyzer/src/fine/requirements.dart' as dartq_fine;")
+        );
+        assert!(out.ends_with(CACHE_TAIL));
+        for (anchor, _, _) in CACHE_HOOKS {
+            let moved = upstream.replacen(anchor, "", 1);
+            let (out, cache) = patched(&moved).expect("the byte store still anchors");
+            assert!(!cache, "{anchor}");
+            assert!(out.ends_with(PATCH_TAIL) && !out.contains("_dartqRulesBegin"));
+        }
+        let doubled = format!("{upstream}{}", CACHE_HOOKS[0].0);
+        assert!(!patched(&doubled).expect("anchored").1, "an anchor twice");
+    }
+
+    /// The scan finds an unobservable identifier as a whole word (or the
+    /// end of one for sockets), not inside a longer name.
+    #[test]
+    fn the_scan_finds_unobservable_identifiers() {
+        assert!(names(
+            "final env = Platform.environment;",
+            "Platform.environment",
+            false
+        ));
+        assert!(names("Process.runSync('git', []);", "Process", false));
+        assert!(!names("ProcessingInstruction x;", "Process", false));
+        assert!(!names("void reProcess() {}", "Process", false));
+        assert!(names("RawSocket.connect(h, 1);", "Socket", true));
+        assert!(!names("Sockets", "Socket", true));
+        assert!(names("var t = DateTime.now();", "DateTime.now", false));
+        assert!(!names("RandomAccessFile f;", "Random", false));
+        assert!(!names("'HttpClient.request' in a message", "Socket", true));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lints = dir.path().join("lints");
+        std::fs::create_dir_all(lints.join("lib/src")).expect("mkdir");
+        std::fs::write(lints.join("pubspec.yaml"), "name: lints\n").expect("write");
+        std::fs::write(
+            lints.join("lib/main.dart"),
+            "import 'dart:io';\nvar f = File('x');\n",
+        )
+        .expect("write");
+        let plan = plan(vec![Plugin {
+            name: "lints".into(),
+            source: Source::Path(lints.clone()),
+        }]);
+        let config = dir.path().join("package_config.json");
+        assert_eq!(
+            unobservable(&plan, &config),
+            None,
+            "file reads are recorded"
+        );
+        std::fs::write(
+            lints.join("lib/src/clock.dart"),
+            "var t = DateTime.now();\n",
+        )
+        .expect("write");
+        let reason = unobservable(&plan, &config).expect("the clock");
+        assert!(reason.ends_with("clock.dart uses DateTime.now"), "{reason}");
     }
 }
