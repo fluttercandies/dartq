@@ -20,19 +20,26 @@
 // The suiteDone record also carries `"proven":bool`: the suite's cache
 // guards (call sites of drifting reads in its closure) were each proven
 // unexecuted. A tester hosting a guarded suite runs with its VM service
-// on; once the suite settled, the runner asks the service which functions
-// of the guards' scripts the isolate group compiled. The JIT compiles a
-// function before its first call, so a guard whose innermost enclosing
-// function is still uncompiled never ran; anything else — a compiled
-// function, a site no function encloses, an unanswered query — leaves the
-// suite unproven. A launch guard (`Platform.script`) that may have run
-// makes the suite unclean instead, and a location read (`Directory.current`,
-// `Platform.script`…) that may have run makes it `"narrow":false`: its
-// outcome then keys on every file of the package. A touch of state the
-// tester's engines share (fonts, the isolate name server, the working
-// directory, native code — no function of the libraries that can call it
-// compiled) only retires the tester: the suite itself ran on state no
-// earlier suite of it had touched. The isolate group's compiled code
+// on; once the suite settled and every isolate but the root engine's has
+// exited, the runner asks the service which functions of the guards'
+// scripts the isolate group compiled. The JIT compiles a function before
+// its first call, and its inliner never inlines a function not compiled
+// yet, so a guard whose innermost enclosing function is still uncompiled
+// never ran; anything else — a compiled function, a site no function
+// encloses, a site whose file may be loaded under a URI the runner cannot
+// name, an isolate still alive, an unanswered query — leaves the suite
+// unproven. Sites match scripts by URI, else by file (symbolic links
+// resolved): a file no script was read from was never loaded. A launch guard
+// (`Platform.script`) that may have run makes the suite unclean instead,
+// and a location read (`Directory.current`, `Platform.script`…) that may
+// have run makes it `"narrow":false`: its outcome then keys on every file
+// of the package. A touch of state the tester's engines share (fonts, the
+// isolate name server, the working directory, native code — no function
+// of the libraries that can call it compiled) only retires the tester:
+// the suite itself ran on state no earlier suite of it had touched. The
+// Flutter SDK's own packages touch none of it unasked: their one such
+// call (`FontLoader.load`) runs only for a `FontLoader` the suite's side
+// names, which is that side's site. The isolate group's compiled code
 // outlives each suite, so a tester that compiled a guarded function
 // retires: every suite it hosts is checked against code only it and the
 // suites before it could have compiled, all of which were proven clean.
@@ -55,6 +62,10 @@ import 'package:test_core/src/runner/reporter/json.dart';
 /// Longest a tester may take to report a suite's end once the suite's
 /// channel closed before the tester is declared wedged and killed.
 const Duration _settleTimeout = Duration(seconds: 30);
+
+/// Longest a settled suite's isolates may take to exit before its guards
+/// are left unproven.
+const Duration _exitTimeout = Duration(seconds: 5);
 
 /// What a suite's engine writes once its channel closed, after every
 /// byte it wrote before: one line through the engine's log (`print`) and
@@ -108,7 +119,7 @@ class _Site {
 
 /// A minimal VM service client: JSON-RPC over the tester's WebSocket.
 class _Service {
-  _Service(this._socket) {
+  _Service(this._socket, this._packages) {
     _socket.listen((Object? message) {
       final Map<String, Object?> reply = jsonDecode(message! as String) as Map<String, Object?>;
       _pending.remove(reply['id'])?.complete(reply);
@@ -116,16 +127,21 @@ class _Service {
   }
 
   final WebSocket _socket;
+
+  /// The package configuration the chunks were compiled against.
+  final String _packages;
   final Map<Object?, Completer<Map<String, Object?>>> _pending =
       <Object?, Completer<Map<String, Object?>>>{};
   int _next = 0;
   String? _isolate;
   Map<String, List<String>>? _scripts;
   final Map<String, List<int>?> _lines = <String, List<int>?>{};
+  Map<String, List<String>>? _files;
+  bool _filed = false;
 
-  static Future<_Service> connect(Uri http) async {
+  static Future<_Service> connect(Uri http, String packages) async {
     final Uri ws = http.replace(scheme: 'ws', path: '${http.path}ws');
-    return _Service(await WebSocket.connect(ws.toString()));
+    return _Service(await WebSocket.connect(ws.toString()), packages);
   }
 
   void _fail() {
@@ -170,6 +186,47 @@ class _Service {
       }
       _scripts = scripts;
     }
+  }
+
+  /// The group's scripts by the file each was read from, symbolic links
+  /// resolved, or `null` when some script's file cannot be named (a
+  /// scheme other than `dart:`, `file:` and `package:`, a package the
+  /// configuration lacks, a file gone since).
+  Map<String, List<String>>? _scriptsByFile() {
+    if (_filed) return _files;
+    _filed = true;
+    final Uri config = Uri.file(_packages);
+    final Map<String, Uri> libs = <String, Uri>{};
+    final Map<String, Object?> json =
+        jsonDecode(File(_packages).readAsStringSync()) as Map<String, Object?>;
+    for (final Object? entry in json['packages']! as List<Object?>) {
+      final Map<String, Object?> package = entry! as Map<String, Object?>;
+      String root = package['rootUri']! as String;
+      if (!root.endsWith('/')) root = '$root/';
+      libs[package['name']! as String] =
+          config.resolve(root).resolve((package['packageUri'] as String?) ?? '');
+    }
+    final Map<String, List<String>> files = <String, List<String>>{};
+    for (final MapEntry<String, List<String>> script in _scripts!.entries) {
+      final Uri uri = Uri.parse(script.key);
+      Uri? file;
+      if (uri.isScheme('dart')) continue;
+      if (uri.isScheme('file')) {
+        file = uri;
+      } else if (uri.isScheme('package') && uri.pathSegments.length > 1) {
+        file = libs[uri.pathSegments.first]?.resolveUri(
+            Uri(pathSegments: uri.pathSegments.skip(1)));
+      }
+      if (file == null) return _files = null;
+      final String path;
+      try {
+        path = File(file.toFilePath()).resolveSymbolicLinksSync();
+      } on FileSystemException {
+        return _files = null;
+      }
+      (files[path] ??= <String>[]).addAll(script.value);
+    }
+    return _files = files;
   }
 
   /// The offset each line of one script starts at, from its source, or
@@ -218,6 +275,24 @@ class _Service {
     return (lo + 1, offset - starts[lo] + 1);
   }
 
+  /// Wait until the root engine's isolate is the only one alive: the
+  /// suite's engine and every isolate it spawned exited, so no timer or
+  /// callback of theirs can still run (and compile) code after the report.
+  Future<void> drained() async {
+    await _load();
+    final Stopwatch clock = Stopwatch()..start();
+    while (true) {
+      final Map<String, Object?> vm = await call('getVM', <String, Object?>{});
+      final List<Object?> isolates = vm['isolates']! as List<Object?>;
+      if (isolates.length == 1 &&
+          (isolates.single! as Map<String, Object?>)['id'] == _isolate) {
+        return;
+      }
+      if (clock.elapsed > _exitTimeout) throw StateError('an isolate outlived its suite');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  }
+
   /// Whether any function of the libraries `uris` names was compiled.
   Future<bool> compiledIn(List<String> uris) async {
     await _load();
@@ -238,15 +313,25 @@ class _Service {
     final Set<int> out = <int>{};
     for (final int site in sites) {
       final List<String> uris = all[site].uris;
-      if (uris.isEmpty) {
-        out.add(site);
-        continue;
-      }
-      // A file the program never loaded has nothing that could run.
-      for (final String uri in uris) {
-        for (final String script in _scripts![uri] ?? const <String>[]) {
-          (byScript[script] ??= <int>[]).add(site);
+      List<String> scripts = <String>[
+        for (final String uri in uris) ...?_scripts![uri],
+      ];
+      if (scripts.isEmpty) {
+        // The program may have loaded the site's file under a URI the site
+        // does not spell (a symlinked path, another encoding): match it by
+        // file. A file no script was read from is a conditional import's
+        // unchosen alternative, which the program never loaded; a script
+        // whose file cannot be named leaves that unprovable.
+        final Map<String, List<String>>? files = _scriptsByFile();
+        final String? path = files == null ? null : _resolve(uris.first);
+        if (path == null) {
+          out.add(site);
+          continue;
         }
+        scripts = files![path] ?? const <String>[];
+      }
+      for (final String script in scripts) {
+        (byScript[script] ??= <int>[]).add(site);
       }
     }
     for (final MapEntry<String, List<int>> entry in byScript.entries) {
@@ -279,14 +364,27 @@ class _Service {
     return out;
   }
 
+  /// The file a site's `file:` URI names, symbolic links resolved.
+  static String? _resolve(String uri) {
+    try {
+      return File(Uri.parse(uri).toFilePath()).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
   /// A site may have run unless the innermost function range enclosing it
-  /// is uncompiled. Ranges nest (a closure inside its function, a class
-  /// never finalized around its members), so the innermost is the
-  /// enclosing range that starts last and, among those, ends first. Code
-  /// no range encloses (an instance field's initializer, compiled into
-  /// its class's constructors) may have run. Several functions can share
-  /// one span (a mixin member copied into each application): any of them
-  /// compiled may have run the site.
+  /// is uncompiled. A function's body runs only once the function was
+  /// compiled: the JIT compiles it before its first call, and the
+  /// optimizing compiler's inliner refuses any callee not compiled yet
+  /// (`vm:prefer-inline` ones included), so no optimized caller carries
+  /// the body of an uncompiled function. Ranges nest (a closure inside its
+  /// function, a class never finalized around its members), so the
+  /// innermost is the enclosing range that starts last and, among those,
+  /// ends first. Code no range encloses (an instance field's initializer,
+  /// compiled into its class's constructors) may have run. Several
+  /// functions can share one span (a mixin member copied into each
+  /// application): any of them compiled may have run the site.
   static bool _mayRun(List<(int, int, int, int, bool)> ranges, int line, int column) {
     int order(int l1, int c1, int l2, int c2) => l1 != l2 ? l1.compareTo(l2) : c1.compareTo(c2);
     (int, int, int, int)? inner;
@@ -317,6 +415,7 @@ class _Host {
       (config['environment']! as Map<String, Object?>).cast<String, String>();
   late final List<String> chunks = (config['chunks']! as List<Object?>).cast<String>();
   late final int concurrency = config['concurrency']! as int;
+  late final String packages = config['packages']! as String;
   late final List<_Site> sites = <_Site>[
     for (final List<Object?> row
         in ((config['sites'] as List<Object?>?) ?? const <Object?>[]).cast<List<Object?>>())
@@ -508,6 +607,14 @@ class _Tester {
     final Map<String, String> environment = Map<String, String>.of(host.environment)
       ..['SERVER_PORT'] = '${host.server.port}';
     final bool service = host.guarded.contains(chunk);
+    // The stock tool starts every tester with `--disable-vm-service`. A
+    // tester hosting a guarded suite drops it for a service on an
+    // ephemeral port, the one way to read what its isolate group compiled.
+    // The service writes one `The Dart VM service is listening on …` line
+    // to stdout before any suite starts, which [_line] consumes. A suite
+    // sees the service only by asking for it (`dart:developer`'s
+    // `Service.getInfo()`); no client pauses an isolate or changes what
+    // it writes.
     final Process process = await Process.start(
       host.command.first,
       <String>[
@@ -559,7 +666,7 @@ class _Tester {
         _serviceUri.complete(uri);
         // Load before the first suite engine spawns, while the root engine
         // is the only isolate (see [run]).
-        _service = _Service.connect(uri).then((_Service service) async {
+        _service = _Service.connect(uri, host.packages).then((_Service service) async {
           await service._load();
           return service;
         });
@@ -576,7 +683,7 @@ class _Tester {
       final String kind = text.substring(prefix.length);
       // `p`, `o`, `q` arrive on stdout; `e`, `r` on stderr.
       if (_kinds.contains(kind) && (kind == 'e' || kind == 'r') != out) {
-        _marks.add(kind);
+        if (!_marks.add(kind)) return;
         if (_marks.length == 3 && !_pinged) {
           // The suite engine flushed and is ending: once the root engine
           // answers, nothing the suite wrote can still be in flight.
@@ -617,17 +724,19 @@ class _Tester {
   }
 
   /// Every marker of the suite in flight arrived: the suite engine wrote
-  /// its last byte and is ending. Its guards are checked before the
-  /// tester takes another suite.
+  /// its last byte and is ending. Its guards are checked once its isolates
+  /// exited, before the tester takes another suite; until then the window
+  /// stays open, so a line a late callback writes is still the suite's.
   void _close() {
     final _Suite? window = _window;
     final Completer<void>? settled = _settled;
-    _window = null;
     if (window == null) {
       settled?.complete();
       return;
     }
     _check(window).then((void _) {
+      // A tester that died meanwhile already closed the window.
+      if (identical(_window, window)) _window = null;
       host.accounted(window.id);
       if (settled != null && !settled.isCompleted) settled.complete();
     });
@@ -645,6 +754,7 @@ class _Tester {
     try {
       final Future<_Service>? service = _service;
       if (service == null) throw StateError('no VM service');
+      await (await service).drained();
       ran = await (await service).ran(host.sites, wanted);
       native = suite.natives >= 0 && await (await service).compiledIn(host.natives[suite.natives]);
     } catch (_) {

@@ -378,17 +378,36 @@ struct Keyed {
     ambient: Vec<Guard>,
 }
 
-/// What a suite's run decided, test by test: each test's name, result
-/// (`success`, `failure`, `error`), and its skipped and hidden flags,
-/// sorted. Two runs with equal outcomes report the same verdict for every
-/// test, whatever their timing, output or error text.
-pub type Outcome = Vec<(String, String, bool, bool)>;
+/// What a suite's run decided: each test's name, result (`success`,
+/// `failure`, `error`) and skipped and hidden flags, and each error it
+/// reported (its test's name, whether it is a failure, its message), both
+/// sorted. These fix the suite's tally, so its share of the run's exit
+/// code; two runs with equal outcomes report the same verdicts and errors,
+/// whatever their timing, output or stack traces.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    tests: Vec<(String, String, bool, bool)>,
+    errors: Vec<(String, bool, String)>,
+}
 
 /// The [`Outcome`] of one suite's events.
 #[must_use]
 pub fn outcome(events: &[crate::event::Json]) -> Outcome {
     let mut names: FxHashMap<u64, &str> = FxHashMap::default();
-    let mut out = Outcome::new();
+    let mut out = Outcome::default();
+    let name_of = |names: &FxHashMap<u64, &str>, event: &crate::event::Json| {
+        event
+            .u64_at(&["testID"])
+            .and_then(|id| names.get(&id).copied())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let flag = |event: &crate::event::Json, key: &str| {
+        event
+            .get(key)
+            .and_then(crate::event::Json::as_bool)
+            .unwrap_or(false)
+    };
     for event in events {
         match event.kind() {
             "testStart" => {
@@ -399,28 +418,44 @@ pub fn outcome(events: &[crate::event::Json]) -> Outcome {
                     names.insert(id, name);
                 }
             }
-            "testDone" => {
-                let flag = |key: &str| {
-                    event
-                        .get(key)
-                        .and_then(crate::event::Json::as_bool)
-                        .unwrap_or(false)
-                };
-                let name = event
-                    .u64_at(&["testID"])
-                    .and_then(|id| names.get(&id).copied())
-                    .unwrap_or_default();
-                out.push((
-                    name.to_owned(),
-                    event.str_at(&["result"]).unwrap_or_default().to_owned(),
-                    flag("skipped"),
-                    flag("hidden"),
-                ));
-            }
+            "testDone" => out.tests.push((
+                name_of(&names, event),
+                event.str_at(&["result"]).unwrap_or_default().to_owned(),
+                flag(event, "skipped"),
+                flag(event, "hidden"),
+            )),
+            "error" => out.errors.push((
+                name_of(&names, event),
+                flag(event, "isFailure"),
+                unmangle(event.str_at(&["error"]).unwrap_or_default()),
+            )),
             _ => {}
         }
     }
-    out.sort_unstable();
+    out.tests.sort_unstable();
+    out.errors.sort_unstable();
+    out
+}
+
+/// `text` without the VM's private-name keys (`_brand@830009711` →
+/// `_brand@`): the key numbers the library within its compiled program,
+/// so the same error reads differently in every program hosting it.
+fn unmangle(text: &str) -> String {
+    let ident = |c: char| c == '_' || c == '$' || c.is_ascii_alphanumeric();
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' {
+            let name = out.trim_end_matches(ident);
+            let private = out[name.len()..].starts_with('_');
+            out.push(c);
+            if private {
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
     out
 }
 
@@ -3157,6 +3192,34 @@ mod tests {
             .expect("commit");
         assert_eq!(cache.confirmed("k1"), Some(outcome(&events(9, "failure"))));
         assert_ne!(cache.confirmed("k1"), Some(outcome(&events(1, "error"))));
+        let error = |message: &str| {
+            let mut events = events(1, "failure");
+            events.push(
+                crate::event::parse(&format!(
+                    r#"{{"testID":1,"error":"{message}","stackTrace":"","isFailure":true,"type":"error","time":1}}"#
+                ))
+                .expect("event"),
+            );
+            events
+        };
+        assert_ne!(
+            outcome(&error("Expected: 3")),
+            outcome(&events(1, "failure")),
+            "an error event is part of the outcome"
+        );
+        assert_ne!(
+            outcome(&error("Expected: 3")),
+            outcome(&error("Expected: 4"))
+        );
+        assert_eq!(
+            outcome(&error("Field '_brand@830009711' has not been initialized.")),
+            outcome(&error("Field '_brand@994009711' has not been initialized.")),
+            "private-name keys number the library in its program"
+        );
+        assert_ne!(
+            outcome(&error("mail a@1.io")).errors,
+            outcome(&error("mail a@2.io")).errors
+        );
         assert!(
             cache.confirmed("k2").is_none(),
             "an unverified key publishes nothing"

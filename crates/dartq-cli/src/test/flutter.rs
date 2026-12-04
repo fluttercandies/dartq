@@ -613,9 +613,10 @@ fn execute(
     emit(&mut slots, &mut outputs, &mut totals)?;
 
     let mut staged: FxHashMap<usize, Vec<String>> = FxHashMap::default();
-    // Red suites whose grouped run proved no location read ran: their stock
-    // outcome confirms under the narrow key too.
-    let mut narrow_reds: FxHashSet<usize> = FxHashSet::default();
+    // Red suites whose grouped run proved no location read ran, with the
+    // outcome it reported: a stock outcome equal to it confirms under the
+    // narrow key too.
+    let mut narrow_reds: FxHashMap<usize, dartq_test::cache::Outcome> = FxHashMap::default();
     let mut tool_stderr = String::new();
     let index_of: FxHashMap<&Path, usize> = plan
         .suites
@@ -858,8 +859,13 @@ fn execute(
             &mut |index, block| {
                 stats.ran += 1;
                 verdicts[index] = Some(SuiteVerdict::Stock);
+                // Only a grouped run proven to read no location vouches for
+                // the narrow key, and only for the outcome it reported: the
+                // stock run itself is unguarded.
                 let narrow = keys[index].as_deref().filter(|key| {
-                    narrow_reds.contains(&index) && Some(*key) != stock_keys[index].as_deref()
+                    Some(*key) != stock_keys[index].as_deref()
+                        && narrow_reds.get(&index)
+                            == Some(&dartq_test::cache::outcome(&block.events))
                 });
                 stage_stock(
                     cache.as_mut(),
@@ -1072,9 +1078,11 @@ fn resolve(flutter: &Path, root: &Path) -> bool {
     resolved
 }
 
-/// The digest of everything `pub get` resolves from and writes: every
-/// workspace package's `pubspec.yaml` and `pubspec_overrides.yaml`, the
-/// lock, the package configuration and graph, and the Flutter version
+/// The digest of everything `pub get` resolves from and writes: the
+/// `pubspec.yaml` and `pubspec_overrides.yaml` of every resolved package
+/// outside the pub cache (workspace members, path dependencies wherever
+/// they live, the Flutter SDK's packages — cache entries are immutable),
+/// the lock, the package configuration and graph, and the Flutter version
 /// stamp. `None` when the configuration is unreadable or names a package
 /// root that is gone (a pub cache entry deleted since).
 fn resolution_digest(root: &Path) -> Option<String> {
@@ -1084,6 +1092,7 @@ fn resolution_digest(root: &Path) -> Option<String> {
     let text = std::fs::read(&config_path).ok()?;
     let config = dartq_pub::PackageConfig::parse(std::str::from_utf8(&text).ok()?).ok()?;
     let packages = config.resolve(dart_tool).ok()?;
+    let pub_cache = config.pub_cache_root();
     let mut hasher = blake3::Hasher::new();
     hasher.update(&text);
     let mut files = vec![
@@ -1095,7 +1104,10 @@ fn resolution_digest(root: &Path) -> Option<String> {
         if !package.root.is_dir() {
             return None;
         }
-        if package.root.starts_with(workspace) {
+        if pub_cache
+            .as_deref()
+            .is_none_or(|cache| !package.root.starts_with(cache))
+        {
             files.push(package.root.join("pubspec.yaml"));
             files.push(package.root.join("pubspec_overrides.yaml"));
         }
@@ -1444,7 +1456,7 @@ fn grouped_pass(
     ambient: &[Vec<dartq_test::cache::Guard>],
     code_digests: &[Option<String>],
     confirmed: &Confirmed,
-    narrow_reds: &mut FxHashSet<usize>,
+    narrow_reds: &mut FxHashMap<usize, dartq_test::cache::Outcome>,
     stock: &mut Vec<usize>,
     on_block: &mut dyn FnMut(usize, SuiteBlock) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -1728,13 +1740,13 @@ fn grouped_pass(
                 // An unsharded suite with a red verdict reruns stock unless
                 // a stock run of the same inputs reported this very
                 // outcome: the grouped pass alone only ever proves green.
-                let outcome = Some(dartq_test::cache::outcome(&block.events));
+                let outcome = dartq_test::cache::outcome(&block.events);
                 let is = |known: &[Option<dartq_test::cache::Outcome>]| {
-                    known.get(index).cloned().flatten() == outcome
+                    known.get(index).and_then(Option::as_ref) == Some(&outcome)
                 };
                 if !(is(&confirmed.wide) || block.narrow && is(&confirmed.narrow)) {
                     if block.narrow {
-                        narrow_reds.insert(index);
+                        narrow_reds.insert(index, outcome);
                     }
                     continue;
                 }
@@ -1782,7 +1794,8 @@ struct Confirmed {
 /// complete block as a result entry, a red complete one as the outcome a
 /// later grouped run may confirm ([`dartq_test::Cache::confirm`]) — under
 /// `narrow` too when this run's grouped pass proved the suite reads no
-/// location, so its inputs are the narrow key's.
+/// location and reported this very outcome, so its inputs are the narrow
+/// key's.
 fn stage_stock(
     cache: Option<&mut dartq_test::Cache>,
     key: Option<&str>,
@@ -1940,35 +1953,56 @@ mod tests {
     }
 
     /// A resolution skips its `pub get` only while every input pub reads
-    /// is the one the previous `pub get` left; a member's pubspec edit or
-    /// a deleted package root needs pub again.
+    /// is the one the previous `pub get` left; a member's pubspec edit, a
+    /// path dependency's outside the workspace, or a deleted package root
+    /// needs pub again. Pub cache entries are immutable.
     #[test]
     fn resolution_digest_covers_what_pub_reads() {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path().canonicalize().expect("canonical");
         let pkg = root.join("pkg");
         let dep = root.join("cache/dep");
+        let local = root.join("local");
         fs::create_dir_all(pkg.join(".dart_tool")).expect("pkg");
         fs::create_dir_all(&dep).expect("dep");
+        fs::create_dir_all(&local).expect("local");
         fs::write(pkg.join("pubspec.yaml"), "name: p").expect("pubspec");
         fs::write(pkg.join("pubspec.lock"), "packages: {}").expect("lock");
+        fs::write(local.join("pubspec.yaml"), "name: local").expect("pubspec");
         fs::write(
             pkg.join(".dart_tool/package_config.json"),
             format!(
-                r#"{{"configVersion":2,"packages":[{{"name":"p","rootUri":"../","packageUri":"lib/"}},{{"name":"dep","rootUri":"file://{}/","packageUri":"lib/"}}],"generator":"pub"}}"#,
-                dep.display()
+                r#"{{"configVersion":2,"packages":[{{"name":"p","rootUri":"../","packageUri":"lib/"}},{{"name":"dep","rootUri":"file://{}/","packageUri":"lib/"}},{{"name":"local","rootUri":"../../local/","packageUri":"lib/"}}],"pubCache":"file://{}","generator":"pub"}}"#,
+                dep.display(),
+                root.join("cache").display()
             ),
         )
         .expect("config");
         let first = resolution_digest(&pkg).expect("digest");
         assert_eq!(resolution_digest(&pkg).as_deref(), Some(first.as_str()));
+        fs::write(dep.join("pubspec.yaml"), "name: dep").expect("pubspec");
+        assert_eq!(
+            resolution_digest(&pkg).as_deref(),
+            Some(first.as_str()),
+            "a pub cache entry is immutable"
+        );
+        fs::write(local.join("pubspec.yaml"), "name: local\n").expect("pubspec");
+        let moved = resolution_digest(&pkg).expect("digest");
+        assert_ne!(moved, first, "a path dependency's pubspec edit needs pub");
+        fs::write(local.join("pubspec_overrides.yaml"), "x").expect("overrides");
+        assert_ne!(resolution_digest(&pkg).as_deref(), Some(moved.as_str()));
+        let first = resolution_digest(&pkg).expect("digest");
         fs::write(pkg.join("pubspec.yaml"), "name: p\n").expect("pubspec");
         let edited = resolution_digest(&pkg).expect("digest");
         assert_ne!(edited, first, "a member pubspec edit needs pub");
         fs::write(pkg.join("pubspec_overrides.yaml"), "x").expect("overrides");
         assert_ne!(resolution_digest(&pkg).as_deref(), Some(edited.as_str()));
         fs::remove_dir_all(&dep).expect("rm");
-        assert_eq!(resolution_digest(&pkg), None, "a gone package root needs pub");
+        assert_eq!(
+            resolution_digest(&pkg),
+            None,
+            "a gone package root needs pub"
+        );
     }
 
     #[test]

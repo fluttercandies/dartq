@@ -13,27 +13,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wall-clock read reachable through the import closure no longer refuses
   the suite: every call site of one (`SecureSocket.startConnect`,
   `Process.run`, `HttpClient()`, `DateTime.now`, `Isolate.spawnUri`, and
-  the sites inside a hosted `dio`/`http`/`grpc`/`clock`… package an
-  import trigger names) becomes a guard, and a suite's green outcome is
-  cached only when its grouped tester — run with its VM service on —
-  reports the innermost function enclosing every guard uncompiled after
-  the suite (the JIT compiles before it calls; code no function encloses
-  counts as run). A tester that compiled a guarded function retires, so
-  every suite is judged on code only it could have compiled. A stock run
-  never caches a guarded suite; `dart:ffi` still refuses. Launch reads
-  (`Platform.script`, `Platform.executableArguments`) are guarded the
-  same way instead of sending the suite to the stock tool: one that ran
-  reruns the suite stock.
+  the sites inside a hosted `dio`/`http`/`grpc`/`clock`… package an import
+  trigger names) becomes a guard, and a suite's green outcome is cached
+  only when its grouped tester — run with its VM service on — reports the
+  innermost function enclosing every guard uncompiled after the suite (the
+  JIT compiles before it calls; code no function encloses counts as run).
+  Unlike the stock tool's testers (`--disable-vm-service`), such a tester
+  runs a VM service on an ephemeral port; its one `The Dart VM service is
+  listening on …` line is consumed before any suite starts, and a suite's
+  events and output are unchanged unless it asks `dart:developer` for the
+  service. A tester that compiled a guarded function retires, so every
+  suite is judged on code only it could have compiled. A stock run never
+  caches a guarded suite; `dart:ffi` still refuses. Launch reads
+  (`Platform.script`, `Platform.executableArguments`) are guarded the same
+  way instead of sending the suite to the stock tool: one that ran reruns
+  the suite stock.
 - test (flutter): a red suite's stock outcome (each test's name and
-  result) is recorded under its key, and a later grouped run of the same
-  inputs reporting the very same outcome is final instead of rerunning
-  under the stock tool. Failures are still never replayed.
+  result, and each error event's test, failure flag and message — what the
+  suite's share of the exit code follows from) is recorded under its key,
+  and a later grouped run of the same inputs reporting the very same
+  outcome is final instead of rerunning under the stock tool. Failures are
+  still never replayed.
 - test (flutter): location reads (`Directory.current`, `Platform.script`,
   `Uri.base`, `Process.*`…) are guarded too. A suite reaching one keys on
   its own closure and literals, and a run proving none of them ran stores
   under that narrow key; a run that may have read one stores under the
-  whole-package key as before. A red outcome confirms under the narrow key
-  only beside a grouped run proven narrow.
+  whole-package key as before. A stock red outcome confirms under the
+  narrow key only when a grouped run of the same invocation, proven narrow,
+  reported that very outcome.
 - test (flutter): touches of state a tester's engines share (`FontLoader`,
   `loadFontFromList`, `IsolateNameServer`, `Directory.current =`) and
   native code (no function compiled in any library that declares or can
@@ -66,6 +73,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   package, so any edit reran them all.
 - test: the stamp index keeps every file stamped in a run, not only those
   the post-run re-key stamped again.
+- test (flutter): a guard whose URIs match no script the tester loaded
+  is matched by file (symbolic links resolved) instead of counting as never
+  loaded, so a program naming the file under another spelling (a symlinked
+  path) no longer proves it unexecuted; a script whose file cannot be named
+  leaves such a guard counted as run.
+- test (flutter): a tester's guards are read once every isolate of the
+  suite exited (a timer or callback can still run after its last write);
+  isolates alive 5 s after the suite leave it unproven.
+- test (flutter): a grouped red verdict matches a stock outcome only when
+  their error events agree too (messages compared without the VM's
+  private-name library keys, `_x@830009711`), not only their tests'
+  results.
+- test (flutter): the `pub get` skip digest covers the `pubspec.yaml` and
+  `pubspec_overrides.yaml` of every path dependency, inside the workspace
+  or not.
 
 - analyze (official path): the plugin sidecar. On a workspace whose
   context-root `analysis_options.yaml` configures new-style `plugins:`,

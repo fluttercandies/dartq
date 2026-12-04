@@ -951,6 +951,7 @@ pub fn execute<'a>(plan: &Plan<'a>, cfg: &crate::ExecConfig) -> Result<Outcome, 
         "concurrency": plan.concurrency.max(1),
         "suites": run_rows,
         "sites": sites,
+        "packages": plan.packages,
         "natives": natives,
         "args": args,
     });

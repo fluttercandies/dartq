@@ -253,19 +253,27 @@ fi
 # whose closure holds a drifting read it never runs replays; one that runs
 # a wall-clock read never replays; one that runs a launch read reruns under
 # the stock tool; a red suite whose stock outcome the cold leg recorded is
-# answered by the grouped pass. Its rows must still match the oracle's.
+# answered by the grouped pass; a clock read in a file reached through a
+# symlinked directory, or only from an optimized caller, never replays.
+# The leg runs through a symlink to the fixture (a symlinked checkout).
+# Its rows must still match the oracle's.
 
 verdict() { # <stats-stderr> <suite> — the suite's --stats=verbose verdict
   sed -n "s|^test/$2 → \(.*\)$|\1|p" "$1" | head -n1
 }
 
 if [ "$mode" = flutter ]; then
-  run_leg guards "$DARTQ" test --flutter --machine --stats=verbose
+  links="$(mktemp -d "${TMPDIR:-/tmp}/dartq-testface-link.XXXXXX")" || exit 2
+  linked="$links/checkout"
+  ln -s "$fixture" "$linked" || exit 2
+  (cd "$linked" && "$DARTQ" test --flutter --machine --stats=verbose) \
+    >"$out/guards.out" 2>"$out/guards.err"
+  printf '%s\n' "$?" >"$out/guards.rc"
   leg_rows guards "$out/all-oracle.out" "$out/guards.out"
   [ "$(rc_of "$out/guards.rc")" = "$(rc_of "$out/all-oracle.rc")" ] ||
     rc_fail guards "oracle=$(rc_of "$out/all-oracle.rc") dartq=$(rc_of "$out/guards.rc")"
   for expect in guarded_test.dart=cached clock_test.dart=grouped launch_test.dart=stock \
-    fail_widget_test.dart=grouped; do
+    fail_widget_test.dart=grouped linked_test.dart=grouped inline_test.dart=grouped; do
     suite="${expect%%=*}"
     got="$(verdict "$out/guards.err" "$suite")"
     if [ "$got" != "${expect#*=}" ]; then
@@ -273,6 +281,7 @@ if [ "$mode" = flutter ]; then
       FAILS+=("guards($suite)")
     fi
   done
+  rm -rf "$links"
 fi
 
 # -- verdict -----------------------------------------------------------------
