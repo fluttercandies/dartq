@@ -606,21 +606,20 @@ mod tests {
     }
 
     #[test]
-    fn pub_native_package_without_entry_script_is_a_structured_issue() {
+    fn pub_native_package_without_manifest_is_left_to_the_bootstrap() {
         let workspace = Workspace::new("pub_hollow");
-        let root = workspace.package("hollow");
+        workspace.package("hollow");
         let options = workspace.path().join("analysis_options.yaml");
 
         let report = discover_pub_native(&workspace, &["hollow"], &options);
         assert!(report.plugins.is_empty());
         assert_eq!(report.skipped.len(), 1);
-        // The anchor is the missing entrypoint itself.
-        assert_eq!(report.skipped[0].path, root.join("lib").join("main.dart"));
-        assert!(
-            report.skipped[0]
-                .error
-                .to_string()
-                .contains("lib/main.dart")
+        // No manifest: left `Unresolved` for the bootstrap arm to take over,
+        // anchored at the declaring options file.
+        assert_eq!(report.skipped[0].path, options);
+        assert_eq!(
+            report.skipped[0].error,
+            DiscoveryError::Unresolved("hollow".to_owned())
         );
     }
 
