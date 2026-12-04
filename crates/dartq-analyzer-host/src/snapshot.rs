@@ -1199,6 +1199,23 @@ mod tests {
         let diff = before.diff(&take());
         assert!(diff.rebuild, "a pubspec change rebuilds");
         assert!(diff.inputs && diff.moved.is_empty(), "as an input change");
+
+        // A nested options file appearing or changing is an input change
+        // too: the restart re-decides the plugin posture over it.
+        let before = take();
+        fs::write(app.join("lib/analysis_options.yaml"), "linter: {}\n").expect("write");
+        let added = take();
+        let diff = before.diff(&added);
+        assert!(
+            diff.inputs && diff.moved.is_empty(),
+            "a new nested options file"
+        );
+        fs::write(
+            app.join("lib/analysis_options.yaml"),
+            "plugins:\n  p: '1'\n",
+        )
+        .expect("write");
+        assert!(added.diff(&take()).inputs, "an edited nested options file");
     }
 
     /// The stamp set (#4278): the walk's recorded paths in path order

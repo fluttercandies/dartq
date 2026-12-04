@@ -13,8 +13,8 @@
 //! (either one is a `changeFile` in every driver, which re-analyzes the
 //! file's importers, plus an `addFile` in the driver whose root analyzes
 //! the path), and the first idle past the request's response completes
-//! it (the response precedes the change's own busy status, so a watcher
-//! cycle that ended before it is not the change's analysis).
+//! it ([`Server::update`]: no idle the scheduler decided before the
+//! change registered can follow that response).
 //!
 //! Every Dart file under the analysis roots carries an overlay from the
 //! first roots assignment's answer on ([`Server::protect`]; pushed after
@@ -30,12 +30,20 @@
 //! the daemon's diff cannot see change. A vanished file under the roots
 //! that holds no overlay (its read failed, or it lies past the overlay
 //! budget) is beyond this path: the daemon restarts the server. A server
-//! that runs analyzer plugins itself gets no such overlays: pushed in
-//! bulk, before or after the roots assignment, they end its first
-//! analysis's busy status while its plugins are still analyzing — on a
-//! 22,000-file workspace the status turned idle at 118 s with 7 of the
-//! 116 plugin diagnostics in, where `dart analyze` stays busy to 465 s
-//! and reports all of them. Its deletions restart it.
+//! that runs analyzer plugins itself gets no such overlays and takes no
+//! change in place: every Dart change restarts it. Its status is busy
+//! while the server's own analysis or the plugin isolate's reported
+//! status is (`LegacyAnalysisServer._performOnIdleActions`), and the
+//! plugin isolate reports one flag for all its requests: `PluginServer`
+//! runs requests concurrently, each `analysis.updateContent` or
+//! `analysis.handleWatchEvents` sending `isAnalyzing: true` on entry and
+//! `false` on exit, so the first of two overlapping requests to finish
+//! turns the status idle while the other still analyzes. Overlays pushed
+//! in bulk did exactly that during the first analysis: on a 22,000-file
+//! workspace the status turned idle at 118 s with 7 of the 116 plugin
+//! diagnostics in, where `dart analyze` stays busy to 465 s and reports
+//! all of them. An edit's overlay overlaps the watch event of the same
+//! edit the same way, so no idle marks its plugin analysis complete.
 //! Configuration edits get a fresh server too: `analysis.reanalyze`
 //! rebuilds the contexts asynchronously after its response, and the
 //! server's own file watcher interleaves flushes and analysis cycles of
@@ -659,15 +667,14 @@ impl Server {
                 "analysis.setAnalysisRoots",
                 json!({"included": included, "excluded": []}),
             );
-            (
-                answered,
-                reader.join().expect("the overlay reader panicked"),
-            )
+            (answered, reader.join())
         });
         answered?;
+        let read = read.map_err(|_| Fault::Server("the overlay reader panicked".into()))?;
         let roots_ms = u64::try_from(called.elapsed().as_millis()).unwrap_or(u64::MAX);
-        // The push's response is the settle's baseline: the roots'
-        // analysis and the overlays' changes end at one idle past it.
+        // The push's response is the settle's baseline
+        // ([`Server::update`]): the roots' analysis and the overlays'
+        // changes end at one idle past it.
         if let Some(pushed) = self.protect(read)? {
             mark = pushed;
         }
@@ -682,8 +689,8 @@ impl Server {
 
     /// Overlays the `read` files — Dart files under the included roots
     /// that carry no overlay yet, each read under a stable stat — up to
-    /// [`PROTECT_CAP`] bytes, and returns the status counters as of the
-    /// push's response (`None` when nothing was pushed).
+    /// [`PROTECT_CAP`] bytes, and returns the push's settle baseline
+    /// ([`Server::update`]; `None` when nothing was pushed).
     ///
     /// The push follows `analysis.setAnalysisRoots`, never precedes it:
     /// the overlay file system answers every folder listing and folder
@@ -712,8 +719,32 @@ impl Server {
         if changes.is_empty() {
             return Ok(None);
         }
+        self.update(changes).map(Some)
+    }
+
+    /// `analysis.updateContent` of `changes`; returns the status counters
+    /// as of its response, the settle baseline of the change: the first
+    /// idle past it is the change's analysis complete.
+    ///
+    /// No idle decided before the change registered can follow the
+    /// response. The handler (`AnalysisUpdateContentHandler.handle`) runs
+    /// `changeFile` on every file and writes the response with no `await`
+    /// in between, and from that `changeFile` on the scheduler cannot turn
+    /// idle without applying and analyzing the change
+    /// (`AnalysisDriverScheduler._run` applies pending changes and checks
+    /// for work in one synchronous step). A status the scheduler decided
+    /// earlier reaches the stream through a microtask
+    /// (`StatusSupport` adds to an async `StreamController`), so it could
+    /// trail the response only if the scheduler decided it within the
+    /// handler's own event-loop task, before the handler ran. It cannot:
+    /// the request arrives in a timer task of its own (the server's
+    /// `debounceRequests`), every task starts with no microtask pending
+    /// (the VM drains them after each callback), and inside that task the
+    /// scheduler resumes only when something completes what it waits on —
+    /// its `_hasWork` monitor, which this handler's own `changeFile`
+    /// notifies, or a `_pumpEventQueue` timer, which is a task of its own.
+    fn update(&mut self, changes: serde_json::Map<String, Value>) -> Result<Mark, Fault> {
         self.call("analysis.updateContent", json!({ "files": changes }))
-            .map(Some)
     }
 
     /// The overlays [`Server::protect`] pushed whose bytes the freshness
@@ -729,12 +760,19 @@ impl Server {
         stale_overlays(std::mem::take(&mut self.unverified), baseline)
     }
 
-    /// Whether [`Server::changed`] can take `overlays` in place: every
-    /// vanished file under the included roots carries an overlay (see the
-    /// module docs).
+    /// Whether [`Server::changed`] can take `overlays` in place: the
+    /// server runs no analyzer plugins itself, and every vanished file
+    /// under the included roots carries an overlay (see the module docs).
     #[must_use]
     pub fn absorbs(&self, overlays: &[(PathBuf, Option<String>)]) -> bool {
-        absorbable(overlays, &self.overlaid, &self.included)
+        absorbable(overlays, self.protecting, &self.overlaid, &self.included)
+    }
+
+    /// Whether the server runs analyzer plugins itself: its first roots
+    /// assignment took no [`Server::protect`] posture.
+    #[must_use]
+    pub(crate) fn runs_plugins(&self) -> bool {
+        !self.protecting
     }
 
     /// Whether the server's own file watcher covers `path`.
@@ -797,11 +835,10 @@ impl Server {
                 }
             }
         }
-        // The server answers an `updateContent` before its scheduler
-        // turns busy on the change, so the baseline is the stream as of
-        // the response: a cycle its file watcher started and ended
-        // before that point is not this change's analysis.
-        let mark = self.call("analysis.updateContent", json!({"files": changes}))?;
+        // The response is the baseline ([`Server::update`]): a cycle the
+        // server's file watcher started and ended before the change
+        // registered is not this change's analysis.
+        let mark = self.update(changes)?;
         self.settle(mark, &mut brake)
     }
 
@@ -1080,15 +1117,22 @@ fn watched(included: &[PathBuf], path: &Path) -> bool {
     included.iter().any(|root| path.starts_with(root))
 }
 
-/// [`Server::absorbs`] over the server's overlay set and included roots.
+/// [`Server::absorbs`] over the server's posture, overlay set and
+/// included roots.
 fn absorbable(
     overlays: &[(PathBuf, Option<String>)],
+    protecting: bool,
     overlaid: &FxHashSet<PathBuf>,
     included: &[PathBuf],
 ) -> bool {
-    overlays.iter().all(|(path, content)| {
-        content.is_some() || overlaid.contains(path) || !watched(included, path) || path.exists()
-    })
+    overlays.is_empty()
+        || (protecting
+            && overlays.iter().all(|(path, content)| {
+                content.is_some()
+                    || overlaid.contains(path)
+                    || !watched(included, path)
+                    || path.exists()
+            }))
 }
 
 /// [`Server::verify_overlays`] over `unverified`.
@@ -2265,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_file_is_taken_in_place_only_under_an_overlay_or_off_the_watch() {
+    fn a_change_is_taken_in_place_only_without_plugins_and_under_an_overlay_or_off_the_watch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("pkg");
         let outside = dir.path().join("other/lib/o.dart");
@@ -2274,8 +2318,9 @@ mod tests {
         std::fs::write(lib.join("kept.dart"), "var kept;\n").expect("kept");
         let included = vec![root.clone()];
         let overlaid: FxHashSet<PathBuf> = [lib.join("a.dart")].into_iter().collect();
-        let take =
-            |overlays: &[(PathBuf, Option<String>)]| absorbable(overlays, &overlaid, &included);
+        let take = |overlays: &[(PathBuf, Option<String>)]| {
+            absorbable(overlays, true, &overlaid, &included)
+        };
         assert!(
             take(&[(lib.join("a.dart"), None)]),
             "an overlaid vanished file"
@@ -2293,6 +2338,11 @@ mod tests {
             take(&[(lib.join("kept.dart"), None)]),
             "an unreadable file that still exists"
         );
+        // A server that runs analyzer plugins itself takes no change in
+        // place, not even an edit; nothing to take is always taken.
+        let edit = [(lib.join("kept.dart"), Some("var k;".into()))];
+        assert!(!absorbable(&edit, false, &overlaid, &included));
+        assert!(absorbable(&[], false, &overlaid, &included));
     }
 
     #[test]

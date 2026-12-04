@@ -19,8 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   what `dart analyze` does, while the main server reads the root
   through its overlay. The member's own options diagnostics do not
   move: `plugins_in_inner_options` only reads a primary source's own
-  map, and the included root validates as a non-primary source. A
-  nested file under a package outside the workspace still refuses. On
+  map, and the included root validates as a non-primary source. The
+  inheritance is admitted only inside one workspace: the root options
+  file's directory holds the workspace root pubspec (a `workspace:`
+  list of plain paths, no `resolution:` of its own), and every pubspec
+  between the nested file and the root is a member that list names,
+  declaring `resolution: workspace`. Any other nested file that
+  includes the root refuses, and so does an options candidate that
+  exists as no file. On
   a large Flutter monorepo (22,859 files, four members whose options include the root's)
   the sidecar used to refuse this shape; a whole-workspace cold
   `dartq analyze` now reports the same 116 diagnostics as `dart analyze`.
@@ -43,14 +49,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one-shot direct drive none at all. Bulk overlays ended its first
   analysis's busy status while the plugins were still analyzing: on
   a large Flutter monorepo, the server reported idle at 118 s with 7 of the 116 plugin
-  diagnostics, where `dart analyze` stays busy to 465 s. Such a
-  server's deletions restart it.
+  diagnostics, where `dart analyze` stays busy to 465 s. Such a server
+  takes no change in place either: every Dart edit, addition or
+  deletion restarts it, and so does a pooled roots change. Its status
+  is the server's own analysis or the plugin isolate's single reported
+  flag, and `PluginServer` runs requests concurrently, each
+  `analysis.updateContent` or `analysis.handleWatchEvents` setting the
+  flag on entry and clearing it on exit; an edit's overlay overlaps the
+  watch event of the same edit, so the first of the two to finish turns
+  the status idle while the other is still analyzing. On a large Flutter monorepo an edit
+  in this mode costs a fresh server's first analysis (about 4 minutes
+  over warm caches) instead of 15 s; the sidecar mode is unaffected.
+- analyze (official): the start overlay reader thread panicking is a
+  server fault for this ask (one restart, then the per-run fallback),
+  not a daemon crash.
 - analyze (plugin sidecar): the host's first analysis may take up to
   an hour, the main server's own bound, instead of 10 minutes. A host
   without a byte store or result cache yet (a new plugin source key or
   resolution) needs over 10 minutes on a large Flutter monorepo beside the main server's
   first analysis, and the timeout added the main server's plugin run
-  on top.
+  on top. The cost: a host that hangs without exiting holds the ask up
+  to an hour before the main server restarts with its own plugins (a
+  host that exits or errors fails at once). The wait is this daemon's
+  alone: other worktrees' daemons only meet it at the machine-wide
+  memory gate, where this daemon's slot stays held as for any analysis
+  in flight, and the host's build lock is not held while it analyzes.
 
 ## [0.1.31] - 2026-12-04
 

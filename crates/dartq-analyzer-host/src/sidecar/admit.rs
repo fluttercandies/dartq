@@ -81,9 +81,12 @@ pub(crate) enum Source {
 /// `Err(reason)` when plugins exist in a shape the sidecar does not
 /// serve.
 pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
-    let mut found = roots.iter().map(|root| nearest_options(root));
-    let first = found.next().flatten();
-    if found.any(|other| other != first) {
+    let found = roots
+        .iter()
+        .map(|root| nearest_options(root))
+        .collect::<Result<Vec<_>, _>>()?;
+    let first = found.first().cloned().flatten();
+    if found.iter().any(|other| *other != first) {
         return Err("the analysis roots sit under different options files".into());
     }
     let Some(options) = first else {
@@ -142,27 +145,45 @@ pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
 /// Whether no options file the analysis of `roots` reads configures
 /// plugins of either kind: the nearest one above each root and every
 /// nested one under them, include chains followed. A file that cannot be
-/// read or parsed counts as configuring them.
+/// read or parsed, or a candidate path that is no file, counts as
+/// configuring them.
 pub(crate) fn plugin_free(roots: &[PathBuf]) -> bool {
     let clean = |file: &PathBuf| {
         let config = package_config(file);
         chain_clean(file, &mut Vec::new(), 0, config.as_deref(), false).is_ok()
     };
-    let nearest: Vec<PathBuf> = roots
+    let Ok(nearest) = roots
         .iter()
-        .filter_map(|root| nearest_options(root))
-        .collect();
-    nearest.iter().all(clean) && nested_options(roots).iter().all(clean)
+        .map(|root| nearest_options(root))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return false;
+    };
+    nearest.iter().flatten().all(clean) && nested_options(roots).iter().all(clean)
 }
 
 /// The nearest options file at or above `root` — the context root's
-/// options file the analyzer's locator finds.
-fn nearest_options(root: &Path) -> Option<PathBuf> {
-    let start = if root.is_dir() { root } else { root.parent()? };
-    start
-        .ancestors()
-        .map(|dir| dir.join(OPTIONS))
-        .find(|candidate| candidate.is_file())
+/// options file the analyzer's locator finds. A candidate that exists as
+/// something other than a file, or whose stat fails for another reason
+/// than its absence, is an `Err`: what the analyzer makes of it is not
+/// proven.
+fn nearest_options(root: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(start) = (if root.is_dir() {
+        Some(root)
+    } else {
+        root.parent()
+    }) else {
+        return Ok(None);
+    };
+    for candidate in start.ancestors().map(|dir| dir.join(OPTIONS)) {
+        match std::fs::metadata(&candidate) {
+            Ok(meta) if meta.is_file() => return Ok(Some(candidate)),
+            Ok(_) => return Err(format!("{} is not a file", candidate.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+        }
+    }
+    Ok(None)
 }
 
 fn parse(text: &str, path: &Path) -> Result<Mapping, String> {
@@ -293,33 +314,70 @@ fn chain_clean(
 }
 
 /// Whether `nested` belongs to the analysis context of the root options
-/// file `options`: it sits under that file's directory and every
-/// `pubspec.yaml` from its own directory up to (not including) the root's
-/// is a pub workspace member (`resolution: workspace`) — one workspace,
-/// one context, whose plugins the analyzer composes from the root
-/// options file alone (`AnalysisDriver.pluginsOptions`). A package of its
-/// own in between is another context; its inheritance is not admitted.
+/// file `options` — one pub workspace, one context, whose plugins the
+/// analyzer composes from the root options file alone
+/// (`AnalysisDriver.pluginsOptions`). The root's directory holds the
+/// workspace root (a pubspec with a `workspace:` list and no
+/// `resolution:`), and every `pubspec.yaml` from `nested`'s directory up
+/// to (not including) the root's belongs to a member that list names and
+/// declares `resolution: workspace`; a directory with no pubspec in
+/// between belongs to the root package. Anything else — another package
+/// in between, a member the list does not name, a list entry that is a
+/// glob — is not proven one context; its inheritance is not admitted.
 fn same_context(nested: &Path, options: &Path) -> bool {
     let root = options.parent().expect("a file has a parent");
+    let Some(members) = workspace_members(root) else {
+        return false;
+    };
     let Some(dir) = nested.parent() else {
         return false;
     };
-    if !dir.starts_with(root) {
-        return false;
-    }
-    dir.ancestors()
-        .take_while(|ancestor| *ancestor != root)
-        .map(|ancestor| ancestor.join("pubspec.yaml"))
-        .filter(|pubspec| pubspec.is_file())
-        .all(|pubspec| workspace_member(&pubspec))
+    dir.starts_with(root)
+        && dir
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .all(|ancestor| {
+                let pubspec = ancestor.join("pubspec.yaml");
+                match std::fs::metadata(&pubspec) {
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                    Ok(_) => {
+                        members.contains(ancestor)
+                            && pubspec_map(&pubspec).is_some_and(|map| {
+                                map.get("resolution").and_then(Value::as_str) == Some("workspace")
+                            })
+                    }
+                }
+            })
 }
 
-/// Whether a pubspec declares `resolution: workspace`.
-fn workspace_member(pubspec: &Path) -> bool {
-    std::fs::read_to_string(pubspec)
-        .ok()
-        .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
-        .is_some_and(|map| map.get("resolution").and_then(Value::as_str) == Some("workspace"))
+/// The member directories the workspace root pubspec in `root` lists,
+/// normalized; `None` when `root` holds no workspace root (no pubspec, no
+/// `workspace:` list, a `resolution:` of its own) or a list entry is not
+/// a plain relative path.
+fn workspace_members(root: &Path) -> Option<FxHashSet<PathBuf>> {
+    let map = pubspec_map(&root.join("pubspec.yaml"))?;
+    if map.contains_key("resolution") {
+        return None;
+    }
+    map.get("workspace")?
+        .as_sequence()?
+        .iter()
+        .map(|entry| {
+            let entry = entry.as_str()?;
+            let plain = !entry.is_empty()
+                && !entry.contains(['*', '?', '[', '{'])
+                && Path::new(entry).is_relative();
+            plain.then(|| normalize(&root.join(entry)))
+        })
+        .collect()
+}
+
+fn pubspec_map(pubspec: &Path) -> Option<Mapping> {
+    let text = std::fs::read_to_string(pubspec).ok()?;
+    match serde_yaml::from_str::<Value>(&text).ok()? {
+        Value::Mapping(map) => Some(map),
+        _ => None,
+    }
 }
 
 /// The files `map`'s `include:` names (a string or a list), resolved
@@ -502,6 +560,10 @@ mod tests {
     }
 
     const PLUGINS: &str = "plugins:\n  local:\n    path: tools/lints\n    diagnostics:\n      r: error\n  hosted: ^1.0.0\n  pinned:\n    version: 2.0.0\n";
+    const WORKSPACE_A: &str = "name: ws\nworkspace:\n  - packages/a\n";
+    const MEMBER: &str = "name: m\nresolution: workspace\n";
+    const INCLUDE_ROOT_1: &str = "include: ../analysis_options.yaml\n";
+    const INCLUDE_ROOT_2: &str = "include: ../../analysis_options.yaml\n";
 
     /// The admitted shape: every accepted value form, a relative path
     /// resolved against the options file, the overlay equal to the
@@ -670,12 +732,23 @@ mod tests {
                 "nested inherits and adds plugins",
                 vec![
                     ("analysis_options.yaml", PLUGINS.into()),
+                    ("pubspec.yaml", "name: ws\nworkspace:\n  - pkg\n".into()),
+                    ("pkg/pubspec.yaml", MEMBER.into()),
                     (
                         "pkg/analysis_options.yaml",
                         "include: ../analysis_options.yaml\nplugins:\n  b: '1'\n".into(),
                     ),
                 ],
                 vec![""],
+            ),
+            (
+                "nearest options is a directory",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pkg/analysis_options.yaml/x", String::new()),
+                    ("pkg/lib/a.dart", String::new()),
+                ],
+                vec!["pkg"],
             ),
             (
                 "nested legacy",
@@ -704,6 +777,83 @@ mod tests {
                     ("a/x.dart", String::new()),
                 ],
                 vec!["a", "b"],
+            ),
+            (
+                "unlisted member includes root",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pubspec.yaml", WORKSPACE_A.into()),
+                    ("packages/b/pubspec.yaml", MEMBER.into()),
+                    ("packages/b/analysis_options.yaml", INCLUDE_ROOT_2.into()),
+                ],
+                vec![""],
+            ),
+            (
+                "listed package that is no member includes root",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pubspec.yaml", WORKSPACE_A.into()),
+                    ("packages/a/pubspec.yaml", "name: a\n".into()),
+                    ("packages/a/analysis_options.yaml", INCLUDE_ROOT_2.into()),
+                ],
+                vec![""],
+            ),
+            (
+                "unlisted package inside a member includes root",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pubspec.yaml", WORKSPACE_A.into()),
+                    ("packages/a/pubspec.yaml", MEMBER.into()),
+                    ("packages/a/example/pubspec.yaml", MEMBER.into()),
+                    (
+                        "packages/a/example/analysis_options.yaml",
+                        "include: ../../../analysis_options.yaml\n".into(),
+                    ),
+                ],
+                vec![""],
+            ),
+            (
+                "root is no workspace",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("pubspec.yaml", "name: ws\n".into()),
+                    ("tool/analysis_options.yaml", INCLUDE_ROOT_1.into()),
+                ],
+                vec![""],
+            ),
+            (
+                "root without a pubspec",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    ("tool/analysis_options.yaml", INCLUDE_ROOT_1.into()),
+                ],
+                vec![""],
+            ),
+            (
+                "root is itself a member",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    (
+                        "pubspec.yaml",
+                        format!("resolution: workspace\n{WORKSPACE_A}"),
+                    ),
+                    ("packages/a/pubspec.yaml", MEMBER.into()),
+                    ("packages/a/analysis_options.yaml", INCLUDE_ROOT_2.into()),
+                ],
+                vec![""],
+            ),
+            (
+                "glob workspace entry",
+                vec![
+                    ("analysis_options.yaml", PLUGINS.into()),
+                    (
+                        "pubspec.yaml",
+                        "name: ws\nworkspace:\n  - packages/*\n".into(),
+                    ),
+                    ("packages/a/pubspec.yaml", MEMBER.into()),
+                    ("packages/a/analysis_options.yaml", INCLUDE_ROOT_2.into()),
+                ],
+                vec![""],
             ),
             (
                 "anchor",
@@ -755,10 +905,13 @@ mod tests {
         assert!(admit(&[root.join("ws")]).is_err());
     }
 
-    /// The pub-workspace shape: member packages whose options include the
-    /// root options file (directly or through a clean file) inherit its
-    /// plugins and admit — the plan is the root's alone. A nested file
-    /// whose relative include names nothing is clean too.
+    /// The pub-workspace shape: member packages the root pubspec lists
+    /// (spelled with `./` or a trailing slash, or nested in another
+    /// member), whose options include the root options file directly or
+    /// through a clean file, inherit its plugins and admit — the plan is
+    /// the root's alone. So does a pubspec-less directory of the root
+    /// package, and a nested file whose relative include names nothing is
+    /// clean too.
     #[test]
     fn workspace_members_inheriting_the_root_admit() {
         let (_dir, root) = tree(&[
@@ -766,16 +919,18 @@ mod tests {
                 "analysis_options.yaml",
                 &format!("{PLUGINS}linter:\n  rules: [a]\n"),
             ),
-            ("pubspec.yaml", "name: ws\nworkspace:\n  - packages/a\n"),
             (
-                "packages/a/pubspec.yaml",
-                "name: a\nresolution: workspace\n",
+                "pubspec.yaml",
+                "name: ws\nworkspace:\n  - ./packages/a/\n  - packages/a/example\n",
             ),
-            (
-                "packages/a/analysis_options.yaml",
-                "include: ../../analysis_options.yaml\n",
-            ),
+            ("packages/a/pubspec.yaml", MEMBER),
+            ("packages/a/analysis_options.yaml", INCLUDE_ROOT_2),
             ("packages/a/lib/a.dart", ""),
+            ("packages/a/example/pubspec.yaml", MEMBER),
+            (
+                "packages/a/example/analysis_options.yaml",
+                "include: ../../../analysis_options.yaml\n",
+            ),
             (
                 "tool/analysis_options.yaml",
                 "include: [mid.yaml, missing.yaml]\n",
@@ -791,6 +946,16 @@ mod tests {
         // context's and refuses.
         std::fs::write(root.join("packages/a/pubspec.yaml"), "name: a\n").expect("write");
         assert!(admit(std::slice::from_ref(&root)).is_err());
+    }
+
+    /// The nearest options candidate that exists as no file is unproven:
+    /// the admission refuses and the tree is not plugin-free.
+    #[test]
+    fn an_options_path_that_is_no_file_is_unproven() {
+        let (_dir, root) = tree(&[("analysis_options.yaml/keep", ""), ("lib/a.dart", "")]);
+        assert!(admit(std::slice::from_ref(&root)).is_err());
+        assert!(!plugin_free(std::slice::from_ref(&root)));
+        assert!(!plugin_free(&[root.join("lib")]));
     }
 
     /// Plugins anywhere the analysis reads options — the nearest file

@@ -10,8 +10,11 @@
 # plugin's own source changed (the host rebuilds under its new key) —
 # and the switch's off arm reports it too, through the main server's own
 # plugin — and over a pub workspace whose member package's options
-# include the root options file (inheriting its plugins), cold, after a
-# member edit and after a member file is added. The host's per-library
+# include the root options file (inheriting its plugins, one of them
+# through a file of its own; the root's own options diagnostics reaching
+# them), cold, after a member edit and after a member file is added, then
+# with a member configuring plugins of its own (refused: the main
+# server's plugins, an edit restarting it) and back. The host's per-library
 # result cache serves a dead daemon's successor, and drops what a
 # dependency's API change, an input file the plugin read (live host and
 # dead daemon alike) or a plugin whose code reads the clock invalidates.
@@ -90,7 +93,7 @@ sidecar_same() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, member plugins refused, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -456,12 +459,24 @@ environment:
   sdk: ^3.12.0
 workspace:
   - packages/inner
+  - packages/multi
 '
+  # The root options file carries diagnostics of its own (an unknown
+  # lint, an unknown error code) and plugin diagnostics entries the
+  # analyzer does not validate: the main server reads it through the
+  # blanked overlay, every member includes it.
   wf "$members/analysis_options.yaml" 'plugins:
   probe_lints:
     path: ../sidecar/tools/probe_lints
     diagnostics:
       no_foo: warning
+      no_such_rule: error
+linter:
+  rules:
+    - not_a_real_rule
+analyzer:
+  errors:
+    bogus_code: ignore
 '
   wf "$members/lib/a.dart" 'var foo = 1;
 '
@@ -474,6 +489,25 @@ environment:
 '
   wf "$members/packages/inner/lib/i.dart" 'var fooInner = 1;
 int unused() => missing;
+'
+  # A member that reaches the root through a file of its own, each level
+  # adding options (and diagnostics) of its own.
+  wf "$members/packages/multi/pubspec.yaml" 'name: multi
+resolution: workspace
+environment:
+  sdk: ^3.12.0
+'
+  wf "$members/packages/multi/analysis_options.yaml" 'include: mid.yaml
+linter:
+  rules:
+    - also_not_a_rule
+'
+  wf "$members/packages/multi/mid.yaml" 'include: ../../analysis_options.yaml
+analyzer:
+  errors:
+    another_bogus: error
+'
+  wf "$members/packages/multi/lib/m.dart" 'var fooMulti = 1;
 '
   if ( cd "$members" && "$dart" pub get --offline ) >"$EVIDENCE/sc-members-pubget.log" 2>&1; then
     oracle_members() { ( cd "$members" && "$dart" analyze --format=json . ) >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"; }
@@ -498,6 +532,43 @@ var fooEdited = 2;
     oracle_members sc-oracle-members-add
     dq_members sc-members-add
     sidecar_same sc-oracle-members-add sc-members-add "inherited plugins after a member file add: the same set"
+    assert_contains "$(grep -o '"code":"no_foo"[^}]*packages/multi/lib/m.dart' "$EVIDENCE/sc-members-add.out")" \
+      "packages/multi/lib/m.dart" "the plugin inherited through two includes reports"
+    assert_contains "$(cat "$EVIDENCE/sc-members-add.out")" "included_file_warning" \
+      "the root options file's own diagnostics reach the members"
+    # A member that includes the root and configures plugins of its own:
+    # unproven, so the main server runs the plugins, and every Dart edit
+    # under it restarts that server.
+    wf "$members/packages/inner/analysis_options.yaml" 'include: ../../analysis_options.yaml
+plugins:
+  probe_lints:
+    path: ../../../sidecar/tools/probe_lints
+    diagnostics:
+      no_foo: error
+'
+    oracle_members sc-oracle-members-own
+    dq_members sc-members-own
+    assert_contains "$(err_of sc-members-own)" "plugin sidecar off" "a member's own plugins refuse the sidecar"
+    sidecar_same sc-oracle-members-own sc-members-own "a member's own plugins: the same set as dart analyze"
+    local restarts
+    restarts="$(sidecar_rebuilds)"
+    wf "$members/packages/inner/lib/j.dart" 'var fooAdded = 3;
+var fooAgain = 4;
+'
+    oracle_members sc-oracle-members-own-edit
+    dq_members sc-members-own-edit
+    sidecar_same sc-oracle-members-own-edit sc-members-own-edit "an edit under the main server's plugins: the same set"
+    if [ "$(sidecar_rebuilds)" -gt "$restarts" ]; then
+      ok "an edit under the main server's plugins restarts it"
+    else
+      bad "an edit under the main server's plugins restarts it" "no rebuild restart logged"
+    fi
+    wf "$members/packages/inner/analysis_options.yaml" 'include: ../../analysis_options.yaml
+'
+    oracle_members sc-oracle-members-back
+    dq_members sc-members-back
+    assert_contains "$(err_of sc-members-back)" "plugin sidecar on" "the member's plugins gone, the sidecar is back"
+    sidecar_same sc-oracle-members-back sc-members-back "the sidecar back: the same set as dart analyze"
   else
     bad "the member workspace resolves offline" "see sc-members-pubget.log"
   fi

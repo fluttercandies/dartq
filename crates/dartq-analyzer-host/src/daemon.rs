@@ -801,6 +801,16 @@ impl Host {
         let changed = !joining.is_empty() || !evicted.is_empty();
         if changed {
             let roots: Vec<PathBuf> = self.roots();
+            // A server that runs analyzer plugins over the new set
+            // restarts over it instead: no status it reports marks a
+            // re-analysis' plugin run complete (see `crate::server`).
+            let restart = self.server.as_ref().is_some_and(|server| {
+                server.runs_plugins()
+                    || (!joining.is_empty() && !crate::sidecar::admit::plugin_free(&roots))
+            });
+            if restart {
+                self.stop(Stop::Rebuild);
+            }
             // The served set changed: the server re-analyzes over it and
             // the snapshot rebases — a joined worktree's files are new
             // inputs, an evicted one's gone.
@@ -1258,9 +1268,10 @@ impl Host {
         self.note_degradation(client);
         // The live server's share of this ask: the edited files, the Dart
         // files that appeared or vanished, and any start overlay the
-        // baseline does not vouch for — one overlay push. Only an
-        // analyzer input, or a vanished file the server cannot take in
-        // place, still restarts it.
+        // baseline does not vouch for — one overlay push. An analyzer
+        // input, a vanished file the server cannot take in place, or any
+        // Dart change to a server that runs analyzer plugins itself
+        // ([`Server::absorbs`]) still restarts it.
         let mut moved = diff.moved.clone();
         moved.sort();
         moved.dedup();
@@ -1275,11 +1286,11 @@ impl Host {
             _ => (Vec::new(), Vec::new()),
         };
         let rebuild = diff.inputs
-            || (!moved.is_empty()
+            || ((!edits.is_empty() || !moved.is_empty())
                 && !self
                     .server
                     .as_ref()
-                    .is_some_and(|server| server.absorbs(&moves)));
+                    .is_some_and(|server| server.absorbs(&edits) && server.absorbs(&moves)));
         if rebuild {
             self.stop(Stop::Rebuild);
         } else if self.server.is_some() {
