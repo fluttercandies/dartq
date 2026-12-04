@@ -1246,6 +1246,11 @@ mod tests {
             .find(|(path, ..)| path == &a)
             .map(|(_, size, mtime, ..)| (*size, *mtime))
             .expect("a.dart stamped");
+        // A hard link outside the scanned tree keeps the old inode alive,
+        // so the recreate cannot reuse its number (Linux reuses freed inode
+        // numbers at once; macOS did so by luck).
+        let pin = base.join("a.dart.pin");
+        fs::hard_link(&a, &pin).expect("pin old inode");
         std::thread::sleep(std::time::Duration::from_millis(10));
         fs::remove_file(&a).expect("rm");
         fs::write(&a, "var a;").expect("recreate");
