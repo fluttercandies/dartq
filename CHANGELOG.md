@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- flutter (build cache): `flutter run`'s kernel cache replays. A session
+  that ingests its hash dirs takes along the seed dill flutter copies
+  into the build dir after the session's first compile
+  (`<buildDir>/<md5>.cache.dill.track.dill`), and a later hit places it
+  fill-only-missing — URI-rewritten across trees, like a payload dill —
+  so in a fresh checkout or a wiped build dir the resident compiler
+  initializes from it instead of compiling the app from scratch;
+  `frontend_server` recompiles every library whose source differs from
+  the seed. On a large Flutter monorepo (Flutter 3.44.9, a 449 MB track dill) the resident
+  compile takes 7.5 s instead of 56.9 s, and `flutter run -d
+  flutter-tester` in a wiped tree is ready in 121.9 s instead of 222.5 s
+  (the tester bundle's own kernel compile, forced on every run, is the
+  rest). The seed never ingests on its own: a session ended by a signal,
+  or one whose platform build touched no hash dir, stores nothing.
 - analyze (plugin sidecar): a per-library plugin result cache in the
   host's byte store. A library's plugin diagnostics are reused when its
   key (the library's and its parts' content, the options signature and

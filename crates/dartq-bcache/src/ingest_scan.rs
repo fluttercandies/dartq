@@ -790,6 +790,82 @@ pub fn scan_test_cache(
     let mut scanned = Vec::new();
     let mut skipped = ScanSkips::default();
     collect_files(cache_dir, &mut scanned, &mut skipped)?;
+    scan_kernel_cache(scanned, skipped, None, anchors, prior, placed, blob_exists)
+}
+
+/// Scans the `flutter run` kernel cache for ingest: the `*.cache.dill*`
+/// files directly in `build_dir` this run wrote (mtime at or after
+/// `since`) — `flutter_tools` copies the resident compiler's first
+/// output to `<buildDir>/<md5>.cache.dill[.track.dill]`, one name per
+/// define/front-end-option config. The build dir is not walked: it
+/// also holds the platform builds' trees, and a cache file this run
+/// did not write belongs to another config, so to another key. Each
+/// file is vouched like [`scan_test_cache`]'s and classified like a
+/// payload dill (see [`scan_kernel_cache`]).
+///
+/// `None` when the dir is missing or this run wrote no kernel cache —
+/// a session that failed before its first compile finished, or one
+/// that initialized from an explicit `--initialize-from-dill`.
+///
+/// # Errors
+///
+/// [`BcacheError::Io`] when reading or hashing fails.
+pub fn scan_run_cache(
+    build_dir: &Path,
+    since: SystemTime,
+    anchors: &PathAnchors,
+    prior: Option<&DirRecord>,
+    placed: Option<&[PlacedFile]>,
+    blob_exists: &(dyn Fn(&BlobId) -> bool + Sync),
+) -> Result<Option<DirScan>> {
+    let entries = match fs::read_dir(build_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut scanned = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_kernel_cache(Path::new(&name)) || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let metadata = entry.metadata()?;
+        if metadata.modified()? >= since {
+            scanned.push(scanned_file(name, entry.path(), &metadata));
+        }
+    }
+    scan_kernel_cache(
+        scanned,
+        ScanSkips::default(),
+        Some(&worktree_root_uri(anchors)),
+        anchors,
+        prior,
+        placed,
+        blob_exists,
+    )
+}
+
+/// The shared body of the kernel-cache scans: keeps the
+/// `*.cache.dill*` files of `scanned`, re-references the ones a placed
+/// or prior identity proves, and hashes and classifies the rest.
+/// `root_uri` picks the classification: `None` is the test face's
+/// foreign veto (see [`scan_test_cache`]); `Some(needle)` the payload
+/// face's rule (see [`scan_entry_files`]) — a whole-program dill's
+/// constant pool carries synthetic `file://` literals, so it rewrites
+/// whenever the worktree-root URI occurs. `None` when no kernel-cache
+/// file is left.
+fn scan_kernel_cache(
+    mut scanned: Vec<ScannedFile>,
+    skipped: ScanSkips,
+    root_uri: Option<&[u8]>,
+    anchors: &PathAnchors,
+    prior: Option<&DirRecord>,
+    placed: Option<&[PlacedFile]>,
+    blob_exists: &(dyn Fn(&BlobId) -> bool + Sync),
+) -> Result<Option<DirScan>> {
     scanned.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
     let mut outcomes = Vec::new();
     for file in scanned {
@@ -802,12 +878,12 @@ pub fn scan_test_cache(
         }
         let recorded = recorded_placement(placed, &file);
         let expected = expected_bytes(recorded, false, blob_exists);
-        let (blob, _, foreign) = digest(
+        let (blob, mentions, foreign) = digest(
             &file.absolute,
             file.size,
             Some(&mut ByteScan::DillUris {
                 foreign: ForeignUriScan::new(anchors),
-                root_uri: None,
+                root_uri: root_uri.map(memmem::Finder::new),
             }),
             expected,
         )?;
@@ -815,20 +891,34 @@ pub fn scan_test_cache(
             outcomes.push(Scanned::vouched(&file, vouched));
             continue;
         }
-        // The dill face encodes its classification in the kind alone:
-        // a foreign dill is a verbatim clone everywhere, never a
-        // dir-refusing foreign_paths record.
-        let rewrite = if foreign {
-            RewriteKind::None
-        } else {
+        // The dill face encodes its classification in the kind alone,
+        // never a dir-refusing foreign_paths record: a test dill with a
+        // foreign URI, or a whole-program dill without the worktree-root
+        // URI, is a verbatim clone everywhere.
+        let rewritable = match root_uri {
+            None => !foreign,
+            Some(_) => mentions,
+        };
+        let rewrite = if rewritable {
             RewriteKind::DillUris
+        } else {
+            RewriteKind::None
         };
         outcomes.push(Scanned::hashed(file, blob, rewrite, false, None));
     }
     Ok((!outcomes.is_empty()).then(|| collect_scan(outcomes, skipped)))
 }
 
-/// Whether a file name is one the test kernel cache claims: it contains
+/// The URI prefix a kernel dill embeds for sources under the ingest
+/// worktree root.
+fn worktree_root_uri(anchors: &PathAnchors) -> Vec<u8> {
+    let mut needle = b"file://".to_vec();
+    needle.extend_from_slice(anchors.worktree_root.as_os_str().as_encoded_bytes());
+    needle.push(b'/');
+    needle
+}
+
+/// Whether a file name is one the kernel caches claim: it contains
 /// the `.cache.dill` marker (covers `<md5>.cache.dill` and its
 /// `.track.dill` variant).
 fn is_kernel_cache(path: &Path) -> bool {
@@ -952,12 +1042,7 @@ pub fn scan_entry_files(
     needle_bytes.extend(escaped);
     // The payload face's worktree-rootedness needle: the URI prefix a
     // kernel dill embeds for sources under the ingest root.
-    let root_uri = {
-        let mut needle = b"file://".to_vec();
-        needle.extend_from_slice(anchors.worktree_root.as_os_str().as_encoded_bytes());
-        needle.push(b'/');
-        needle
-    };
+    let root_uri = worktree_root_uri(anchors);
     let mut skipped = ScanSkips::default();
     let mut scanned = Vec::new();
     collect_files(hash_dir, &mut scanned, &mut skipped)?;
@@ -1164,21 +1249,26 @@ fn collect_files(
                 pending.push((absolute, format!("{prefix}{name}/")));
             } else if kind.is_file() {
                 let metadata = entry.metadata()?;
-                files.push(ScannedFile {
-                    bookkeeping: is_bookkeeping(&name),
-                    payload_dill: is_payload_dill(&name),
-                    relative: format!("{prefix}{name}"),
-                    absolute,
-                    size: metadata.len(),
-                    executable: is_executable(&metadata),
-                    stamp: stamp_of(&metadata),
-                });
+                files.push(scanned_file(format!("{prefix}{name}"), absolute, &metadata));
             } else {
                 skips.non_regular += 1;
             }
         }
     }
     Ok(())
+}
+
+fn scanned_file(relative: String, absolute: PathBuf, metadata: &Metadata) -> ScannedFile {
+    let name = relative.rsplit('/').next().unwrap_or(&relative);
+    ScannedFile {
+        bookkeeping: is_bookkeeping(name),
+        payload_dill: is_payload_dill(name),
+        size: metadata.len(),
+        executable: is_executable(metadata),
+        stamp: stamp_of(metadata),
+        relative,
+        absolute,
+    }
 }
 
 fn is_bookkeeping(name: &str) -> bool {
@@ -1537,6 +1627,72 @@ mod tests {
                 .expect("scan")
                 .is_none(),
             "no dill means no ingest"
+        );
+    }
+
+    /// The run-cache scan: only the `*.cache.dill*` files directly in
+    /// the build dir that the run wrote — never the build dir's subtrees
+    /// (the test face's `test_cache`, the platform builds), never another
+    /// config's cache file the run left alone.
+    #[test]
+    fn scan_run_cache_takes_touched_top_level_dills_only() {
+        let project = tempfile::tempdir().expect("tempdir");
+        let root = project.path();
+        let build = root.join("build");
+        assert!(
+            scan_run_cache(&build, at(0), &anchors_for(root), None, None, &|_| true)
+                .expect("scan")
+                .is_none(),
+            "a missing build dir ingests nothing"
+        );
+
+        let fresh = build.join("ab.cache.dill.track.dill");
+        let other_config = build.join("cd.cache.dill.track.dill");
+        let nested = build.join("test_cache").join("build").join("ef.cache.dill");
+        let platform = build.join("app").join("outputs").join("app-debug.apk");
+        // A whole-program dill: this tree's URIs beside a synthetic
+        // `file://` literal from some package's constants — no veto.
+        let fresh_bytes = format!(
+            "file://{}/lib/main.dart file:///path/to/foo",
+            root.display()
+        );
+        write(&fresh, fresh_bytes.as_bytes());
+        write(&other_config, b"older config kernel");
+        write(&nested, b"test kernel");
+        write(&platform, b"apk");
+        write(&build.join("snapshot_blob.bin.d"), b"depfile");
+        set_mtime(&fresh, at(100));
+        set_mtime(&other_config, at(10));
+        set_mtime(&nested, at(100));
+        set_mtime(&platform, at(100));
+
+        let scanned = scan_run_cache(&build, at(50), &anchors_for(root), None, None, &|_| true)
+            .expect("scan")
+            .expect("files");
+        let names: Vec<&str> = scanned
+            .files
+            .iter()
+            .map(|file| file.path.to_str().expect("UTF-8"))
+            .collect();
+        assert_eq!(names, ["ab.cache.dill.track.dill"]);
+        assert_eq!(scanned.files[0].rewrite, RewriteKind::DillUris);
+        assert_eq!(scanned.files[0].blob, blob(fresh_bytes.as_bytes()));
+        assert_eq!(scanned.sources.len(), 1);
+
+        // Without the worktree-root URI there is nothing to rewrite.
+        write(&other_config, b"file:///elsewhere/lib/main.dart");
+        set_mtime(&other_config, at(100));
+        let scanned = scan_run_cache(&build, at(50), &anchors_for(root), None, None, &|_| true)
+            .expect("scan")
+            .expect("files");
+        assert_eq!(scanned.files[0].path, Path::new("ab.cache.dill.track.dill"));
+        assert_eq!(scanned.files[1].rewrite, RewriteKind::None);
+
+        assert!(
+            scan_run_cache(&build, at(101), &anchors_for(root), None, None, &|_| true)
+                .expect("scan")
+                .is_none(),
+            "a run that wrote no kernel cache ingests nothing"
         );
     }
 

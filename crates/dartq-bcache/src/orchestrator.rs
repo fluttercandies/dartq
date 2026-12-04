@@ -24,12 +24,15 @@
 //!    (a define carrying an absolute path under the worktree — Xcode's
 //!    `-dSrcRoot`, an absolute `-dTargetFile` — hashes differently
 //!    here, so the recomputed name must follow it), the `build bundle`
-//!    asset dir into this invocation's asset dir, and the
-//!    `flutter test` kernel cache into the build dir's `test_cache` —
+//!    asset dir into this invocation's asset dir, the
+//!    `flutter test` kernel cache into the build dir's `test_cache`,
+//!    and the `flutter run` kernel cache (the resident compiler's
+//!    `<md5>.cache.dill.track.dill` seed) into the build dir itself —
 //!    where a cross-tree hit rewrites the dill's embedded `file://` URI
 //!    prefixes to this tree (see [`crate::dill_rewrite`]) so
 //!    `frontend_server`'s initialize-from-dill validation keeps the
-//!    kernel.
+//!    kernel. On the run face that turns a fresh tree's first session
+//!    compile from a full compile into an incremental one.
 //!
 //!    The rewrite anchor is the WORKTREE root of each tree (git
 //!    toplevel), not the project root: a melos/pub-workspace sibling
@@ -70,7 +73,10 @@
 //!    fixed-path kernel-cache dir (`<buildDir>/test_cache`; after a
 //!    rewritten cross-tree hit, flutter rewrites the dill with this
 //!    tree's URIs, and the re-ingest converges the entry onto it — no
-//!    special-casing needed). The test face ingests that dir even on a
+//!    special-casing needed); a `flutter run` that ingests its hash
+//!    dirs adds the kernel-cache files it wrote directly in the build
+//!    dir (`flutter_tools` copies the session's first compile there
+//!    only after it compiled and launched cleanly). The test face ingests that dir even on a
 //!    non-zero exit: `flutter test` exits non-zero both when
 //!    compilation fails and when a compiled suite is red, and the
 //!    scan's touch gate separates the two — the cache dill is only
@@ -130,7 +136,7 @@ use crate::error::Result;
 use crate::fsutil::TreeLock;
 use crate::fsutil::{file_blake3, stamp_of};
 use crate::ingest_scan::{
-    DirScan, ScanSkips, find_touched_hash_dirs, scan_entry_files, scan_test_cache,
+    DirScan, ScanSkips, find_touched_hash_dirs, scan_entry_files, scan_run_cache, scan_test_cache,
 };
 use crate::key;
 use crate::materialize::{self, DirPlan, MaterializePlan, MaterializeReport};
@@ -687,6 +693,12 @@ fn run_shim_with_space(
     let test_cache_rel = test_cache_dir
         .strip_prefix(&cwd)
         .map_or_else(|_| test_cache_dir.clone(), Path::to_path_buf);
+    // The `flutter run` kernel cache: the resident compiler's seed dill,
+    // directly in the build dir.
+    let run_cache_dir = cwd.join(&build_dir);
+    let run_cache_rel = run_cache_dir
+        .strip_prefix(&cwd)
+        .map_or_else(|_| run_cache_dir.clone(), Path::to_path_buf);
     // The `build bundle` face's asset output dir (`--asset-dir`, else
     // `<buildDir>/flutter_assets`): `copy_flutter_bundle` writes there,
     // and a tree that lacks it reruns the copy however faithfully the
@@ -799,6 +811,16 @@ fn run_shim_with_space(
                         files: dir.files.clone(),
                     });
                     plan_names.push(test_cache_rel.to_string_lossy().into_owned());
+                }
+                // As the test cache: the build dir is this invocation's,
+                // and only the recorded cache dills land in it.
+                NameRule::RunKernelCache => {
+                    dirs.push(DirPlan {
+                        path: run_cache_rel.clone(),
+                        name_rewrite: None,
+                        files: dir.files.clone(),
+                    });
+                    plan_names.push(run_cache_rel.to_string_lossy().into_owned());
                 }
                 // Like the test cache, the recorded path is provenance:
                 // the asset dir is this invocation's. Its files carry
@@ -974,6 +996,7 @@ fn run_shim_with_space(
     // falls back to a full compile whenever the initialize-from-dill
     // file will not read.
     let test_face = parsed.target.command == "test";
+    let run_face = parsed.target.command == "run";
     let zero_exit = report.exit_code == Some(0);
     // A14: POST scans the very dirs another shim's placement writes and
     // republishes the shared entry — it runs under the same per-tree
@@ -1012,38 +1035,62 @@ fn run_shim_with_space(
         // without re-reading tens of MB; a rewritten dill re-hashes and
         // replaces the reference, and the post-run reclaim takes the
         // superseded blob (see `maybe_gc`).
-        let test_cache = if test_face {
-            match CasStore::open_with_space(&config.store_root, space).and_then(|store| {
+        //
+        // The run face: the resident compiler's seed dill, which flutter
+        // copies into the build dir after a session's first compile. It
+        // rides along only on an ingest the hash dirs drive (a zero exit
+        // that touched them): a draft records exactly the dirs it
+        // scanned, so a kernel-only draft would drop the entry's hash
+        // dirs.
+        let kernel_cache = match (test_face, run_face && !touched.is_empty()) {
+            (true, _) => Some((NameRule::TestKernelCache, &test_cache_dir, &test_cache_rel)),
+            (false, true) => Some((NameRule::RunKernelCache, &run_cache_dir, &run_cache_rel)),
+            (false, false) => None,
+        };
+        let kernel_cache = kernel_cache.and_then(|(rule, dir, rel)| {
+            let scanned = CasStore::open_with_space(&config.store_root, space).and_then(|store| {
                 let prior = store.lookup(&post_key)?;
-                let prior_dir = prior.as_ref().and_then(|manifest| {
-                    manifest
-                        .dirs
-                        .iter()
-                        .find(|dir| dir.name_rule == NameRule::TestKernelCache)
-                });
+                let prior_dir = prior
+                    .as_ref()
+                    .and_then(|manifest| manifest.dirs.iter().find(|dir| dir.name_rule == rule));
                 let placed_dir = known
                     .iter()
-                    .find(|dir| Path::new(&dir.name) == test_cache_rel)
+                    .find(|dir| Path::new(&dir.name) == rel.as_path())
                     .map(|dir| dir.files.as_slice());
-                scan_test_cache(
-                    &test_cache_dir,
-                    run_started,
-                    &anchors,
-                    prior_dir,
-                    placed_dir,
-                    &|id| store.blob_path(id).is_file(),
-                )
-            }) {
-                Ok(scanned) => scanned,
+                let blob_exists = |id: &BlobId| store.blob_path(id).is_file();
+                if rule == NameRule::TestKernelCache {
+                    scan_test_cache(
+                        dir,
+                        run_started,
+                        &anchors,
+                        prior_dir,
+                        placed_dir,
+                        &blob_exists,
+                    )
+                } else {
+                    scan_run_cache(
+                        dir,
+                        run_started,
+                        &anchors,
+                        prior_dir,
+                        placed_dir,
+                        &blob_exists,
+                    )
+                }
+            });
+            match scanned {
+                Ok(scan) => scan.map(|scan| KernelCacheScan {
+                    name: rel.to_string_lossy().into_owned(),
+                    rule,
+                    scan,
+                }),
                 Err(err) => {
                     note(&err);
                     None
                 }
             }
-        } else {
-            None
-        };
-        if !touched.is_empty() || test_cache.is_some() {
+        });
+        if !touched.is_empty() || kernel_cache.is_some() {
             // Only templates whose dir this run materialized carry
             // information; the rest (a foreign process, a failed
             // assemble) are dead observations.
@@ -1062,13 +1109,9 @@ fn run_shim_with_space(
             let already_stored = report.action == Action::PreHitMaterialized
                 && report.key.as_deref() == Some(post_key.as_str())
                 && captures.is_empty()
-                && test_cache.is_none()
+                && kernel_cache.is_none()
                 && placements_intact(&touched, &build_root, &known);
             if !already_stored {
-                let test_scan = test_cache.map(|scan| TestCacheScan {
-                    name: test_cache_rel.to_string_lossy().into_owned(),
-                    scan,
-                });
                 // The asset dir rides along on every bundle-face ingest
                 // where it exists, touched or not: a warm run skips
                 // `copy_flutter_bundle` and writes nothing there, and an
@@ -1095,7 +1138,7 @@ fn run_shim_with_space(
                             asset_dir
                                 .as_ref()
                                 .map(|(name, dir)| (name.as_str(), dir.as_path())),
-                            test_scan.as_ref(),
+                            kernel_cache.as_ref(),
                         )?;
                         maybe_gc(&store, config);
                         Ok(count)
@@ -1573,11 +1616,13 @@ fn replayed_hash_name(
     }
 }
 
-/// The scanned test kernel cache of a post-run ingest: the dir's
-/// project-relative spelling (provenance for
-/// [`NameRule::TestKernelCache`]) and the scan itself.
-struct TestCacheScan {
+/// The scanned kernel cache of a post-run ingest: the dir's
+/// project-relative spelling (provenance), its rule
+/// ([`NameRule::TestKernelCache`] or [`NameRule::RunKernelCache`]), and
+/// the scan itself.
+struct KernelCacheScan {
     name: String,
+    rule: NameRule,
     scan: DirScan,
 }
 
@@ -1590,8 +1635,8 @@ struct TestCacheScan {
 /// [`NameRule::NotReplayable`] provenance. Templates whose dir never
 /// materialized are dropped (a failed or partial assemble). Then the
 /// fixed-path dirs join: the bundle face's `asset_dir` (`(name, path)`)
-/// whenever it holds files ([`NameRule::AssetDir`]), and the test
-/// kernel-cache scan when the run produced one.
+/// whenever it holds files ([`NameRule::AssetDir`]), and the test or
+/// run kernel-cache scan when the run produced one.
 ///
 /// Each dir's scan consults two identities (see
 /// [`crate::ingest_scan`]): the placements this tree `known` — this
@@ -1634,7 +1679,7 @@ fn ingest_observed(
     key: String,
     known: &[PlacedDir],
     asset_dir: Option<(&str, &Path)>,
-    test_cache: Option<&TestCacheScan>,
+    kernel_cache: Option<&KernelCacheScan>,
 ) -> Result<(u64, ScanSkips)> {
     let bundle_face = parsed.target.command == "build bundle";
     // Decision-time prior: the entry stored under the ingest key.
@@ -1647,7 +1692,7 @@ fn ingest_observed(
             .map(|dir| dir.files.as_slice())
     };
     // One scan of every dir the draft covers: the touched hash dirs,
-    // the asset dir, and the test kernel cache (scanned once by the
+    // the asset dir, and the test or run kernel cache (scanned once by the
     // caller; it never vouches across trees, see `scan_test_cache`).
     // `rerooted_ok` is `scan_entry_files`'s: references into the
     // entry's tree admitted or not.
@@ -1754,10 +1799,10 @@ fn ingest_observed(
                 );
             }
         }
-        if let Some(scan) = test_cache {
+        if let Some(scan) = kernel_cache {
             scanned.push(
                 scan.name.clone(),
-                NameRule::TestKernelCache,
+                scan.rule,
                 BTreeMap::new(),
                 String::new(),
                 scan.scan.clone(),
@@ -4358,6 +4403,170 @@ mod tests {
         assert_eq!(exit_code(ExitStatus::from_raw(0)), 0);
         assert_eq!(exit_code(ExitStatus::from_raw(0x0100)), 1);
         assert_eq!(exit_code(ExitStatus::from_raw(9)), 137);
+    }
+
+    /// `flutter run`'s kernel cache: `<buildDir>/<md5>.cache.dill.track.dill`,
+    /// directly in the build dir.
+    const RUN_DILL: &str = "5846cd4b36d3245dd278aabec0ee7e7d.cache.dill.track.dill";
+    const RUN_DILL_BYTES: &[u8] = b"resident kernel bytes";
+    const RUN_ARGV: [&str; 3] = ["run", "-d", "flutter-tester"];
+
+    /// The run face's seed: a session that ingests its hash dirs takes
+    /// along the kernel cache it wrote, and a tree whose build dir was
+    /// wiped gets that dill back before flutter starts — the resident
+    /// compiler then initializes from it instead of compiling from
+    /// scratch.
+    #[test]
+    fn run_kernel_cache_seeds_a_wiped_tree() {
+        let (_guard, tmp) = tempdir();
+        let sdk = fake_flutter_sdk(&tmp, "3.44.9");
+        let store_root = tmp.join("cas");
+        let config = config_for(&store_root, &sdk.join("bin").join("flutter"));
+        let tree = synthetic_project(&tmp, "a");
+
+        let mut runner = FakeRunner {
+            code: 0,
+            argv: Vec::new(),
+            effect: Some(Box::new(|cwd| {
+                build_fixture(cwd, DIR_MAIN);
+                write(&cwd.join("build").join(RUN_DILL), RUN_DILL_BYTES);
+                write(&cwd.join("build").join("app").join("app.apk"), b"apk");
+            })),
+        };
+        let report = run_shim_hermetic(&raw_argv(&RUN_ARGV), &tree, &config, &mut runner);
+        assert_eq!(report.action, Action::Ingested);
+        let key = report.key.clone().expect("post key");
+        let store = CasStore::open(&store_root).expect("open store");
+        let manifest = store.lookup(&key).expect("lookup").expect("entry");
+        let dir = manifest
+            .dirs
+            .iter()
+            .find(|dir| dir.name_rule == NameRule::RunKernelCache)
+            .expect("run kernel cache dir");
+        assert_eq!(dir.name_observed, "build");
+        let paths: Vec<&Path> = dir.files.iter().map(|file| file.path.as_path()).collect();
+        assert_eq!(paths, [Path::new(RUN_DILL)], "the cache dill alone");
+        assert!(
+            manifest
+                .dirs
+                .iter()
+                .any(|dir| dir.name_observed == DIR_MAIN),
+            "the hash dirs ride in the same entry"
+        );
+
+        fs::remove_dir_all(tree.join("build")).expect("wipe build dir");
+        let mut rerun = FakeRunner {
+            code: 0,
+            argv: Vec::new(),
+            effect: Some(Box::new(|cwd| {
+                assert_eq!(
+                    fs::read(cwd.join("build").join(RUN_DILL)).unwrap_or_default(),
+                    RUN_DILL_BYTES,
+                    "the seed lands before the child runs"
+                );
+                assert!(!cwd.join("build").join("app").exists());
+            })),
+        };
+        let report = run_shim_hermetic(&raw_argv(&RUN_ARGV), &tree, &config, &mut rerun);
+        assert_eq!(report.action, Action::PreHitMaterialized);
+    }
+
+    /// A fresh checkout gets the seed with its own URIs: the dill a
+    /// session in tree A cached replays into tree B with every
+    /// `file://<tree A>/` prefix rewritten, so `frontend_server` keeps
+    /// the libraries whose sources match instead of recompiling them.
+    #[test]
+    fn run_kernel_cache_cross_tree_hit_rewrites_uris() {
+        use crate::dill_rewrite::synthetic_component;
+
+        let (_guard, tmp) = tempdir();
+        let sdk = fake_flutter_sdk(&tmp, "3.44.9");
+        let store_root = tmp.join("cas");
+        let config = config_for(&store_root, &sdk.join("bin").join("flutter"));
+        let dill_for = |tree: &Path| {
+            let root = tree.to_str().expect("UTF-8 root");
+            synthetic_component(
+                &[(
+                    format!("file://{root}/lib/main.dart").as_str(),
+                    "package:app/main.dart",
+                )],
+                &[
+                    format!("file://{root}/lib/app.dart").as_str(),
+                    "dart:core",
+                    "file:///path/to/foo",
+                ],
+                1,
+            )
+        };
+
+        let tree_a = synthetic_project(&tmp, "a");
+        let dill_a = dill_for(&tree_a);
+        let mut runner = FakeRunner {
+            code: 0,
+            argv: Vec::new(),
+            effect: Some(Box::new(move |cwd| {
+                build_fixture(cwd, DIR_MAIN);
+                write(&cwd.join("build").join(RUN_DILL), &dill_a);
+            })),
+        };
+        let seeded = run_shim_hermetic(&raw_argv(&RUN_ARGV), &tree_a, &config, &mut runner);
+        assert_eq!(seeded.action, Action::Ingested);
+
+        let tree_b = synthetic_project(&tmp, "b");
+        let (root_a, root_b) = (tree_a.clone(), tree_b.clone());
+        let mut runner = FakeRunner {
+            code: 0,
+            argv: Vec::new(),
+            effect: Some(Box::new(move |cwd| {
+                let placed = fs::read(cwd.join("build").join(RUN_DILL)).expect("seed placed");
+                // A string-table URI: the source table's embedded source
+                // text keeps its bytes verbatim.
+                let uri = |root: &Path| format!("file://{}/lib/app.dart", root.display());
+                assert!(memchr::memmem::find(&placed, uri(&root_b).as_bytes()).is_some());
+                assert!(memchr::memmem::find(&placed, uri(&root_a).as_bytes()).is_none());
+                assert!(
+                    memchr::memmem::find(&placed, b"file:///path/to/foo").is_some(),
+                    "a synthetic literal passes through"
+                );
+            })),
+        };
+        let report = run_shim_hermetic(&raw_argv(&RUN_ARGV), &tree_b, &config, &mut runner);
+        assert_eq!(report.action, Action::PreHitMaterialized);
+        assert_eq!(report.materialize.expect("materialized").dill_rewrites, 1);
+    }
+
+    /// The run kernel cache never ingests on its own: a draft records
+    /// only the dirs it scanned, so a kernel-only draft — a session
+    /// ended by a signal, or one whose platform build left every hash
+    /// dir alone — would drop the entry's hash dirs.
+    #[test]
+    fn run_kernel_cache_rides_only_with_hash_dirs() {
+        let (_guard, tmp) = tempdir();
+        let sdk = fake_flutter_sdk(&tmp, "3.44.9");
+        let store_root = tmp.join("cas");
+        let config = config_for(&store_root, &sdk.join("bin").join("flutter"));
+        let tree = synthetic_project(&tmp, "a");
+
+        for (code, hash_dir) in [(130, true), (0, false)] {
+            let mut runner = FakeRunner {
+                code,
+                argv: Vec::new(),
+                effect: Some(Box::new(move |cwd| {
+                    if hash_dir {
+                        build_fixture(cwd, DIR_MAIN);
+                    }
+                    write(&cwd.join("build").join(RUN_DILL), RUN_DILL_BYTES);
+                })),
+            };
+            let report = run_shim_hermetic(&raw_argv(&RUN_ARGV), &tree, &config, &mut runner);
+            assert_eq!(report.exit_code, Some(code));
+            assert_eq!(report.action, Action::PreMiss);
+            let stats = CasStore::open(&store_root)
+                .expect("open store")
+                .stats()
+                .expect("stats");
+            assert_eq!(stats.entries, 0, "exit {code}, hash dir {hash_dir}");
+        }
     }
 
     /// The live test kernel-cache layout `flutter_tools` writes: the double

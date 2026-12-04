@@ -345,6 +345,19 @@ pub enum NameRule {
     /// dir already holds — `frontend_server`'s initialize-from-dill
     /// validation is the correctness net for a stale payload.
     TestKernelCache,
+    /// The `flutter run` kernel cache (`flutter_tools` 3.44.9
+    /// `ResidentRunner.cacheInitialDillCompilation`): the resident
+    /// compiler's first output, copied to
+    /// `<buildDir>/<md5>.cache.dill[.track.dill]`
+    /// (`getDefaultCachedKernelPath`, the md5 over the dart defines and
+    /// extra front-end options) and read back as the next session's
+    /// `--initialize-from-dill`. Only those files directly in the build
+    /// dir belong to it. `name_observed` is the project-relative build
+    /// dir at ingest, provenance only: the replay path is the target
+    /// tree's build dir, files land fill-only-missing, and
+    /// `frontend_server`'s initialize-from-dill validation recompiles
+    /// every library whose source differs from the seed.
+    RunKernelCache,
     /// The `build bundle` face's asset output dir (`flutter_tools` 3.47.1
     /// `build bundle --asset-dir`, default `<buildDir>/flutter_assets`):
     /// `copy_flutter_bundle`'s outputs — the kernel blob, assets, engine
@@ -364,7 +377,8 @@ pub enum NameRule {
 /// One recorded directory of a cache entry: a
 /// `.dart_tool/flutter_build/<name>` hash dir, or a fixed project-
 /// relative dir — the test face's kernel cache (see
-/// [`NameRule::TestKernelCache`]), the bundle face's asset dir (see
+/// [`NameRule::TestKernelCache`]), the run face's (see
+/// [`NameRule::RunKernelCache`]), the bundle face's asset dir (see
 /// [`NameRule::AssetDir`]).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DirRecord {
