@@ -637,12 +637,14 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
     if !signals_ready {
         eprintln!("dartq: session serve: signal handling unavailable; exit signals kill in place");
     }
-    // The machine-wide job gate: the daemon holds a job slot and books its
-    // last recorded peak for its life. It is a resident the gate may
-    // release (SIGTERM, the graceful ladder) only while its busy lock is
-    // free: no client is being served and no debug session is held. While
-    // it hosts a debug session it gives the slot up (debugging is never
-    // restricted) and keeps the memory booked.
+    // The machine-wide job gate: the daemon books its last recorded peak
+    // for its life and holds a job slot only while it works — a client
+    // served, a test run hosted. Idle, it holds memory only, so idle
+    // daemons of several worktrees live side by side under
+    // `max_concurrent: 1`. It is a resident the gate may release (SIGTERM,
+    // the graceful ladder) only while its busy lock is free: no client is
+    // being served and no debug session is held. While it hosts a debug
+    // session it gives the slot up (debugging is never restricted).
     let peak_key = format!("session:{}", root.display());
     let yaml = dartq_commands::config::discover(&root).ok().flatten();
     let max_percent = crate::memory_max_percent(yaml.as_ref());
@@ -699,11 +701,46 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
                 let _ = stream.set_nonblocking(false);
                 let _ = events.append("session", "client_attached", serde_json::json!({}));
                 busy.hold(true);
+                // Turning busy: the client's turns run in a job slot, taken
+                // in line. A daemon that hosts something keeps the slot as
+                // it is (debugging unrestricted, a test run's slot kept).
+                if hosting(&session) == 0
+                    && let Some(lease) = lease.as_mut()
+                {
+                    match lease.take_slot(
+                        max_percent,
+                        Instant::now() + SESSION_MEMORY_WAIT,
+                        &signalled,
+                        |note| eprintln!("{note}"),
+                    ) {
+                        Ok(()) | Err(dartq_toolchain::ledger::Error::Io(_)) => {}
+                        // The loop top answers the exit signal.
+                        Err(dartq_toolchain::ledger::Error::Stopped) => continue,
+                        Err(error) => {
+                            eprintln!("dartq: session serve: {error}");
+                            drop(stream);
+                            stop_accepting(listener, &layout);
+                            return serve_shutdown(
+                                &mut session,
+                                &events,
+                                &layout,
+                                &root,
+                                &beating,
+                                beater,
+                                "gate",
+                                exit::SOFTWARE,
+                            );
+                        }
+                    }
+                }
                 serve_client(stream, &mut session, &signalled, &mut || {
                     if let Some(lease) = lease.as_mut() {
                         size_after_load(lease, &peak_key, &trace);
                     }
                 });
+                // The slot goes before the busy lock: an idle daemon seen
+                // holding a slot would be released for the count.
+                settle_slot(lease.as_mut(), session.test_runs_live());
                 busy.hold(hosting(&session) > 0);
                 if let Some(lease) = lease.as_ref() {
                     lease.touch();
@@ -723,6 +760,7 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 served = false;
+                settle_slot(lease.as_mut(), session.test_runs_live());
                 busy.hold(hosting(&session) > 0);
             }
             Err(error) => {
@@ -748,27 +786,6 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
                     );
                 }
             }
-        }
-        if !settle_slot(
-            lease.as_mut(),
-            session.debug_sessions_len(),
-            session.test_runs_live(),
-        ) {
-            eprintln!(
-                "dartq: session serve: the last debug session ended and no job slot is free; \
-                 shutting down"
-            );
-            stop_accepting(listener, &layout);
-            return serve_shutdown(
-                &mut session,
-                &events,
-                &layout,
-                &root,
-                &beating,
-                beater,
-                "no_slot",
-                exit::CLEAN,
-            );
         }
         // Memory pressure releases idle residents: while this daemon
         // itself is idle (no client, nothing hosted) the shared ledger
@@ -902,32 +919,20 @@ fn hosting(session: &dartq_daemon::Session) -> usize {
     session.debug_sessions_len() + session.test_runs_live()
 }
 
-/// Keeps the daemon's job slot in step with what it hosts: given up while
-/// it hosts a debug session, retaken without waiting when the last one
-/// ends. While a test run lives the slot stays as it is: the run either
-/// sits in the daemon's slot (and leaving it would let the run escape the
-/// count cap) or, spawned while the slot was given up, holds its own (and
-/// a failed retake would end the daemon under it). `false` when the slot
-/// cannot be retaken (every slot is taken): the daemon then exits rather
-/// than run outside the cap.
+/// Keeps the daemon's job slot in step with what it does between
+/// clients: given up while it is idle or hosts only debug sessions (an
+/// idle daemon holds memory only; debugging is never restricted) — the
+/// next client takes one back in line. While a test run lives the slot
+/// stays as it is: the run either sits in the daemon's slot (leaving it
+/// would let the run escape the count cap) or, spawned while the slot was
+/// given up, holds its own.
 #[cfg(unix)]
-fn settle_slot(
-    lease: Option<&mut dartq_toolchain::ledger::Lease>,
-    debug_sessions: usize,
-    test_runs: usize,
-) -> bool {
-    let Some(lease) = lease else {
-        return true;
-    };
-    if test_runs > 0 {
-        return true;
-    }
-    if debug_sessions > 0 {
+fn settle_slot(lease: Option<&mut dartq_toolchain::ledger::Lease>, test_runs: usize) {
+    if let Some(lease) = lease
+        && test_runs == 0
+    {
         lease.leave_slot();
-        return true;
     }
-    // A gate that cannot be read keeps the daemon serving, as at start.
-    lease.retake_slot().unwrap_or(true)
 }
 
 /// Books the daemon's measured peak in its lease once its first analysis
@@ -1445,18 +1450,16 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// #2619: the idle clock — client silence, frozen at zero while any
-    /// debug session is attached. A held session is never idle however
-    /// long the silence, and on detach a full fresh idle window runs.
-    /// Debugging is never restricted: a daemon hosting a debug session
-    /// gives its job slot up; when the last one ends with every slot
-    /// taken, it cannot retake one and the serve loop exits.
+    /// The daemon holds a job slot only while it works: a live test run
+    /// keeps it, an idle daemon (or one hosting only debug sessions) gives
+    /// it up and another worktree's job runs at once beside it, and the
+    /// next client takes one back.
     #[cfg(unix)]
     #[test]
-    fn a_daemon_whose_last_debug_session_ends_with_no_free_slot_exits() {
+    fn an_idle_daemon_gives_its_slot_up_and_takes_one_back() {
         use dartq_toolchain::ledger::{self, Face, Request};
         if crate::tests::isolated(
-            "session::tests::a_daemon_whose_last_debug_session_ends_with_no_free_slot_exits",
+            "session::tests::an_idle_daemon_gives_its_slot_up_and_takes_one_back",
         ) {
             return;
         }
@@ -1477,35 +1480,28 @@ pub(crate) mod tests {
             ledger::acquire(request(Face::Session, "a"), 1 << 20, 90, deadline(), |_| {})
                 .expect("admitted")
                 .expect("a ledger");
-        assert!(
-            settle_slot(Some(&mut daemon), 1, 0),
-            "debugging keeps it serving"
-        );
-        assert!(!daemon.holds_slot(), "the slot is given up while debugging");
-        // A test run is admitted at once beside the live debug session.
+        settle_slot(Some(&mut daemon), 1);
+        assert!(daemon.holds_slot(), "a live test run keeps the slot");
+        settle_slot(Some(&mut daemon), 0);
+        assert!(!daemon.holds_slot(), "the slot is given up while idle");
         let started = Instant::now();
         let test = ledger::acquire(request(Face::Test, "b"), 1 << 20, 90, deadline(), |_| {})
             .expect("admitted")
             .expect("a ledger");
         assert!(
             started.elapsed() < Duration::from_secs(1),
-            "admitted at once"
+            "admitted at once beside the idle daemon"
         );
         assert!(test.holds_slot(), "the test run takes the only slot");
-        assert!(
-            settle_slot(Some(&mut daemon), 0, 1),
-            "a live test run keeps the daemon serving without a retake"
-        );
-        assert!(!daemon.holds_slot(), "the slot stays the test run's");
-        assert!(
-            !settle_slot(Some(&mut daemon), 0, 0),
-            "no free slot: the daemon exits"
-        );
         drop(test);
-        assert!(
-            settle_slot(Some(&mut daemon), 0, 0),
-            "a free slot is retaken"
-        );
+        daemon
+            .take_slot(
+                90,
+                deadline(),
+                &std::sync::atomic::AtomicBool::new(false),
+                |_| {},
+            )
+            .expect("a free slot");
         assert!(daemon.holds_slot());
     }
 

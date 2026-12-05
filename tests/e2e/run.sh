@@ -61,8 +61,9 @@ source legs/10-debug.sh
 source legs/11-routed-parity.sh
 source legs/12-plugin-sidecar.sh
 source legs/13-orphans.sh
+source legs/14-gate.sh
 
-ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13"
+ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13 14"
 for leg in ${*:-$ALL_LEGS}; do
   case $leg in
     01) legs_01_run ;;
@@ -78,6 +79,7 @@ for leg in ${*:-$ALL_LEGS}; do
     11) legs_11_run ;;
     12) legs_12_run ;;
     13) legs_13_run ;;
+    14) legs_14_run ;;
     *)
       echo "e2e: unknown leg '$leg' (expected one of: $ALL_LEGS)" >&2
       exit 2

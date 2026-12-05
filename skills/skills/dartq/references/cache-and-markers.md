@@ -96,3 +96,11 @@ all dartq processes of the user — parallel runs across worktrees throttle
 together instead of swapping the machine. A runner silent for 30 minutes
 (default; `DARTQ_TEST_IDLE_TIMEOUT` in seconds overrides) is killed; a
 runner that keeps reporting is never cut short.
+
+`memory.max_concurrent` (`DARTQ_MAX_CONCURRENT`) caps the heavy jobs
+running at once — analyses, test runs, builds, and a resident analyzer or
+session daemon while it computes. Idle residents hold memory only, so
+several worktrees keep their residents warm under `max_concurrent: 1`;
+a resident turning busy waits for a slot like any other job, and
+unchanged re-runs answer without one. Memory shortfall, not the count,
+releases idle residents.

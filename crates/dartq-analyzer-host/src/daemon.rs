@@ -28,9 +28,14 @@
 //! machine's memory:
 //!
 //! * a server takes a job slot of the machine-wide gate
-//!   (`memory.max_concurrent`) when it starts and holds it for its life,
-//!   idle or busy, so it counts against the same cap as per-run analyses,
-//!   test runs and builds;
+//!   (`memory.max_concurrent`) only while it computes — its first
+//!   analysis, an incremental settle, a plugin host rebuild, a standby's
+//!   adoption, a pooled root change — so its runs count against the same
+//!   cap as per-run analyses, test runs and builds. It gives the slot up
+//!   once the answer is sent and takes one back, waiting in line, before
+//!   its next run; an answer that computes nothing (an unchanged tree, an
+//!   answered-turn record) takes none. Idle servers of several worktrees
+//!   live side by side under `max_concurrent: 1`;
 //! * a server leases its expected peak (its last recorded peak, else the
 //!   largest live peer's) from the machine-wide memory ledger
 //!   (`dartq_toolchain::ledger`) every heavy dartq face shares, and holds
@@ -820,6 +825,11 @@ impl Host {
             if restart {
                 self.stop(Stop::Rebuild);
             }
+            if self.server.is_some()
+                && let Err(message) = self.run_slot(client)
+            {
+                return Reply::Answer(Answer::Budget(message));
+            }
             // The served set changed: the server re-analyzes over it and
             // the snapshot rebases — a joined worktree's files are new
             // inputs, an evicted one's gone.
@@ -1015,6 +1025,11 @@ impl Host {
             );
         }
         send_reply(&stream, reply);
+        // The run is over: the idle server holds memory only, so another
+        // worktree's job runs under the same cap without releasing it.
+        if let Some(lease) = self.lease.as_mut() {
+            lease.leave_slot();
+        }
         // The served render's record write, parked at render time: it
         // runs now — after the reply, still on this worker, so the next
         // ask queues behind it exactly as it did before.
@@ -1319,6 +1334,13 @@ impl Host {
         if rebuild {
             self.stop(Stop::Rebuild);
         } else if self.server.is_some() {
+            // A live server that will compute — edits to push, a plugin
+            // host to rebuild — takes its job slot first; an unchanged
+            // tree answers from the error map without one. A start takes
+            // its slot with its lease.
+            if !edits.is_empty() || !moves.is_empty() || self.sidecar.stale() {
+                self.run_slot(client).map_err(Answer::Budget)?;
+            }
             // The plugin host's own inputs — plugin sources the walk
             // above may not cover — re-stat'ed against its key.
             self.sidecar.refresh(&launch.sdk);
@@ -1674,8 +1696,9 @@ impl Host {
         }
     }
 
-    /// Takes the server's job slot and its expected peak for its life,
-    /// releasing idle residents or waiting as the gate decides; its notes
+    /// Takes the server's job slot for its first run and its expected peak
+    /// for its life, releasing idle residents or waiting as the gate
+    /// decides; its notes
     /// reach the client. The server is a resident the gate may release
     /// while idle (this daemon's busy lock free). A gate that cannot be
     /// used starts ungated; a wait that times out is [`Fault::Memory`].
@@ -1746,6 +1769,40 @@ impl Host {
                 Err(Fault::Memory(error.to_string()))
             }
             Err(ledger::Error::Io(_) | ledger::Error::Stopped) => Ok(None),
+        }
+    }
+
+    /// Takes the job slot back for a live server's next run: the server sat
+    /// idle on memory alone since [`Host::answer`] gave the slot up. The
+    /// wait's notes reach the client; the error is a wait that timed out
+    /// or a host that stayed short. A gate that cannot be used runs
+    /// ungated.
+    fn run_slot(&mut self, client: &UnixStream) -> Result<(), String> {
+        use dartq_toolchain::ledger::Error;
+        let Some(lease) = self.lease.as_mut() else {
+            return Ok(());
+        };
+        let files = &self.files;
+        let mut waited = false;
+        let taken = lease.take_slot(
+            self.max_percent,
+            Instant::now() + MEMORY_WAIT,
+            &std::sync::atomic::AtomicBool::new(false),
+            |text| {
+                if !waited && let Some(what) = text.strip_prefix("dartq: waiting ") {
+                    waited = true;
+                    files.event(&format!("dartq analyze: analyzer slot-wait ({what})"));
+                }
+                note(client, text.to_owned());
+            },
+        );
+        match taken {
+            Ok(()) => Ok(()),
+            Err(error @ (Error::Timeout { .. } | Error::Host { .. })) => {
+                files.event(&format!("dartq analyze: analyzer slot-fault ({error})"));
+                Err(error.to_string())
+            }
+            Err(Error::Io(_) | Error::Stopped) => Ok(()),
         }
     }
 

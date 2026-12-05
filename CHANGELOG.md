@@ -85,6 +85,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   daemons, the sampling resident itself last. Each tick takes one host
   sample. The growth brake also fires at critical pressure.
 
+- The job gate's `memory.max_concurrent` counts jobs running, not
+  residents alive. A resident analyzer (with its plugin host) or session
+  daemon holds a job slot only while it computes — its first analysis,
+  an incremental settle, a plugin host rebuild, a standby adoption, a
+  pooled root change, a served client — and gives it up when it turns
+  idle, keeping its memory lease. Turning busy again it takes a slot in
+  the same first-come line as every other job. Answers that compute
+  nothing (an unchanged tree, an answered-turn record) take no slot.
+  Under `max_concurrent: 1`, two worktrees analyzed in turn no longer
+  release each other's idle resident (every switch was a cold start);
+  memory shortfall and pressure still release idle residents as before.
+  A resident of an older dartq that holds its slot while idle is still
+  counted and released for the count.
+
 ### Fixed
 
 - analyze (official, resident): an `analysis_options.yaml` or

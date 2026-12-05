@@ -2,7 +2,8 @@
 //! from — resident analysis servers and session daemons, per-run official
 //! analyses, in-process engine runs, test runs and Flutter builds — for
 //! two limits at once: how many jobs run (`memory.max_concurrent`) and how
-//! much memory they hold together (`memory.max_percent`).
+//! much memory they hold together (`memory.max_percent`). The count limit
+//! is on jobs *running*: an idle resident holds memory only.
 //!
 //! A face that only sees its own children sizes itself against memory
 //! another face is about to take; two budgets that ignore each other add
@@ -28,6 +29,15 @@
 //!   the slot: an unsized resident that sits idle (releasable, busy lock
 //!   free) does not. The first-run slot never releases anyone: it only
 //!   waits.
+//! * **Residents.** A resident holds a slot only while it computes: it
+//!   gives the slot up when it turns idle ([`Lease::leave_slot`]) and
+//!   keeps its memory booked, and it takes a slot back before its next
+//!   run ([`Lease::take_slot`]), waiting in the same line as every slot
+//!   request. An answer that computes nothing needs no slot. Idle
+//!   residents never fill the count, so they live side by side under
+//!   `max_concurrent: 1`; memory alone releases them. (A slot holder whose
+//!   busy lock is free — a resident of an older dartq that holds its slot
+//!   for life — still counts, and a count shortfall still releases it.)
 //! * **Peaks.** Each face records its peaks under `peaks/`, one file per
 //!   key holding the face and the bytes. A job without a peak of its own
 //!   borrows the largest of its face: a live sized holder's or a recorded
@@ -1000,9 +1010,6 @@ pub struct Lease {
     file: File,
     record: Record,
     dir: PathBuf,
-    /// Whether [`Lease::leave_slot`] gave a slot up that
-    /// [`Lease::retake_slot`] has not taken back.
-    left: bool,
 }
 
 impl Lease {
@@ -1060,53 +1067,93 @@ impl Lease {
         let _ = self.file.set_modified(SystemTime::now());
     }
 
-    /// Gives the slot up while keeping the memory booked (a session daemon
-    /// that starts hosting a debug session).
+    /// Gives the slot up while keeping the memory booked: a resident that
+    /// turns idle, or a session daemon that starts hosting a debug session.
     pub fn leave_slot(&mut self) {
-        if self.record.slot {
-            self.record.slot = false;
-            self.left = true;
-            self.write();
-            unregister(&self.path);
+        if !self.record.slot {
+            return;
         }
+        // Rewritten under the gate lock, as in `record_peak_with_source`.
+        let gate = open_gate(&self.dir).and_then(|gate| gate.lock().map(|()| gate));
+        self.record.slot = false;
+        self.write();
+        drop(gate);
+        unregister(&self.path);
     }
 
-    /// Takes the slot [`Lease::leave_slot`] gave up back without waiting (a
-    /// session daemon whose last debug session ended): `false` when every
-    /// slot is taken — the strictest cap, or the first-run slot of an
-    /// unsized lease — and the
-    /// lease stays slotless. A lease that left no slot has nothing to
-    /// retake: `true`.
+    /// Takes a job slot for the lease's next run (a resident turning busy),
+    /// waiting in line with every slot request until `deadline` or `stop`:
+    /// the strictest cap, the first-run slot and host pressure decide as
+    /// for [`acquire`]. The lease's memory is booked already, so memory
+    /// never holds it back. A lease that holds its slot returns at once; so
+    /// does a process that holds another slot (the nesting rule: its work
+    /// runs inside that one) or bypasses the gate — without a slot.
     ///
     /// # Errors
     ///
-    /// The gate lock cannot be taken.
-    pub fn retake_slot(&mut self) -> io::Result<bool> {
-        if !self.left || BYPASS.load(Ordering::Relaxed) {
-            return Ok(true);
+    /// As [`acquire_or_stop`].
+    pub fn take_slot(
+        &mut self,
+        max_percent: u8,
+        deadline: Instant,
+        stop: &AtomicBool,
+        on_note: impl FnMut(&str),
+    ) -> Result<(), Error> {
+        if BYPASS.load(Ordering::Relaxed) || HELD.lock().is_ok_and(|held| !held.is_empty()) {
+            return Ok(());
         }
-        let gate = open_gate(&self.dir)?;
-        gate.lock()?;
-        let others: Vec<Holder> = scan(&self.dir)
-            .into_iter()
-            .filter(|(path, _)| *path != self.path)
-            .map(|(_, holder)| holder)
-            .collect();
-        let ask = Ask {
-            min: 0,
+        self.take_slot_with(
+            deadline,
+            &|| stop.load(Ordering::Relaxed),
+            on_note,
+            host_figures(total_memory(), max_percent),
+            host_waits(),
+        )
+    }
+
+    /// [`Lease::take_slot`] over an explicit figures source, past the
+    /// nesting rule (the tests' seam).
+    fn take_slot_with(
+        &mut self,
+        deadline: Instant,
+        stop: &dyn Fn() -> bool,
+        on_note: impl FnMut(&str),
+        figures: impl Fn() -> Figures,
+        waits: Waits,
+    ) -> Result<(), Error> {
+        if self.record.slot {
+            return Ok(());
+        }
+        let request = Request {
+            face: self.record.face,
+            label: self.record.label.clone(),
+            bytes: self.record.bytes,
+            pid: self.record.pid,
+            release: self.record.release.clone(),
             slot: true,
             cap: self.record.cap,
             sized: self.record.sized,
-            owner: std::process::id(),
+            peak_key: None,
+            source_bytes: None,
         };
-        if slot_shortfall(others.iter(), ask).is_some() {
-            return Ok(false);
-        }
-        self.record.slot = true;
-        self.left = false;
-        self.write();
-        register(&self.path);
-        Ok(true)
+        let (dir, own) = (self.dir.clone(), self.path.clone());
+        admit_in(
+            &dir,
+            request,
+            0,
+            Some(&own),
+            deadline,
+            stop,
+            on_note,
+            figures,
+            waits,
+            |_, _| {
+                self.record.slot = true;
+                self.write();
+                register(&self.path);
+                Ok(())
+            },
+        )
     }
 
     fn write(&mut self) {
@@ -1228,16 +1275,6 @@ pub fn acquire_or_stop(
         return Ok(None);
     }
     let stopped = || stop.load(Ordering::Relaxed);
-    let figures = || {
-        let sample = crate::memory::sample();
-        Figures {
-            total,
-            available: sample.available,
-            max_percent: max_percent.clamp(1, 100),
-            level: sample.level,
-        }
-    };
-    let host_wait = env_number(HOST_WAIT_ENV).map_or(HOST_WAIT, Duration::from_secs);
     acquire_in(
         &dir,
         request,
@@ -1245,12 +1282,30 @@ pub fn acquire_or_stop(
         deadline,
         &stopped,
         on_note,
-        figures,
-        Waits {
-            decay: SIZED_WAIT_DECAY,
-            host: host_wait,
-        },
+        host_figures(total, max_percent),
+        host_waits(),
     )
+}
+
+/// The host's figures for one admission pass, sampled fresh each pass.
+fn host_figures(total: u64, max_percent: u8) -> impl Fn() -> Figures {
+    move || {
+        let sample = crate::memory::sample();
+        Figures {
+            total,
+            available: sample.available,
+            max_percent: max_percent.clamp(1, 100),
+            level: sample.level,
+        }
+    }
+}
+
+/// The wait bounds in force: [`HOST_WAIT_ENV`] shortens the host bound.
+fn host_waits() -> Waits {
+    Waits {
+        decay: SIZED_WAIT_DECAY,
+        host: env_number(HOST_WAIT_ENV).map_or(HOST_WAIT, Duration::from_secs),
+    }
 }
 
 /// The bounds of one wait: [`SIZED_WAIT_DECAY`] and [`HOST_WAIT`],
@@ -1303,17 +1358,49 @@ fn open_gate(dir: &Path) -> io::Result<File> {
 
 /// [`acquire`] over an explicit directory and figures source (the tests'
 /// seam).
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn acquire_in(
+    dir: &Path,
+    request: Request,
+    min: u64,
+    deadline: Instant,
+    stop: &dyn Fn() -> bool,
+    on_note: impl FnMut(&str),
+    figures: impl Fn() -> Figures,
+    waits: Waits,
+) -> Result<Option<Lease>, Error> {
+    admit_in(
+        dir,
+        request,
+        min,
+        None,
+        deadline,
+        stop,
+        on_note,
+        figures,
+        waits,
+        |request, bytes| hold(dir, request, bytes).map(Some),
+    )
+}
+
+/// The admission loop: waits until `request` is admitted, then `book`s
+/// the grant (the request as admitted, the bytes) under the gate lock,
+/// before any other admission scans. `own` is the caller's holder file
+/// when it already holds a lease ([`Lease::take_slot`]): admission
+/// decides over the others.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn admit_in<T>(
     dir: &Path,
     mut request: Request,
     mut min: u64,
+    own: Option<&Path>,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
     mut on_note: impl FnMut(&str),
     figures: impl Fn() -> Figures,
     waits: Waits,
-) -> Result<Option<Lease>, Error> {
+    mut book: impl FnMut(&Request, u64) -> io::Result<T>,
+) -> Result<T, Error> {
     fs::create_dir_all(dir)?;
     let gate = open_gate(dir)?;
     let started = Instant::now();
@@ -1333,7 +1420,9 @@ fn acquire_in(
         released.retain(|(path, at)| path.exists() && at.elapsed() < RELEASE_GRACE);
         let holders: Vec<(PathBuf, Holder)> = scan(dir)
             .into_iter()
-            .filter(|(path, _)| !released.iter().any(|(gone, _)| gone == path))
+            .filter(|(path, _)| {
+                Some(path.as_path()) != own && !released.iter().any(|(gone, _)| gone == path)
+            })
             .collect();
         let snapshot: Vec<Holder> = holders.iter().map(|(_, holder)| holder.clone()).collect();
         // An unsized slot request takes a peak recorded while it waited
@@ -1387,13 +1476,13 @@ fn acquire_in(
                 }
                 if !pending {
                     let bytes = want.min(headroom).max(ask.min);
-                    let lease = hold(dir, &request, bytes);
+                    let booked = book(&request, bytes);
                     drop(ticket);
                     drop(gate);
-                    if waiting.is_some() && lease.is_ok() {
+                    if waiting.is_some() && booked.is_ok() {
                         on_note("dartq: admitted");
                     }
-                    return lease.map(Some).map_err(Error::Io);
+                    return booked.map_err(Error::Io);
                 }
                 // Released holders free their memory as they exit: the
                 // next pass re-measures before admitting.
@@ -1593,7 +1682,6 @@ fn hold(dir: &Path, request: &Request, bytes: u64) -> io::Result<Lease> {
             since: unix_secs(SystemTime::now()),
         },
         dir: dir.to_path_buf(),
-        left: false,
     };
     lease.write();
     let path = dir.join(name);
@@ -2839,28 +2927,164 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
     }
 
-    #[test]
-    fn a_slot_left_for_debugging_is_retaken_only_when_free() {
-        let dir = tempfile::tempdir().expect("ledger dir");
-        let mut daemon = held(dir.path(), slot(Face::Session, "tree-a", 1, true));
-        daemon.leave_slot();
-        assert!(!daemon.holds_slot());
-        let test = held(dir.path(), slot(Face::Test, "tree-b", 1, true));
-        assert!(!daemon.retake_slot().expect("gate"), "no slot is free");
-        assert!(!daemon.holds_slot());
-        drop(test);
-        assert!(daemon.retake_slot().expect("gate"));
-        assert!(daemon.holds_slot());
-        // A memory-only lease left no slot: there is nothing to retake.
-        let mut booking = held(
-            dir.path(),
+    /// One slot take for `lease`, waiting at most `wait`; the notes it
+    /// wrote.
+    fn take(lease: &mut Lease, wait: Duration) -> (Result<(), Error>, Vec<String>) {
+        let mut notes = Vec::new();
+        let result = lease.take_slot_with(
+            Instant::now() + wait,
+            &|| false,
+            |note| notes.push(note.to_owned()),
+            roomy,
+            waits(SIZED_WAIT_DECAY),
+        );
+        (result, notes)
+    }
+
+    /// An idle sized resident of `label` under cap 1 leasing `bytes`: its
+    /// pid a live `sleep` (the child a release signals), its busy lock
+    /// (returned) free, its slot given up.
+    fn idle_resident(dir: &Path, label: &str, bytes: u64) -> (Lease, std::process::Child, File) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let busy = dir.join(format!("{label}.busy"));
+        let lock = File::create(&busy).expect("busy lock");
+        let mut lease = held(
+            dir,
             Request {
-                slot: false,
-                ..slot(Face::Session, "tree-c", 1, true)
+                bytes,
+                pid: Some(child.id()),
+                release: Some(Releasable {
+                    pid: child.id(),
+                    busy,
+                }),
+                ..slot(Face::AnalysisServer, label, 1, true)
             },
         );
-        assert!(booking.retake_slot().expect("gate"));
-        assert!(!booking.holds_slot());
+        lease.leave_slot();
+        (lease, child, lock)
+    }
+
+    /// Idle residents hold memory only: two of them live beside a running
+    /// job under cap 1, none released, while the cap still holds a second
+    /// job back.
+    #[test]
+    fn two_idle_residents_live_beside_a_running_job_under_cap_one() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let (first, mut first_child, _) = idle_resident(dir.path(), "wt1", 1 << 20);
+        let (second, mut second_child, _) = idle_resident(dir.path(), "wt2", 1 << 20);
+        let (result, notes) = admit(
+            dir.path(),
+            slot(Face::Test, "wt3", 1, true),
+            Duration::from_secs(5),
+        );
+        let run = result.expect("admitted").expect("a lease");
+        assert!(run.holds_slot());
+        assert!(
+            notes.is_empty(),
+            "admitted at once, no one released: {notes:?}"
+        );
+        let (result, _) = admit(
+            dir.path(),
+            slot(Face::Build, "wt4", 1, true),
+            Duration::from_millis(600),
+        );
+        match result {
+            Err(Error::Timeout { what, .. }) => assert_eq!(what, "a job slot"),
+            other => panic!("expected a count wait, got {other:?}"),
+        }
+        for child in [&mut first_child, &mut second_child] {
+            assert!(
+                child.try_wait().expect("child").is_none(),
+                "the resident lives"
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop((first, second, run));
+    }
+
+    /// A resident turning busy takes a slot in line: it waits while the
+    /// only slot runs a job, and takes it once that job ends.
+    #[test]
+    fn an_idle_resident_turning_busy_waits_in_line_for_a_slot() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let (mut resident, mut child, busy) = idle_resident(dir.path(), "wt1", 1 << 20);
+        assert!(!resident.holds_slot());
+        // Turning busy: the busy lock is held before the slot is asked for.
+        busy.lock().expect("hold the busy lock");
+        let run = held(dir.path(), slot(Face::Test, "wt2", 1, true));
+        let (sender, receiver) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let outcome = take(&mut resident, Duration::from_secs(10));
+            sender.send(()).expect("send");
+            (resident, outcome)
+        });
+        assert!(
+            receiver.recv_timeout(Duration::from_millis(800)).is_err(),
+            "the resident waits while the test run holds the only slot"
+        );
+        drop(run);
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the slot is taken once the run ended");
+        let (resident, (result, notes)) = waiter.join().expect("waiter");
+        result.expect("a slot");
+        assert!(resident.holds_slot());
+        assert!(
+            notes[0].starts_with(
+                "dartq: waiting for a job slot (1 of 1 running); held by test run wt2 (pid "
+            ),
+            "{notes:?}"
+        );
+        assert_eq!(notes.last().map(String::as_str), Some("dartq: admitted"));
+        // While it runs, the cap holds the next job back.
+        let (result, _) = admit(
+            dir.path(),
+            slot(Face::Build, "wt3", 1, true),
+            Duration::from_millis(600),
+        );
+        assert!(result.is_err(), "the busy resident fills the cap");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Slotless idle residents still answer to memory: a shortfall
+    /// releases one.
+    #[test]
+    fn a_memory_shortfall_still_releases_a_slotless_idle_resident() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let (resident, mut child, _busy) = idle_resident(dir.path(), "wt1", 6 * GIB);
+        let mut notes = Vec::new();
+        let tight = || Figures {
+            total: 10 * GIB,
+            ..roomy()
+        };
+        let result = acquire_in(
+            dir.path(),
+            Request {
+                bytes: 4 * GIB,
+                ..slot(Face::Test, "wt2", 1, true)
+            },
+            4 * GIB,
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+            |note| notes.push(note.to_owned()),
+            tight,
+            waits(SIZED_WAIT_DECAY),
+        );
+        assert!(result.expect("admitted").is_some());
+        assert!(
+            notes.contains(
+                &"dartq: released the idle resident analyzer of wt1 to make room".to_owned()
+            ),
+            "{notes:?}"
+        );
+        let status = child.wait().expect("the resident exits");
+        assert!(!status.success(), "the resident was signalled");
+        drop(resident);
     }
 
     #[test]
@@ -2966,8 +3190,8 @@ mod tests {
 
     /// A holder that left its slot (a session daemon hosting a debug
     /// session) shelters nothing: under cap 1 a request carrying its token
-    /// takes a slot of its own at once, and the holder cannot retake its
-    /// slot until that run ends. The slots this process holds are
+    /// takes a slot of its own at once, and the holder cannot take a slot
+    /// back until that run ends. The slots this process holds are
     /// process-wide state, so the body runs alone in a child process.
     #[test]
     fn a_holder_that_left_its_slot_shelters_no_nested_request() {
@@ -3011,14 +3235,14 @@ mod tests {
             "the nested run takes the only slot: {notes:?}"
         );
         assert!(
-            !daemon.retake_slot().expect("gate"),
+            take(&mut daemon, Duration::from_millis(600)).0.is_err(),
             "the slot is the run's now"
         );
         drop(run);
-        assert!(
-            daemon.retake_slot().expect("gate"),
-            "a free slot is retaken"
-        );
+        take(&mut daemon, Duration::from_secs(5))
+            .0
+            .expect("a free slot is taken");
+        assert!(daemon.holds_slot());
         assert_eq!(
             env_token(dir.path()),
             Some(token),

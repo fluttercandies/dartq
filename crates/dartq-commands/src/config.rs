@@ -323,7 +323,8 @@ pub struct MemoryDefaults {
     /// [`ConfigError::Invalid`].
     pub max_percent: Option<i64>,
     /// How many heavy jobs run at once machine-wide, across every worktree
-    /// and kind (resolved by [`DartqConfig::memory_max_concurrent`]): `0`
+    /// and kind — an idle resident is no job running, it holds memory
+    /// only (resolved by [`DartqConfig::memory_max_concurrent`]): `0`
     /// or unset is unlimited; anything but an integer ≥ 0 is a
     /// [`ConfigError::Invalid`].
     pub max_concurrent: Option<i64>,

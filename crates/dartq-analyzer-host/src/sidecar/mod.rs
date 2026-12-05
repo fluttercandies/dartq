@@ -430,6 +430,15 @@ impl Sidecar {
         Some(overlay)
     }
 
+    /// Whether [`Sidecar::refresh`] may rebuild the host: an input of the
+    /// serving host no longer reads as recorded.
+    pub(crate) fn stale(&mut self) -> bool {
+        let Some(serving) = &self.serving else {
+            return false;
+        };
+        serving.inputs.moved() || self.live.as_mut().is_some_and(|live| live.external.moved())
+    }
+
     /// The per-request check that the serving host still runs the plugin
     /// sources its key was computed from — one stat per input file, the
     /// path plugins and their local dependencies wherever they live

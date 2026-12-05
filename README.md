@@ -340,9 +340,23 @@ generated:
 
 memory:
   limit_mib: 2048
+  max_concurrent: 1        # heavy jobs running at once across the machine
 cache:
   size_limit_gib: 8
 ```
+
+`memory.max_concurrent` (or `DARTQ_MAX_CONCURRENT`; unset is unlimited)
+caps the heavy jobs *running* at once across every dartq process of the
+user: per-run analyses, engine runs, test runs, Flutter builds, and a
+resident analyzer or session daemon while it computes (a cold analysis,
+an incremental settle, a plugin host rebuild, a standby adoption). An
+idle resident holds only its memory lease, so idle residents of several
+worktrees live side by side under `max_concurrent: 1`; one that turns
+busy takes a slot first, waiting in line behind the jobs running. An
+answer that computes nothing (an unchanged tree, an answered-turn
+record) takes no slot. Memory alone releases idle residents: an
+admission short of memory releases them least recently used first, and
+sustained shortfall or critical pressure releases them all.
 
 ## Caches
 
