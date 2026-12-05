@@ -648,6 +648,9 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
     let max_percent = crate::memory_max_percent(yaml.as_ref());
     let mut busy = Busy::open(&layout.dir.join("busy.lock"));
     let mut pressure = dartq_toolchain::ledger::Pressure::default();
+    // The daemon leads its own process group (`spawn_server`): when it
+    // dies — SIGKILL included — the guard takes the group down.
+    dartq_toolchain::guard::lead("session-daemon", &root.display().to_string());
     let mut lease = match lease_session(&peak_key, &root, &layout, &signalled) {
         Ok(lease) => lease,
         Err(message) => {
@@ -778,7 +781,7 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
         // the gate releases idle residents only when an admission needs
         // the memory; the monitor gives it back before anyone has to ask.
         if hosting(&session) == 0 && !busy.held {
-            if let Some(victim) = pressure.tick(std::process::id(), max_percent, true) {
+            for victim in pressure.tick(std::process::id(), max_percent, true) {
                 let _ = events.append(
                     "session",
                     "pressure_evict",
@@ -788,7 +791,9 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
         } else {
             pressure.reset();
         }
-        if idle_elapsed(last_client, Instant::now(), hosting(&session)) > idle_timeout {
+        if idle_elapsed(last_client, Instant::now(), hosting(&session))
+            > dartq_toolchain::ledger::idle_window(idle_timeout, max_percent)
+        {
             stop_accepting(listener, &layout);
             return serve_shutdown(
                 &mut session,

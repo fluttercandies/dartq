@@ -347,6 +347,8 @@ fn run(mut cmd: Command, root: &Path, deadline: Instant) -> io::Result<Outcome> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(unix)]
+    dartq_toolchain::guard::watch(child.id(), "compiler");
     let drain = |stream: Option<Box<dyn io::Read + Send>>| {
         std::thread::spawn(move || {
             let mut text = String::new();

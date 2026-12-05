@@ -406,6 +406,7 @@ impl FlutterRunner for CommandRunner {
             dartq_toolchain::ledger::inherit(&mut command);
             let result = (|| -> io::Result<i32> {
                 let mut child = forward::spawn_blocked(&mut command)?;
+                dartq_toolchain::guard::watch(child.id(), "flutter");
                 let status = child.wait()?;
                 forward::child_gone();
                 Ok(exit_code(status))

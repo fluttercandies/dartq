@@ -397,6 +397,9 @@ impl Group {
     #[must_use]
     pub fn enter(pid: u32) -> Self {
         install_signal_handler();
+        // A SIGKILL skips the handler: the guard takes the group then.
+        #[cfg(unix)]
+        dartq_toolchain::guard::watch(pid, "test-runner");
         GROUPS.lock().push(pid);
         Self(pid)
     }

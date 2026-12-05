@@ -479,6 +479,9 @@ impl Server {
         let mut child = command
             .spawn()
             .map_err(|error| Fault::Server(format!("cannot start the analysis server: {error}")))?;
+        // The server ignores stdin EOF: the guard is what takes it down
+        // when the daemon dies.
+        dartq_toolchain::guard::watch(child.id(), "analysis_server");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");

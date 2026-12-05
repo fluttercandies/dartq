@@ -187,6 +187,8 @@ use rustc_hash::FxHashMap;
 #[cfg(unix)]
 mod compat;
 mod debug;
+#[cfg(unix)]
+mod doctor;
 mod events;
 mod fix;
 mod impact;
@@ -265,6 +267,20 @@ fn init_allocator() {
 }
 
 fn main() -> ExitCode {
+    // The orphan guard is this binary too (`dartq_toolchain::guard`): it
+    // answers before anything else runs, and every other invocation arms
+    // its own guard and reaps what dead dartq processes left behind.
+    #[cfg(unix)]
+    {
+        if let Some(code) = dartq_toolchain::guard::serve(std::env::args_os().nth(1).as_deref()) {
+            return ExitCode::from(code);
+        }
+        dartq_toolchain::guard::enable();
+        // `doctor` reports orphans (and reaps them on request) itself.
+        if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new("doctor")) {
+            dartq_toolchain::guard::sweep();
+        }
+    }
     init_allocator();
     let mut raw_args = std::env::args_os();
     let argv0 = raw_args.next();
@@ -475,6 +491,10 @@ fn run(args: &[String]) -> u8 {
         Ok(Cli {
             command: Some(Command::Daemon(daemon_args)),
         }) => daemon(&daemon_args),
+        #[cfg(unix)]
+        Ok(Cli {
+            command: Some(Command::Doctor(doctor_args)),
+        }) => doctor::run(&doctor_args),
         Ok(Cli {
             command: Some(Command::Fix(fix_args)),
         }) => fix::run_entry(&fix_args),
@@ -580,6 +600,11 @@ enum Command {
     /// session layer supersedes it for interactive use.
     #[command(hide = true)]
     Daemon(DaemonArgs),
+    /// Inspect the machine's dartq state: `processes` lists every
+    /// dartq-related process (worktree, role, RSS, idle time, orphan
+    /// state) as JSON lines; `--kill-orphans` reaps the orphans first.
+    #[cfg(unix)]
+    Doctor(doctor::DoctorArgs),
     /// Assemble the one-stop AI report for one symbol over the
     /// analyzed workspace.
     Explain(ExplainArgs),
@@ -7162,6 +7187,7 @@ mod tests {
             .env(ISOLATED_ENV, "1")
             .env(ledger::DIR_ENV, ledger_dir.path())
             .env(ledger::AVAILABLE_ENV, (1u64 << 40).to_string())
+            .env(dartq_toolchain::memory::PRESSURE_ENV, "normal")
             .env_remove(ledger::TOKEN_ENV)
             .env_remove(ledger::CAP_ENV)
             .env_remove("DART_SDK")

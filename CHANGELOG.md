@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Orphan defense: every dartq process that starts children it must not
+  outlive keeps a record under `<ledger>/procs/` (pid + start time, so a
+  reused pid is never signaled) and a guard — `dartq __guard`, in its
+  own process group, holding a pipe only the owner writes. The owner's
+  death closes the pipe however it died, `kill -9` included, and the
+  guard also watches the owner itself (kqueue `NOTE_EXIT` on macOS,
+  `PR_SET_PDEATHSIG` plus the parent pid on Linux); it then takes down
+  every watched child with its tree, and the owner's group when the
+  owner led it — SIGTERM, one second, SIGKILL; Gradle and Kotlin
+  compile daemons are spared. Watched: the analysis server and plugin
+  host (the analyze daemon leads their group; the server ignores stdin
+  EOF, so the guard is what stops it), `dart test` / `flutter test`
+  runners, `frontend_server` and kernel compilers, the `flutter` child of
+  `dartq flutter` and the shims, debug apps, engine plugins, per-run
+  `dart analyze`. A record whose owner and guard are both dead is reaped
+  by the next dartq command's startup sweep.
+- `dartq doctor processes`: one JSON line per dartq-related process —
+  worktree, role, RSS, idle time of its resident, orphan state;
+  `--kill-orphans` reaps the orphans first.
+
+### Changed
+
+- Job gate: the available figure on macOS is free + speculative +
+  purgeable + the file-backed inactive pages (`host_statistics64`), the
+  memory a new job gets without compressing or swapping anyone —
+  `kern.memorystatus_level` counted active anonymous pages too (36 %
+  free on a 24 GB Mac whose clean pages were 3–4 GB). Admission also
+  reads the pressure level (`kern.memorystatus_vm_pressure_level`,
+  raised to warn by a swap-out rate past 32 MiB/s; PSI on Linux): at
+  warn a heavy job starts only while no other runs, at critical none
+  starts. A job short of memory with no other job running runs alone
+  at its least, as under `max_concurrent: 1`, so the host's own state
+  never parks dartq. `memory.max_percent` stays the budget's cap and
+  `memory.max_concurrent` an optional one. `DARTQ_MEMORY_PRESSURE`
+  injects the level.
+- Residents under pressure: at warn (two samples) or critical every idle
+  resident is released at once — analysis servers with their plugin
+  hosts and standbys, session daemons, the sampling resident itself
+  last; the available figure under the reserve alone still releases one
+  per cooldown. The growth brake also fires at critical pressure. The
+  idle timeout shortens to 2 minutes while available memory is under
+  twice the reserve (4.8 GB on a 24 GB Mac).
+
 ## [0.1.32] - 2026-12-05
 
 ### Changed

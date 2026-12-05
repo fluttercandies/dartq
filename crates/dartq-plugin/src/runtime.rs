@@ -1359,6 +1359,8 @@ impl PluginRuntime {
             source,
         })?;
         let pid = child.id();
+        #[cfg(unix)]
+        dartq_toolchain::guard::watch(pid, "plugin");
         // Both pipes were just piped: the invariants hold by construction.
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");

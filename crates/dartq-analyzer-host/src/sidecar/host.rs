@@ -132,6 +132,7 @@ impl Host {
                 Failure::Transient(format!("cannot start the plugin host: {error}"))
             })?;
         spawned(child.id());
+        dartq_toolchain::guard::watch(child.id(), "plugin_host");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");

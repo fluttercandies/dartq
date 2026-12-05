@@ -1,0 +1,585 @@
+//! Orphan defense: a dartq process that dies — `kill -9` included — takes
+//! the processes it started down with it.
+//!
+//! * **The record.** A process that starts children it must not outlive
+//!   ([`watch`]) or that leads a process group it owns ([`lead`]) keeps a
+//!   record under `<ledger>/procs/`: its pid and start time, its role and
+//!   label, its guard, and each watched child's pid and start time. The
+//!   start time is the pid-reuse guard: a recorded pid that now names a
+//!   different process is never signaled.
+//! * **The guard.** The first record starts a guard: this same binary,
+//!   `__guard`, in a process group of its own, whose stdin is a pipe only
+//!   the owner holds (the write end is close-on-exec, so no child inherits
+//!   it). The owner's death closes the pipe whatever killed it, and the
+//!   guard also watches the owner itself — kqueue `EVFILT_PROC`/`NOTE_EXIT`
+//!   on macOS, `PR_SET_PDEATHSIG` plus the parent pid on Linux. Either way
+//!   it reads the record and reaps: every watched child still alive with
+//!   its own process tree and group, plus the owner's group when the owner
+//!   led one — SIGTERM, a one-second grace, then SIGKILL. A child that
+//!   exits on stdin EOF by itself (the plugin host) is the first line; the
+//!   guard is the line that holds for the ones that do not (the analysis
+//!   server ignores EOF).
+//! * **The sweep.** A record whose owner and guard are both dead (a
+//!   `kill -9` of the whole group, a crash of the guard) is reaped by the
+//!   next dartq command to start ([`sweep`]).
+//!
+//! Only the dartq binary arms this ([`enable`]): a library caller (a test
+//! harness) has no `__guard` entry to start.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child as Process, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::proc;
+
+/// The guard's argv marker.
+pub const GUARD_ARG: &str = "__guard";
+/// The record the guard reaps.
+const RECORD_ENV: &str = "DARTQ_GUARD_RECORD";
+/// The pid the guard watches.
+const OWNER_ENV: &str = "DARTQ_GUARD_OWNER";
+/// How long a reaped process has between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// One recorded process.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Proc {
+    pub pid: u32,
+    pub start: u64,
+    pub role: String,
+}
+
+impl Proc {
+    /// Whether the recorded process still runs (the same start time).
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        proc::is(self.pid, self.start)
+    }
+}
+
+/// One owner's record.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Record {
+    pub owner: Proc,
+    /// What the owner serves (a worktree, a project directory).
+    pub label: String,
+    /// Whether the owner leads a process group that is its to take down.
+    pub group: bool,
+    pub guard: Option<Proc>,
+    pub children: Vec<Proc>,
+}
+
+impl Record {
+    /// Whether nobody is left to reap this record's children: the owner
+    /// and its guard are both gone.
+    #[must_use]
+    pub fn orphaned(&self) -> bool {
+        !self.owner.alive() && !self.guard.as_ref().is_some_and(Proc::alive)
+    }
+}
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+struct State {
+    path: PathBuf,
+    record: Record,
+    /// The guard and the pipe whose write end keeps it waiting; held for
+    /// the process's life.
+    guard: Option<(Process, ChildStdin)>,
+    /// Whether the one spawn attempt ran (a failed one is not retried on
+    /// every watch).
+    spawned: bool,
+}
+
+/// Arms the guard for this process: only the dartq binary calls it, its
+/// own executable being the guard's.
+pub fn enable() {
+    ENABLED.store(true, Ordering::Relaxed);
+}
+
+/// The guard's entry: `Some(exit code)` when this process was started as
+/// one (`argv[1]` is [`GUARD_ARG`] and the owner is named), `None` for
+/// every other invocation.
+#[must_use]
+pub fn serve(argv1: Option<&std::ffi::OsStr>) -> Option<u8> {
+    if argv1 != Some(std::ffi::OsStr::new(GUARD_ARG)) {
+        return None;
+    }
+    let owner: u32 = std::env::var(OWNER_ENV).ok()?.parse().ok()?;
+    let path = PathBuf::from(std::env::var_os(RECORD_ENV)?);
+    // The guard outlives terminal hangups and Ctrl-C: those are the
+    // owner's to take, and its death is the guard's cue.
+    // SAFETY: setting signal dispositions to SIG_IGN.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+    }
+    wait_for_exit(owner);
+    if let Some(record) = read(&path) {
+        reap(&record);
+    }
+    let _ = fs::remove_file(&path);
+    Some(0)
+}
+
+/// Declares this process the owner of the process group it leads (a
+/// resident daemon its client started with `process_group(0)`): when it
+/// dies, its whole group goes. A process that does not lead its group (a
+/// daemon started by hand inside a shell's job) only names its role.
+pub fn lead(role: &str, label: &str) {
+    // SAFETY: getpgrp only reads this process's group.
+    let leads = i64::from(unsafe { libc::getpgrp() }) == i64::from(std::process::id());
+    update(|record| {
+        role.clone_into(&mut record.owner.role);
+        label.clone_into(&mut record.label);
+        record.group = leads;
+    });
+}
+
+/// Watches the child `pid` (in `role`): when this process dies, the child
+/// goes with its process tree, and with its group when it leads one.
+/// Fire and forget: a child that already exited is pruned at the next
+/// update, and its pid is never signaled once reused.
+pub fn watch(pid: u32, role: &str) {
+    let Some(start) = proc::started(pid) else {
+        return;
+    };
+    update(|record| {
+        record.children.retain(Proc::alive);
+        record.children.push(Proc {
+            pid,
+            start,
+            role: role.to_owned(),
+        });
+    });
+}
+
+fn update(change: impl FnOnce(&mut Record)) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let Ok(mut state) = STATE.lock() else {
+        return;
+    };
+    if state.is_none() {
+        *state = open();
+    }
+    let Some(state) = state.as_mut() else {
+        return;
+    };
+    change(&mut state.record);
+    if !state.spawned {
+        state.spawned = true;
+        state.guard = spawn_guard(&state.path);
+        state.record.guard = state.guard.as_ref().and_then(|(guard, _)| {
+            Some(Proc {
+                pid: guard.id(),
+                start: proc::started(guard.id())?,
+                role: "guard".into(),
+            })
+        });
+    }
+    let _ = write(&state.path, &state.record);
+}
+
+/// This process's fresh state: its record path and an empty record.
+fn open() -> Option<State> {
+    let pid = std::process::id();
+    let start = proc::started(pid)?;
+    let dir = procs_dir()?;
+    fs::create_dir_all(&dir).ok()?;
+    let role = std::env::args().nth(1).unwrap_or_else(|| "dartq".into());
+    let label = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_default();
+    Some(State {
+        path: dir.join(format!("p-{pid}-{start}.json")),
+        record: Record {
+            owner: Proc { pid, start, role },
+            label,
+            group: false,
+            guard: None,
+            children: Vec::new(),
+        },
+        guard: None,
+        spawned: false,
+    })
+}
+
+fn spawn_guard(record: &Path) -> Option<(Process, ChildStdin)> {
+    use std::os::unix::process::CommandExt as _;
+    let exe = std::env::current_exe().ok()?;
+    let mut command = Command::new(exe);
+    crate::ledger::detach(&mut command);
+    let mut guard = command
+        .arg(GUARD_ARG)
+        .env(OWNER_ENV, std::process::id().to_string())
+        .env(RECORD_ENV, record)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let stdin = guard.stdin.take()?;
+    Some((guard, stdin))
+}
+
+/// `<ledger>/procs`.
+fn procs_dir() -> Option<PathBuf> {
+    crate::ledger::ledger_dir().map(|dir| dir.join("procs"))
+}
+
+fn read(path: &Path) -> Option<Record> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn write(path: &Path, record: &Record) -> io::Result<()> {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, serde_json::to_vec(record).map_err(io::Error::other)?)?;
+    fs::rename(&temp, path)
+}
+
+/// Every record on the machine, with its path.
+#[must_use]
+pub fn records() -> Vec<(PathBuf, Record)> {
+    let Some(dir) = procs_dir() else {
+        return Vec::new();
+    };
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| Some((path.clone(), read(&path)?)))
+        .collect()
+}
+
+/// The startup sweep: reaps and removes every orphaned record
+/// ([`Record::orphaned`]). A record whose owner or guard lives is theirs.
+pub fn sweep() {
+    for (path, record) in records() {
+        if record.orphaned() {
+            reap(&record);
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Takes down what `record` owns: each watched child still alive, with
+/// its process tree and its group when it leads one, and the owner's
+/// group when the owner led it and its pid was not reused. SIGTERM, then
+/// SIGKILL to whatever outlives [`GRACE`]. Build daemons meant to outlive
+/// any one build ([`SPARED`]) are left alone, with their own trees.
+pub fn reap(record: &Record) {
+    let roots: Vec<u32> = record
+        .children
+        .iter()
+        .filter(|child| child.alive())
+        .map(|child| child.pid)
+        .collect();
+    let mut groups: Vec<u32> = roots
+        .iter()
+        .copied()
+        .filter(|&pid| proc::group_of(pid) == Some(pid))
+        .collect();
+    // A dead leader's group outlives it while any member lives, and its id
+    // is not reused meanwhile; a live process at the owner's pid with
+    // another start is a reuse, and its group is not ours.
+    if record.group
+        && proc::started(record.owner.pid).is_none_or(|start| start == record.owner.start)
+    {
+        groups.push(record.owner.pid);
+    }
+    if roots.is_empty() && groups.is_empty() {
+        return;
+    }
+    let targets = || targets(&rows(), &roots, &groups);
+    let first = targets();
+    if first.is_empty() {
+        return;
+    }
+    signal(&first, libc::SIGTERM);
+    let deadline = Instant::now() + GRACE;
+    while Instant::now() < deadline && first.iter().any(|&pid| proc::alive(pid)) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let mut last = targets();
+    last.extend(first);
+    last.sort_unstable();
+    last.dedup();
+    signal(&last, libc::SIGKILL);
+}
+
+/// Command-line marks of the build daemons a reap spares: Gradle's and
+/// Kotlin's compile daemons outlive the build that started them by design
+/// (the next build reuses them), and they exit on their own idle timeout.
+const SPARED: [&str; 2] = ["org.gradle.launcher.daemon", "KotlinCompileDaemon"];
+
+/// One `ps` row: pid, ppid, pgid, command line.
+type Row = (u32, u32, u32, String);
+
+fn rows() -> Vec<Row> {
+    let Ok(output) = Command::new("ps")
+        .args(["-axww", "-o", "pid=,ppid=,pgid=,command="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let mut number = || fields.next()?.parse::<u32>().ok();
+            let ids = (number()?, number()?, number()?);
+            Some((ids.0, ids.1, ids.2, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect()
+}
+
+/// The pids a reap signals: the trees of `roots` and the members of
+/// `groups` with their trees, minus the [`SPARED`] daemons' trees and this
+/// process.
+fn targets(rows: &[Row], roots: &[u32], groups: &[u32]) -> Vec<u32> {
+    let spared = |pid: u32| {
+        rows.iter()
+            .find(|row| row.0 == pid)
+            .is_some_and(|row| SPARED.iter().any(|mark| row.3.contains(mark)))
+    };
+    let mut queue: Vec<u32> = roots.to_vec();
+    queue.extend(
+        rows.iter()
+            .filter(|row| groups.contains(&row.2))
+            .map(|row| row.0),
+    );
+    let mut out = Vec::new();
+    while let Some(pid) = queue.pop() {
+        if out.contains(&pid) || spared(pid) || pid == std::process::id() {
+            continue;
+        }
+        out.push(pid);
+        queue.extend(rows.iter().filter(|row| row.1 == pid).map(|row| row.0));
+    }
+    out
+}
+
+fn signal(pids: &[u32], signal: libc::c_int) {
+    for &pid in pids {
+        if let Ok(pid) = libc::pid_t::try_from(pid)
+            && pid > 1
+        {
+            // SAFETY: a process of a reaped record's trees or groups.
+            unsafe { libc::kill(pid, signal) };
+        }
+    }
+}
+
+/// Blocks until `owner` is gone: stdin (the owner's pipe) reads EOF, or
+/// the kernel reports the owner's exit.
+#[cfg(target_os = "macos")]
+fn wait_for_exit(owner: u32) {
+    // SAFETY: kqueue/kevent over a zeroed change list this frame owns; the
+    // descriptors are this process's stdin and a fresh kqueue.
+    unsafe {
+        let queue = libc::kqueue();
+        if queue < 0 {
+            return drain_stdin();
+        }
+        let mut change: libc::kevent = std::mem::zeroed();
+        change.ident = owner as usize;
+        change.filter = libc::EVFILT_PROC;
+        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        change.fflags = libc::NOTE_EXIT;
+        if libc::kevent(
+            queue,
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        ) != 0
+        {
+            // ESRCH: the owner is already gone.
+            return;
+        }
+        change = std::mem::zeroed();
+        change.ident = 0;
+        change.filter = libc::EVFILT_READ;
+        change.flags = libc::EV_ADD;
+        libc::kevent(
+            queue,
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        );
+        let mut buf = [0u8; 256];
+        loop {
+            let mut event: libc::kevent = std::mem::zeroed();
+            let got = libc::kevent(
+                queue,
+                std::ptr::null(),
+                0,
+                &raw mut event,
+                1,
+                std::ptr::null(),
+            );
+            if got < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if got <= 0 || event.filter == libc::EVFILT_PROC {
+                return;
+            }
+            if libc::read(0, buf.as_mut_ptr().cast(), buf.len()) <= 0 {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait_for_exit(owner: u32) {
+    extern "C" fn wake(_: libc::c_int) {}
+    // SAFETY: an empty handler for the parent-death signal (it only
+    // interrupts the poll below) and prctl on this process.
+    unsafe {
+        libc::signal(
+            libc::SIGUSR1,
+            wake as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+        #[cfg(target_os = "linux")]
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGUSR1);
+    }
+    let parent = || u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
+    let mut buf = [0u8; 256];
+    // The parent-death signal fires on the death of the thread that
+    // spawned the guard, too: the parent pid is the check that counts.
+    while parent() == owner {
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polls this process's stdin.
+        if unsafe { libc::poll(&raw mut fd, 1, 500) } > 0
+            // SAFETY: reads into a stack buffer of its length.
+            && unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) } <= 0
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn drain_stdin() {
+    let mut sink = Vec::new();
+    let _ = io::Read::read_to_end(&mut io::stdin(), &mut sink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sleeper() -> Process {
+        Command::new("sleep").arg("30").spawn().expect("sleep")
+    }
+
+    #[test]
+    fn a_record_with_a_live_owner_is_not_orphaned() {
+        let me = std::process::id();
+        let owner = Proc {
+            pid: me,
+            start: proc::started(me).expect("own start"),
+            role: "test".into(),
+        };
+        let mut record = Record {
+            owner: owner.clone(),
+            label: String::new(),
+            group: false,
+            guard: None,
+            children: Vec::new(),
+        };
+        assert!(!record.orphaned());
+        // The same pid with another start time is a reused pid: dead.
+        record.owner.start += 1;
+        assert!(record.orphaned());
+        // A live guard keeps the record its own.
+        record.guard = Some(owner);
+        assert!(!record.orphaned());
+    }
+
+    #[test]
+    fn reap_kills_live_children_and_spares_reused_pids() {
+        let mut child = sleeper();
+        let mut bystander = sleeper();
+        let record = Record {
+            owner: Proc {
+                pid: 999_999_999,
+                start: 1,
+                role: "test".into(),
+            },
+            label: String::new(),
+            group: false,
+            guard: None,
+            children: vec![
+                Proc {
+                    pid: child.id(),
+                    start: proc::started(child.id()).expect("child start"),
+                    role: "sleep".into(),
+                },
+                // The bystander's pid with a foreign start: a reuse.
+                Proc {
+                    pid: bystander.id(),
+                    start: 1,
+                    role: "sleep".into(),
+                },
+            ],
+        };
+        let started = Instant::now();
+        reap(&record);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(child.wait().is_ok_and(|status| !status.success()));
+        assert!(
+            bystander.try_wait().expect("try_wait").is_none(),
+            "a reused pid is never signaled"
+        );
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+    }
+
+    #[test]
+    fn targets_walk_trees_and_groups_and_spare_build_daemons() {
+        let row = |pid, ppid, pgid, command: &str| (pid, ppid, pgid, command.to_owned());
+        let rows = [
+            row(10, 1, 10, "flutter"),
+            row(11, 10, 10, "dart frontend_server"),
+            row(
+                12,
+                11,
+                10,
+                "java org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+            ),
+            row(13, 12, 10, "KotlinCompileDaemon child"),
+            row(20, 1, 20, "runner"),
+            row(21, 1, 20, "tester reparented"),
+            row(22, 21, 22, "tester child in its own group"),
+            row(30, 1, 30, "bystander"),
+        ];
+        let mut got = targets(&rows, &[10], &[20]);
+        got.sort_unstable();
+        assert_eq!(got, [10, 11, 20, 21, 22]);
+    }
+
+    #[test]
+    fn serve_ignores_every_other_invocation() {
+        assert_eq!(serve(None), None);
+        assert_eq!(serve(Some(std::ffi::OsStr::new("analyze"))), None);
+    }
+}

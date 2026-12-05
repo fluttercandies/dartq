@@ -532,6 +532,8 @@ impl Compiler {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
+        #[cfg(unix)]
+        dartq_toolchain::guard::watch(child.id(), "frontend_server");
         let stdin = child.stdin.take().expect("piped");
         let stdout = BufReader::new(child.stdout.take().expect("piped"));
         Ok(Self {

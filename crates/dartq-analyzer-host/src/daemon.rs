@@ -276,6 +276,17 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         return 2;
     };
     let _ = std::fs::write(&files.state, std::process::id().to_string());
+    // A SIGKILL skips the group kill above: the guard takes the group (the
+    // server, the plugin host, the standby) down instead.
+    dartq_toolchain::guard::lead(
+        "analyze-daemon",
+        &spec
+            .roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    );
     // The dead-roots sweep runs in the disk budget's first pass, on its
     // own thread ([`Host::new`]): a daemon start never waits on a walk.
     crate::claim_cache(&spec.cache_dir(), &spec.roots);
@@ -329,11 +340,12 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     let mut warm_lows = 0u8;
     loop {
         // The idle window is the standby TTL while one lives (Tier 2),
-        // the serving idle timeout otherwise.
+        // the serving idle timeout otherwise — shortened while host memory
+        // is tight.
         let window = if host.standby.is_some() {
             host.warm_ttl
         } else {
-            idle
+            dartq_toolchain::ledger::idle_window(idle, spec.max_percent)
         };
         match rx.recv_timeout(
             OWNERSHIP_CHECK
@@ -359,7 +371,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 } else {
                     warm_lows = 0;
                 }
-                if let Some(victim) = pressure.tick(std::process::id(), spec.max_percent, true) {
+                for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
                     // survives the eviction for the next forensic pass.
@@ -1867,6 +1879,7 @@ fn host_low(max_percent: u8) -> bool {
     let available = dartq_toolchain::ledger::available_memory();
     low_memory(total, available, max_percent)
         || critical(total, available, dartq_toolchain::ledger::pressure_level())
+        || dartq_toolchain::memory::level() >= dartq_toolchain::memory::Level::Warn
 }
 
 /// [`host_low`]'s shortfall core: available memory under the reserve

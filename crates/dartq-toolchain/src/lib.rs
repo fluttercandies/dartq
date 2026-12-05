@@ -48,6 +48,16 @@ pub mod proc;
 #[cfg(unix)]
 pub mod ledger;
 
+/// Host memory: the available figure and the pressure level (unix).
+#[cfg(unix)]
+pub mod memory;
+
+/// Orphan defense: the per-process guard that takes a dead dartq
+/// process's children down, the startup sweep, and the process registry
+/// `dartq doctor processes` reads (unix).
+#[cfg(unix)]
+pub mod guard;
+
 /// The `dart` PATH shim: install/remove of `~/.dartq/bin/dart` and the
 /// passthrough spawn for every non-`analyze` invocation.
 pub mod shim;

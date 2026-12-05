@@ -619,6 +619,8 @@ impl DebugSession {
                 Error::Io(error)
             }
         })?;
+        #[cfg(unix)]
+        dartq_toolchain::guard::watch(child.id(), "debug-app");
 
         let (tx, rx) = bounded(PIPE_QUEUE_CAPACITY);
         let drops = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);

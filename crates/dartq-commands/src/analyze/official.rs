@@ -366,6 +366,8 @@ fn run_watchdog(
         .env_remove("DARTQ_SHIM")
         .spawn()
         .map_err(spawn_error)?;
+    #[cfg(unix)]
+    dartq_toolchain::guard::watch(child.id(), "dart-analyze");
     let drain = |mut pipe: Box<dyn io::Read + Send>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();

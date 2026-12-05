@@ -330,6 +330,8 @@ impl TestManager {
         let mut child = command.spawn().map_err(|error| {
             TestError::Domain(format!("cannot start {}: {error}", bin.display()))
         })?;
+        #[cfg(unix)]
+        dartq_toolchain::guard::watch(child.id(), "test-runner");
         let stdout = child.stdout.take().expect("stdout is piped");
         let mut stderr = child.stderr.take().expect("stderr is piped");
         let progress = Arc::new(parking_lot::Mutex::new(Progress::default()));

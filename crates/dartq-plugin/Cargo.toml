@@ -27,6 +27,10 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+# The orphan guard: a plugin process outlives no dead host process.
+[target.'cfg(unix)'.dependencies]
+dartq-toolchain = { workspace = true }
+
 [dev-dependencies]
 rustc-hash = { workspace = true }
 

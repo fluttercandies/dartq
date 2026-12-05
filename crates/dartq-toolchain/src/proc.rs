@@ -99,6 +99,68 @@ pub fn kill_tree(root: u32) {
     }
 }
 
+/// When `pid` started, as an opaque instant that only compares equal for
+/// the same process: microseconds since the epoch on macOS, clock ticks
+/// since boot on Linux. `None` when no such process exists — the pid-reuse
+/// guard of every reaper that kills by a recorded pid.
+#[must_use]
+pub fn started(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: the out-buffer is a zeroed proc_bsdinfo of `size` bytes.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        // SAFETY: a full-size answer filled the (zeroed) struct.
+        let info = (filled == size).then(|| unsafe { info.assume_init() })?;
+        Some(
+            info.pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // Field 22 (`starttime`); the fields after the parenthesized
+        // command start at field 3.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+}
+
+/// Whether `pid` is the process that started at `start` ([`started`]).
+#[must_use]
+pub fn is(pid: u32, start: u64) -> bool {
+    started(pid) == Some(start)
+}
+
+/// The process group `pid` belongs to; `None` when it does not exist.
+#[must_use]
+pub fn group_of(pid: u32) -> Option<u32> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    // SAFETY: getpgid only reads the process table.
+    let group = unsafe { libc::getpgid(pid) };
+    u32::try_from(group).ok()
+}
+
+/// Every descendant of `root` (not `root` itself), from one `ps` snapshot.
+#[must_use]
+pub fn descendants(root: u32) -> Vec<u32> {
+    let mut members = tree(&table(), root);
+    members.remove(0);
+    members
+}
+
 /// The machine's physical memory in bytes; `0` when the host does not say.
 #[must_use]
 pub fn physical_memory() -> u64 {
