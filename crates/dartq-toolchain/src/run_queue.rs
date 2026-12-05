@@ -13,8 +13,11 @@
 //! * **Joining.** A contender creates `t-<seq>-<rand>.lock` under
 //!   `<root>/queue/<name>/tickets/`, `seq` one past the highest present
 //!   (two racers may read the same one; the random suffix keeps their
-//!   files apart), and holds an exclusive lock on it for its whole queue
-//!   life, waiting and running alike.
+//!   files apart). The ticket stands only if a scan after its creation
+//!   finds none sorting after it — else it is drawn again — so a ticket
+//!   never sorts ahead of one admitted before it existed. The contender
+//!   holds an exclusive lock on it for its whole queue life, waiting and
+//!   running alike.
 //! * **Classifying.** Every 200 ms a waiter orders the tickets by (seq,
 //!   rand) and probes each with one non-blocking lock attempt on a fresh
 //!   descriptor, closed at once. A ticket is *active* while its lock is
@@ -282,27 +285,44 @@ fn classify(path: &Path, stale: Duration) -> io::Result<Option<State>> {
     }))
 }
 
-/// Creates this contender's ticket: one past the highest seq present, and
-/// a random suffix so racers that read the same seq still make distinct
-/// files. `create_new` refuses an existing name; a collision draws again.
+/// Creates this contender's ticket: one past the highest ticket present,
+/// and a random suffix so racers that read the same seq still make
+/// distinct files. `create_new` refuses an existing name; a collision
+/// draws again.
+///
+/// The seq read goes stale while the file is created: others may join
+/// and be admitted meanwhile, and a ticket created behind their backs
+/// with a lower key would sort ahead of runners whose scans never saw it.
+/// So a created ticket stands only if a scan after its creation finds
+/// none sorting after it; otherwise it is dropped and drawn again past
+/// the newest. A ticket that stands sorts after every ticket alive then,
+/// and every ticket created later sorts after it, so a runner's scan has
+/// seen every ticket ever ahead of it.
 fn join(dir: &Path) -> io::Result<Ticket> {
+    let mut mine = None;
     loop {
-        let mut seq = 0;
+        let mut last = None;
         for entry in fs::read_dir(dir)? {
-            if let Some(ticket) = Ticket::parse(&entry?.file_name()) {
-                seq = seq.max(ticket.seq);
+            last = last.max(Ticket::parse(&entry?.file_name()));
+        }
+        if let Some(ticket) = mine.take() {
+            if last == Some(ticket) {
+                return Ok(ticket);
             }
+            fs::remove_file(dir.join(ticket.file_name()))?;
         }
         let ticket = Ticket {
-            seq: seq + 1,
+            seq: last.map_or(0, |last| last.seq) + 1,
             rand: random_u64(),
         };
+        #[cfg(test)]
+        tests::before_create();
         match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(dir.join(ticket.file_name()))
         {
-            Ok(_) => return Ok(ticket),
+            Ok(_) => mine = Some(ticket),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -356,11 +376,25 @@ impl Ticket {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
 
     use super::*;
+
+    thread_local! {
+        /// Runs once, the next time this thread's `join` has read the
+        /// directory and is about to create its ticket.
+        static BEFORE_CREATE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    pub(super) fn before_create() {
+        if let Some(pause) = BEFORE_CREATE.with(|hook| hook.borrow_mut().take()) {
+            pause();
+        }
+    }
 
     /// Several polls: long enough for a contender that could be admitted
     /// to have been.
@@ -458,6 +492,100 @@ mod tests {
             2,
             "never more than two at once"
         );
+    }
+
+    /// A contender that read the directory before two others joined, and
+    /// creates its ticket only once both run, draws a seq that sorts
+    /// ahead of a runner: it must still wait behind both.
+    #[test]
+    fn a_late_ticket_never_sorts_ahead_of_a_runner() {
+        let root = tempfile::tempdir().expect("queue root");
+        let (read, has_read) = mpsc::channel();
+        let (resume, paused) = mpsc::channel::<()>();
+        let (admitted, admissions) = mpsc::channel();
+        let path = root.path().to_path_buf();
+        let late = thread::spawn(move || {
+            BEFORE_CREATE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    read.send(()).expect("report the read");
+                    paused.recv().expect("resume");
+                }));
+            });
+            let guard = acquire("test", &path, 2).expect("the late contender is admitted");
+            admitted.send(()).expect("report the admission");
+            drop(guard);
+        });
+        has_read
+            .recv_timeout(BOUND)
+            .expect("the late contender read the empty directory");
+        let first = acquire("test", root.path(), 2).expect("the first runner is admitted");
+        let second = acquire("test", root.path(), 2).expect("the second runner is admitted");
+        resume.send(()).expect("resume the late contender");
+        assert!(
+            admissions.recv_timeout(SETTLE).is_err(),
+            "the late contender waits while two run"
+        );
+        drop(first);
+        admissions
+            .recv_timeout(BOUND)
+            .expect("the late contender is admitted once one leaves");
+        drop(second);
+        late.join().expect("late contender");
+    }
+
+    /// Set in a child process of `caps_runs_across_processes`: the queue
+    /// root it contends under.
+    const CHILD_ENV: &str = "DARTQ_RUN_QUEUE_CHILD";
+    /// The cap the child processes contend under.
+    const CHILD_MAX: usize = 2;
+
+    /// The child half of `caps_runs_across_processes` (a no-op in a plain
+    /// test run): a few admissions in a row, each marking itself live
+    /// under `<root>/live` while it holds its guard and counting the
+    /// markers present — never more than the cap.
+    #[test]
+    fn queue_child() {
+        let Some(root) = std::env::var_os(CHILD_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let live = root.join("live");
+        let marker = live.join(std::process::id().to_string());
+        for _ in 0..3 {
+            let guard = acquire("test", &root, CHILD_MAX).expect("admitted");
+            fs::write(&marker, b"").expect("mark this run live");
+            let running = fs::read_dir(&live).expect("live markers").count();
+            thread::sleep(Duration::from_millis(20));
+            fs::remove_file(&marker).expect("unmark this run");
+            drop(guard);
+            assert!(running <= CHILD_MAX, "{running} ran at once");
+        }
+    }
+
+    /// Child processes started together contend for two places: none ever
+    /// sees more than two runs at once.
+    #[test]
+    fn caps_runs_across_processes() {
+        let root = tempfile::tempdir().expect("queue root");
+        fs::create_dir_all(root.path().join("live")).expect("live markers dir");
+        let exe = std::env::current_exe().expect("the test binary");
+        let children: Vec<_> = (0..8)
+            .map(|_| {
+                Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "run_queue::tests::queue_child",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD_ENV, root.path())
+                    .stdout(std::process::Stdio::null())
+                    .spawn()
+                    .expect("spawn a contender")
+            })
+            .collect();
+        for mut child in children {
+            let status = child.wait().expect("a contender exits");
+            assert!(status.success(), "a contender saw the cap exceeded");
+        }
     }
 
     /// A ticket unlocked and past the stale age is a dead holder: the

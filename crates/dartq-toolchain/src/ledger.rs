@@ -1058,8 +1058,13 @@ impl Lease {
 
     /// Names the process tree this lease accounts for, once spawned.
     pub fn track(&mut self, pid: u32) {
+        // Rewritten under the gate lock, as in `record_peak_with_source`:
+        // a scan that read the record truncated would skip the holder and
+        // admit past its slot.
+        let gate = open_gate(&self.dir).and_then(|gate| gate.lock().map(|()| gate));
         self.record.pid = Some(pid);
         self.write();
+        drop(gate);
     }
 
     /// Marks the holder used now: release order is least recently used.
@@ -3905,5 +3910,31 @@ mod tests {
         unsafe { std::env::set_var(CAP_ENV, "1") };
         assert_eq!(cap(3), 1);
         unsafe { std::env::remove_var(CAP_ENV) };
+    }
+
+    /// `track` rewrites a record only under the gate lock, so an admission
+    /// scan never reads it truncated and loses a running holder's slot.
+    #[test]
+    fn tracking_a_tree_waits_for_the_gate() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let mut lease = held(dir.path(), slot(Face::AnalysisServer, "a", 1, true));
+        let gate = open_gate(dir.path()).expect("gate");
+        gate.lock().expect("an admission holds the gate");
+        let (rewritten, rewrites) = mpsc::channel();
+        let tracker = std::thread::spawn(move || {
+            lease.track(4242);
+            rewritten.send(()).expect("report the rewrite");
+            lease
+        });
+        assert!(
+            rewrites.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the record is not rewritten while an admission scans"
+        );
+        drop(gate);
+        rewrites
+            .recv_timeout(Duration::from_secs(10))
+            .expect("rewritten once the gate is free");
+        let lease = tracker.join().expect("tracker");
+        assert_eq!(lease.record.pid, Some(4242));
     }
 }
