@@ -47,6 +47,12 @@
 # clean). The SDK is --sdk, else $DART_SDK, else the fvm default's; dartq
 # is ./target/release/dartq (cargo build --release -p dartq-cli).
 #
+# Plugin hosts: --plugin-hosts DIR shares one plugin-host cache across the
+# invocation's runs. A cold host build can outlast a run, and a run's end
+# stops a build still going, so such an invocation first builds the host in
+# a session that waits for it (--warm-timeout; --warm-plugin-hosts does
+# only that and exits, for a CI step with its own clock).
+#
 # Isolation: every run (and every shrink trial) gets a private state root
 # — XDG_CACHE_HOME, DARTQ_CACHE_DIR and a copy of the dartq binary under
 # it — so the resident servers it starts are told apart by path and

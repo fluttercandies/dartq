@@ -1211,6 +1211,43 @@ def fuzz_seed(args, cache, label, seed, scenario=None):
     return summary
 
 
+def warm_plugin_hosts(args, cache):
+    """Builds the corpus's plugin host before any run. A run's end stops its
+    resident daemon, and with it a host build still going in the background,
+    so a cold build longer than one run would start over in the next; this
+    session stays until the sidecar serves. A stamp in the shared directory
+    (SDK, dartq binary, corpus) keeps a repeat invocation from warming again."""
+    digest = hashlib.sha256()
+    with open(args.dartq, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    ident = "%s %s %s" % (args.sdk_version, digest.hexdigest(), args.corpus)
+    stamp = os.path.join(args.plugin_hosts, ".warm")
+    if os.path.isfile(stamp) and open(stamp).read() == ident:
+        log("fuzz-parity: plugin hosts already warm")
+        return
+    session = Session(args, cache, "warm")
+    started = time.monotonic()
+    try:
+        command = session.faces.commands(args.target)[0]
+        while True:
+            rc, _, err, secs = run(command, session.tree.root, session.faces.env, args.timeout)
+            note = next((line for line in err.splitlines() if "plugin sidecar" in line), "")
+            log("fuzz-parity: warm-up analyze rc=%s %.1fs %s" % (rc, secs, note.strip() or "(no sidecar note)"))
+            if "plugin sidecar on" in note:
+                break
+            if "still building" not in note:
+                raise SystemExit("fuzz-parity: the plugin sidecar does not serve this corpus: %s" % (note.strip() or err[-400:]))
+            if time.monotonic() - started > args.warm_timeout:
+                raise SystemExit("fuzz-parity: the plugin host was not ready after %ds" % args.warm_timeout)
+            time.sleep(5)
+    finally:
+        session.close()
+    with open(stamp, "w") as f:
+        f.write(ident)
+    log("fuzz-parity: plugin hosts warm in %.0fs" % (time.monotonic() - started))
+
+
 def main():
     parser = argparse.ArgumentParser(prog="scripts/fuzz-parity.sh")
     parser.add_argument("--face", choices=["analyze", "test"], help="default analyze (or the scenario's)")
@@ -1235,6 +1272,8 @@ def main():
     parser.add_argument("--shrink-budget", type=int, default=24, help="replay trials the shrinker may spend")
     parser.add_argument("--keep", action="store_true", help="keep the scratch state directories")
     parser.add_argument("--plugin-hosts", help="a directory every run links its plugin-host cache to, so the sidecar host builds once (default: private per run)")
+    parser.add_argument("--warm-plugin-hosts", action="store_true", help="only build the corpus's plugin host into --plugin-hosts (waiting for a slow build), then exit; a run with --plugin-hosts does this first when needed")
+    parser.add_argument("--warm-timeout", type=int, default=1500, help="seconds the warm-up waits for a host build")
     args = parser.parse_args()
 
     docs = []
@@ -1273,9 +1312,15 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     cache = OracleCache(args.oracle_cache)
 
+    if args.warm_plugin_hosts and not args.plugin_hosts:
+        raise SystemExit("fuzz-parity: --warm-plugin-hosts needs --plugin-hosts")
     if args.plugin_hosts:
         args.plugin_hosts = os.path.realpath(args.plugin_hosts)
         os.makedirs(args.plugin_hosts, exist_ok=True)
+        if args.face == "analyze" and not args.in_place:
+            warm_plugin_hosts(args, cache)
+        if args.warm_plugin_hosts:
+            return 0
     if docs:
         runs = [(os.path.splitext(os.path.basename(path))[0], doc.get("seed", 0), doc["steps"]) for path, doc in docs]
     else:

@@ -114,6 +114,7 @@ jobs:
   # (`scripts/fuzz-parity.sh --corpus <path> --steps N --seed S`).
   fuzz-parity:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
@@ -126,12 +127,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - uses: dart-lang/setup-dart@v1
+        id: dart
         with:
           sdk: 3.12.2
+      # The plugin host (pub get + AOT compile of the plugin entrypoint) and
+      # the pub cache behind it are the cold cost of this job: keep both
+      # between runs, keyed on the Dart version and on the inputs that
+      # decide a host (the corpus's plugin and the sidecar's generated
+      # sources).
+      - name: Point the pub cache at the cached directory
+        run: echo "PUB_CACHE=$RUNNER_TEMP/pub-cache" >> "$GITHUB_ENV"
+      - name: Restore plugin hosts and pub cache
+        id: hosts-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/plugin-hosts
+            ${{ runner.temp }}/pub-cache
+          key: fuzz-hosts-${{ runner.os }}-dart-${{ steps.dart.outputs.dart-version }}-${{ hashFiles('tests/fuzz/workspace/**', 'crates/dartq-analyzer-host/src/sidecar/**') }}
       - name: Build dartq
         run: cargo build -p dartq-cli --release
+      # Built once, on its own clock: a run's end stops its resident
+      # daemon and any host build still going, so a cold build longer than
+      # one scenario would otherwise start over in every scenario.
+      - name: Warm the plugin host
+        timeout-minutes: 20
+        run: |
+          sdk="$(dirname "$(dirname "$(command -v dart)")")"
+          scripts/fuzz-parity.sh --sdk "$sdk" --plugin-hosts "$RUNNER_TEMP/plugin-hosts" --warm-plugin-hosts
+      - name: Save plugin hosts and pub cache
+        if: steps.hosts-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/plugin-hosts
+            ${{ runner.temp }}/pub-cache
+          key: ${{ steps.hosts-cache.outputs.cache-primary-key }}
       - name: Fuzz parity (fixed seeds)
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           sdk="$(dirname "$(dirname "$(command -v dart)")")"
           hosts="$RUNNER_TEMP/plugin-hosts"
