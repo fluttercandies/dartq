@@ -188,14 +188,24 @@ def run(cmd, cwd, env, timeout):
 
 def own_processes(marker):
     """Pids whose command line names `marker` (this run's private state
-    root, so only processes this harness started)."""
-    out = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True, text=True).stdout
-    pids = []
+    root, or the shared plugin-host directory), except this process and its
+    ancestors: the shell that launched the harness names the same
+    `--plugin-hosts` path on its own command line, and stopping it ends the
+    invoking step."""
+    out = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,command="], capture_output=True, text=True).stdout
+    parent, named = {}, []
     for line in out.splitlines():
-        pid, _, command = line.strip().partition(" ")
-        if marker in command and pid.isdigit() and int(pid) != os.getpid():
-            pids.append(int(pid))
-    return pids
+        fields = line.split(None, 2)
+        if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+            parent[int(fields[0])] = int(fields[1])
+            if marker in fields[2]:
+                named.append(int(fields[0]))
+    ancestors = set()
+    pid = os.getpid()
+    while pid in parent and pid not in ancestors:
+        ancestors.add(pid)
+        pid = parent[pid]
+    return [pid for pid in named if pid not in ancestors]
 
 
 def stop_processes(marker):
