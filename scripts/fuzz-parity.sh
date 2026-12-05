@@ -24,6 +24,10 @@
 # `pub get` (package_config), plugin rule source edits, edits to the file
 # the plugin reads (listed.txt), mixed multi-file rounds, file reverts,
 # plain reruns and resident kills (a successor serving from the caches).
+# --cold P stops the residents after a step's edits with probability P,
+# so the ask finds no daemon: dartq runs with the library cache on and
+# answer records off, and `checkout` steps write the tree back to an
+# earlier cold step's state (a branch switch and back).
 # test steps: added/renamed/red/skipped/grouped tests, library and helper
 # edits, fixture files a test reads, added/deleted suites, compile errors,
 # reverts, reruns; whole-directory and single-suite aims.
@@ -35,6 +39,7 @@
 # Usage:
 #   scripts/fuzz-parity.sh [--face analyze|test] [--corpus DIR] [--target REL]
 #                          [--steps N] [--seed S]... [--ops k1,k2] [--in-place]
+#                          [--cold P] [--library-cache]
 #   scripts/fuzz-parity.sh --face analyze --scenario target/evidence/.../repro.json
 #
 # Defaults: --face analyze over tests/fuzz/workspace (a pub workspace with

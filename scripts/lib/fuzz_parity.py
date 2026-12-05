@@ -28,6 +28,7 @@ is printed.
 
 import argparse
 import hashlib
+import glob
 import json
 import os
 import random
@@ -276,6 +277,7 @@ def test_rows(text, root):
 
 
 VERDICT = re.compile(r"^\S+ → (\w+)", re.M)
+LIBRARY_EVENT = re.compile(r"library cache (hit|miss|saved|not saved|off)(?: for this tree)?(?: \((?:\d+ new of \d+ entries|\d+ libraries)\))?(?: \(([^();]*?)(?: \(|;|\)|$))?")
 
 
 class Faces:
@@ -295,6 +297,11 @@ class Faces:
         if args.flutter:
             env["PATH"] = os.path.dirname(args.flutter) + os.pathsep + env["PATH"]
             env["DARTQ_FLUTTER"] = args.flutter
+        if args.face == "analyze" and args.library_cache:
+            # The daemon-absent steps exercise the library cache: the
+            # answered-turn record would answer an unchanged tree first.
+            env["DARTQ_LIBRARY_CACHE"] = "1"
+            env["DARTQ_ANSWER_RECORD"] = "0"
         self.env = env
         self.dart = os.path.join(sdk_bin, "dart")
         self.dartq = os.path.join(state, "bin", "dartq")
@@ -464,7 +471,12 @@ class Generator:
         self.counter = 0
         kinds = ANALYZE_KINDS if self.face == "analyze" else TEST_KINDS
         allowed = set(args.ops.split(",")) if args.ops else None
+        if self.face == "analyze" and args.cold:
+            # A checkout returns the tree to a state an earlier step left:
+            # the branch switch the library cache answers from its entries.
+            kinds = {**kinds, "checkout": 6}
         self.kinds = {k: w for k, w in kinds.items() if allowed is None or k in allowed}
+        self.history = []
         if not self.kinds:
             raise SystemExit("fuzz-parity: --ops leaves no operation kind")
 
@@ -508,6 +520,19 @@ class Generator:
         return {"op": "write", "path": rel, "text": text}
 
     def step(self, apply):
+        """One step (see `draw`); with probability --cold its ask finds no
+        resident: the step ends by stopping the residents, so dartq answers
+        from a fresh daemon — the library cache's path."""
+        step = self.draw(apply)
+        if self.face == "analyze" and self.args.cold and self.rng.random() < self.args.cold:
+            kill = [{"op": "kill_residents"}]
+            apply(kill)
+            step = {**step, "kind": "cold:" + step["kind"], "ops": step["ops"] + kill}
+            # A cold ask's tree is one the library cache keeps entries of.
+            self.history.append({rel: self.tree.read(rel) for rel in self.tree.journal})
+        return step
+
+    def draw(self, apply):
         """One step: draws a kind, generates its operations against the
         current tree and applies them through `apply` — a mixed step part by
         part, so each later part sees the earlier parts' writes."""
@@ -549,6 +574,23 @@ class Generator:
 
     def op_kill_residents(self):
         return [{"op": "kill_residents"}]
+
+    def op_checkout(self):
+        """Writes the tree back to the state an earlier cold step left."""
+        if not self.history:
+            return None
+        past = self.pick(self.history)
+        ops = []
+        for rel in sorted(set(self.tree.journal) | set(past)):
+            if rel in past:
+                want = past[rel]
+            else:
+                original = self.tree.journal[rel]
+                want = None if original is None else original.decode("utf-8", "replace")
+            if want == self.tree.read(rel):
+                continue
+            ops.append({"op": "delete", "path": rel} if want is None else self.write(rel, want))
+        return ops or None
 
     def op_revert_fz(self):
         """Drops one fz-marked line or restores one fz-off line: only files
@@ -1002,6 +1044,7 @@ class Session:
             self.tree = Tree(root)
             self.faces.tree = self.tree
         self.verdicts = {}
+        self.event_offsets = {}
         self.checked = False
 
     def check(self, step, index, evidence, notes):
@@ -1014,6 +1057,15 @@ class Session:
             dq_rows = ["<unreadable output: %s>" % out[:200].replace("\n", " ")]
         for verdict in VERDICT.findall(err):
             self.verdicts[verdict] = self.verdicts.get(verdict, 0) + 1
+        events = self.library_events()
+        # A miss writes its entries after the reply: let the daemon finish
+        # before the next step edits the tree under it or stops it.
+        deadline = time.monotonic() + 120
+        while events and events[-1].startswith("library miss") and time.monotonic() < deadline:
+            time.sleep(0.2)
+            events += self.library_events()
+        for event in events:
+            self.verdicts[event] = self.verdicts.get(event, 0) + 1
         key = self.tree.key(self.args.face, target, self.args.sdk_version, self.faces.flutter)
         entry = self.cache.get(key)
         oracle_secs = 0.0
@@ -1050,6 +1102,29 @@ class Session:
                 with open(os.path.join(evidence, "step%03d.dartq.err" % index), "w") as f:
                     f.write(err)
         return result
+
+    def library_events(self):
+        """The library-cache events the daemons logged since the last call:
+        `library hit`, `library miss`, `library saved`, `library off` ..."""
+        out = []
+        for path in glob.glob(os.path.join(self.state, "xdg", "dartq", "analyzer", "daemons", "*", "events.log")):
+            try:
+                with open(path) as f:
+                    text = f.read()
+            except OSError:
+                continue
+            seen = self.event_offsets.get(path, 0)
+            if len(text) < seen:
+                seen = 0
+            self.event_offsets[path] = len(text)
+            for line in text[seen:].splitlines():
+                found = LIBRARY_EVENT.search(line)
+                if found:
+                    why = found.group(2)
+                    # The reason's shape, without the paths it names.
+                    why = re.sub(r"[\w./-]*/[\w./-]*|\{[^}]*\}|[0-9a-f]{16,}", "*", why).strip() if why else ""
+                    out.append("library " + found.group(1) + (" (" + why + ")" if why else ""))
+        return out
 
     def play(self, steps, evidence=None):
         """Replays `steps` up to the first divergence: the per-step results."""
@@ -1216,7 +1291,8 @@ def fuzz_seed(args, cache, label, seed, scenario=None):
             json.dump(scenario_doc(args, minimal, seed), f, indent=1)
         summary["repro"] = repro
         summary["repro_steps"] = len(minimal)
-        summary["repro_command"] = "scripts/fuzz-parity.sh --face %s --corpus %s --target %s --scenario %s" % (args.face, args.corpus, args.target, repro)
+        summary["repro_command"] = "scripts/fuzz-parity.sh --face %s --corpus %s --target %s%s --scenario %s" % (
+            args.face, args.corpus, args.target, " --library-cache" if args.library_cache else "", repro)
         log("[%s] DIVERGED at step %d (%s); reproduction: %d step(s)\n  %s" % (label, failure + 1, steps[failure]["kind"], len(minimal), summary["repro_command"]))
     return summary
 
@@ -1268,6 +1344,8 @@ def main():
     parser.add_argument("--seed", type=int, action="append", help="repeatable; each seed is one independent run (default 1)")
     parser.add_argument("--scenario", action="append", help="replay a saved scenario file instead of generating steps (repeatable; each one an independent run)")
     parser.add_argument("--ops", help="comma-separated operation kinds to draw from (default: all of the face's)")
+    parser.add_argument("--cold", type=float, default=0.0, help="analyze: the probability a step's ask finds no resident (its residents are stopped after the edit); implies --library-cache (default 0)")
+    parser.add_argument("--library-cache", action="store_true", help="analyze: run dartq with the library cache on and answer records off")
     parser.add_argument("--sdk", help="Dart SDK root (default: $DART_SDK, else the fvm default's)")
     parser.add_argument("--flutter", help="flutter executable for a Flutter corpus (default: the one beside the SDK)")
     parser.add_argument("--dartq", default=os.path.join(REPO, "target", "release", "dartq"))
@@ -1285,6 +1363,7 @@ def main():
     parser.add_argument("--warm-plugin-hosts", action="store_true", help="only build the corpus's plugin host into --plugin-hosts (waiting for a slow build), then exit; a run with --plugin-hosts does this first when needed")
     parser.add_argument("--warm-timeout", type=int, default=1500, help="seconds the warm-up waits for a host build")
     args = parser.parse_args()
+    args.library_cache = args.library_cache or args.cold > 0
 
     docs = []
     for path in args.scenario or []:
@@ -1355,7 +1434,7 @@ def main():
         len(summaries), steps, len(failed), cache.hits, cache.misses, report["seconds"]))
     for s in summaries:
         if s.get("verdicts"):
-            log("  seed %s test verdicts: %s" % (s["seed"], ", ".join("%s %d" % kv for kv in sorted(s["verdicts"].items()))))
+            log("  seed %s verdicts: %s" % (s["seed"], ", ".join("%s %d" % kv for kv in sorted(s["verdicts"].items()))))
     for s in failed:
         log("  seed %s diverged at step %d (%s): %s" % (s["seed"], s["failed_step"], s["kind"], s["repro_command"]))
     log("  summary: %s" % os.path.join(args.out, "summary.json"))
