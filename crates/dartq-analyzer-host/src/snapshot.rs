@@ -92,6 +92,12 @@ impl Stat {
         }
     }
 
+    /// The stamp fields as [`Snapshot::stamps`] spells them: size,
+    /// mtime, dev, ino.
+    pub(crate) fn stamp(&self) -> (u64, u64, u64, u64) {
+        (self.size, self.mtime_ns, self.dev, self.ino)
+    }
+
     /// The file's size — the ledger's sizing figure.
     fn size(&self) -> u64 {
         self.size
@@ -1121,7 +1127,7 @@ fn package_roots(config: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1142,7 +1148,7 @@ fn percent_decode(text: &str) -> String {
 }
 
 /// `..` and `.` folded without touching the file system.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

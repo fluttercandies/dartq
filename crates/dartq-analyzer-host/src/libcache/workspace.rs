@@ -1,0 +1,1123 @@
+//! The library cache's view of one served tree: every walked file read
+//! once, the library graph over the Dart files, and one key per library.
+//!
+//! A library's key is
+//!
+//! * the environment key ([`Workspace::env`]): the format version, the
+//!   SDK (root, version and the release files of the installation it
+//!   lives in), the served roots and the package-config
+//!   override, the content of every non-Dart analyzer input the walk
+//!   records (every options file and pubspec, every package config,
+//!   every `AndroidManifest.xml`), the options include chains outside
+//!   the walk, and what the pubspecs' path-like strings name on disk;
+//! * the library's path and the full content of each of its units;
+//! * the plugin mode tag of the answer (folded in last, by the store:
+//!   [`super::keyed`]), which pins a plugin host's build and the inputs
+//!   its plugin code read;
+//! * the signature of its library-graph cycle: the cycle members' API
+//!   signatures ([`super::signature`]) and resolved directive targets,
+//!   plus the signatures of the cycles they reach, transitively.
+//!
+//! That is the analyzer's resolved-unit key
+//! (`AnalysisDriver._getResolvedUnitSignature`) with every leg widened:
+//! it hashes one unit's content where this hashes all of them, the
+//! cycle's API signatures where this hashes stricter ones, one context's
+//! options and pubspec where this hashes all of them. Packages outside
+//! the walk — the pub cache and the SDK installation — are pinned by the
+//! package configs and the SDK legs, as the freshness walk itself
+//! assumes; a pub-cache package that depends on a walked package (a
+//! dependency override) makes the tree uncacheable.
+//!
+//! Paths in keys are relative to the base directory (the repository
+//! root), so two worktrees of one repository share entries.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use super::signature::{Edge, Facts};
+use super::{Hash, Uncacheable, hash_of};
+use crate::snapshot::lexical;
+
+/// The cache format; part of every key.
+pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-1";
+
+/// One walked stamp: path, size, mtime, dev, ino.
+pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64)>;
+
+/// What a workspace load reads beyond the walk.
+pub(crate) struct Inputs<'a> {
+    pub base: &'a Path,
+    pub roots: &'a [PathBuf],
+    pub packages: Option<&'a Path>,
+    pub sdk_root: &'a Path,
+    pub sdk_version: &'a str,
+    pub sdk_home: &'a Path,
+}
+
+/// One walked file.
+pub(crate) struct File {
+    pub path: PathBuf,
+    /// The path relative to the base, `/`-separated.
+    pub rel: String,
+    pub hash: Hash,
+    pub dart: bool,
+}
+
+/// One library: its key and its units (the library file first, then its
+/// parts), as indices into [`Workspace::files`].
+pub(crate) struct Library {
+    pub key: Hash,
+    pub units: Vec<usize>,
+}
+
+/// A loaded tree.
+pub(crate) struct Workspace {
+    pub base: PathBuf,
+    /// The served shape — the roots and the package override relative to
+    /// the base: the pack the entries live in.
+    pub shape: Hash,
+    pub files: Vec<File>,
+    /// The environment key every library key folds.
+    pub env: Hash,
+    /// The key of the non-Dart files' entry: the environment plus every
+    /// Dart file's directive URIs (the pubspec validators read which
+    /// packages the sources import).
+    pub inputs_key: Hash,
+    pub libraries: Vec<Library>,
+    /// The walk the load read under.
+    pub stamps: Stamps,
+    external: External,
+}
+
+/// What a load last learned of each file, by path: the identity it was
+/// read under (size, mtime, ctime, dev, ino — a write moves the ctime,
+/// which no tool can set back), the content hash, and the facts under a
+/// language version. A file whose identity holds is not read again: its
+/// stat is the proof its bytes are the hashed ones, the stamp the answer
+/// records and the freshness walk trust too.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Table {
+    entries: FxHashMap<PathBuf, Known>,
+    /// The package-config sets [`Configs::check_overrides`] passed.
+    #[serde(default)]
+    verified: Vec<Hash>,
+    #[serde(skip)]
+    pub dirty: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Known {
+    identity: [u64; 5],
+    hash: Hash,
+    /// The language version the facts were computed under (`None`: the
+    /// latest), and the facts.
+    facts: Option<(Option<(u32, u32)>, Option<Facts>)>,
+}
+
+impl Table {
+    /// The table the cache at `root` keeps for `base`, empty when there
+    /// is none.
+    pub(crate) fn open(root: &Path, base: &Path) -> Self {
+        std::fs::read(Self::path(root, base))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists the table when a load changed it.
+    pub(crate) fn save(&mut self, root: &Path, base: &Path) {
+        if !self.dirty {
+            return;
+        }
+        let bytes = serde_json::to_vec(self).expect("the table serializes");
+        if super::write(&Self::path(root, base), &bytes).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    fn path(root: &Path, base: &Path) -> PathBuf {
+        let name = hex::encode(super::hash_of(base.as_os_str().as_encoded_bytes()));
+        root.join("facts").join(format!("{name}.json"))
+    }
+}
+
+/// A file's identity: size, mtime, ctime (ns), dev, ino.
+fn identity(path: &Path) -> Option<[u64; 5]> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path)
+        .ok()
+        .filter(std::fs::Metadata::is_file)?;
+    let ns = |secs: i64, nsec: i64| {
+        u64::try_from(secs)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(nsec).unwrap_or(0))
+    };
+    Some([
+        meta.size(),
+        ns(meta.mtime(), meta.mtime_nsec()),
+        ns(meta.ctime(), meta.ctime_nsec()),
+        meta.dev(),
+        meta.ino(),
+    ])
+}
+
+impl Workspace {
+    /// Keys every library of the tree `stamps` walked. A file is read
+    /// only when `table` does not know it under its current identity;
+    /// every identity must be the walked stamp, before and after a read.
+    pub(crate) fn load(
+        inputs: &Inputs<'_>,
+        stamps: Stamps,
+        table: &mut Table,
+    ) -> Result<Self, Uncacheable> {
+        let base = inputs.base.to_path_buf();
+        let configs = Configs::read(&stamps, inputs.packages)?;
+        let seen: Vec<(Known, Option<Vec<u8>>)> = stamps
+            .par_iter()
+            .map(|(path, size, mtime, dev, ino)| {
+                let walked =
+                    |id: &[u64; 5]| [id[0], id[1], id[3], id[4]] == [*size, *mtime, *dev, *ino];
+                let before = identity(path).filter(walked).ok_or_else(|| {
+                    Uncacheable::new(format!("{} moved since the walk", path.display()))
+                })?;
+                let dart = path.extension().is_some_and(|ext| ext == "dart");
+                let version = dart.then(|| configs.version(path)).flatten();
+                if dart
+                    && let Some(known) = table.entries.get(path)
+                    && known.identity == before
+                    && known.facts.as_ref().is_some_and(|(at, _)| *at == version)
+                {
+                    return Ok((known.clone(), None));
+                }
+                let bytes =
+                    std::fs::read(path).map_err(|_| Uncacheable::new("an unreadable file"))?;
+                if identity(path) != Some(before) {
+                    return Err(Uncacheable::new(format!(
+                        "{} moved under the read",
+                        path.display()
+                    )));
+                }
+                let facts = dart.then(|| {
+                    let parsed = std::str::from_utf8(&bytes).ok().and_then(|source| {
+                        super::signature::facts(
+                            source,
+                            version.map(|(major, minor)| {
+                                dartq_language::LanguageVersion::new(major, minor)
+                            }),
+                        )
+                    });
+                    (version, parsed)
+                });
+                let known = Known {
+                    identity: before,
+                    hash: hash_of(&bytes),
+                    facts,
+                };
+                Ok((known, (!dart).then_some(bytes)))
+            })
+            .collect::<Result<_, _>>()?;
+        for ((path, ..), (known, _)) in stamps.iter().zip(&seen) {
+            if known.facts.is_some()
+                && table
+                    .entries
+                    .get(path)
+                    .is_none_or(|old| old.identity != known.identity || old.facts != known.facts)
+            {
+                table.entries.insert(path.clone(), known.clone());
+                table.dirty = true;
+            }
+        }
+        let files: Vec<File> = stamps
+            .iter()
+            .zip(&seen)
+            .map(|((path, ..), (known, _))| File {
+                path: path.clone(),
+                rel: relative(&base, path),
+                hash: known.hash,
+                dart: known.facts.is_some(),
+            })
+            .collect();
+        let mut facts: Vec<Option<&Facts>> = Vec::with_capacity(files.len());
+        for (file, (known, _)) in files.iter().zip(&seen) {
+            match &known.facts {
+                None => facts.push(None),
+                Some((_, Some(found))) => facts.push(Some(found)),
+                Some((_, None)) => return Err(Uncacheable::new(format!("unparsed {}", file.rel))),
+            }
+        }
+        let read: Vec<&[u8]> = seen
+            .iter()
+            .map(|(_, bytes)| bytes.as_deref().unwrap_or_default())
+            .collect();
+        let index: FxHashMap<&Path, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(at, file)| (file.path.as_path(), at))
+            .collect();
+        let external = External::new(inputs.sdk_home);
+        // The verdict is a function of the configs and the pinned
+        // packages they name: kept in the table under the configs' bytes.
+        let mut verdict = blake3::Hasher::new();
+        add(&mut verdict, inputs.sdk_home.as_os_str().as_encoded_bytes());
+        for config in configs.configs.iter().chain(&configs.over) {
+            add(&mut verdict, &config.hash);
+        }
+        let verdict = finish(&verdict);
+        if !table.verified.contains(&verdict) {
+            configs.check_overrides(&external)?;
+            table.verified.push(verdict);
+            table.dirty = true;
+        }
+        let resolver = Resolver {
+            base: &base,
+            index: &index,
+            files: &files,
+            configs: &configs,
+            external: &external,
+        };
+        let env = environment(inputs, &files, &read, &configs, &resolver)?;
+        // Each Dart file's resolved edges.
+        let edges: Vec<Vec<(Edge, String, Vec<Target>)>> = files
+            .par_iter()
+            .zip(&facts)
+            .map(|(file, facts)| {
+                facts
+                    .iter()
+                    .flat_map(|facts| &facts.uris)
+                    .map(|(edge, uri)| {
+                        let targets = resolver.resolve(&file.path, uri).map_err(|why| {
+                            Uncacheable::new(format!("{} ({uri} from {})", why.0, file.rel))
+                        })?;
+                        Ok((*edge, uri.clone(), targets))
+                    })
+                    .collect::<Result<Vec<_>, Uncacheable>>()
+            })
+            .collect::<Result<_, _>>()?;
+        let mut inputs_hasher = blake3::Hasher::new();
+        add(&mut inputs_hasher, FORMAT);
+        add(&mut inputs_hasher, &env);
+        // Each Dart file's own leg: its API signature beside its edges.
+        let own: Vec<Hash> = files
+            .iter()
+            .enumerate()
+            .map(|(at, file)| {
+                let Some(facts) = facts[at] else {
+                    return [0; 16];
+                };
+                let mut hasher = blake3::Hasher::new();
+                add(&mut hasher, &facts.api);
+                add(&mut inputs_hasher, file.rel.as_bytes());
+                for (edge, uri, targets) in &edges[at] {
+                    add(&mut hasher, &[*edge as u8]);
+                    add(&mut hasher, uri.as_bytes());
+                    add(&mut inputs_hasher, uri.as_bytes());
+                    for target in targets {
+                        add(&mut hasher, resolver.spell(target).as_bytes());
+                    }
+                }
+                finish(&hasher)
+            })
+            .collect();
+        let inputs_key = finish(&inputs_hasher);
+        let graph: Vec<Vec<usize>> = edges
+            .iter()
+            .map(|edges| {
+                let mut out: Vec<usize> = edges
+                    .iter()
+                    .flat_map(|(_, _, targets)| targets)
+                    .filter_map(|target| match target {
+                        Target::File(at) => Some(*at),
+                        Target::Leaf(_) => None,
+                    })
+                    .collect();
+                out.sort_unstable();
+                out.dedup();
+                out
+            })
+            .collect();
+        let dart: Vec<bool> = files.iter().map(|file| file.dart).collect();
+        let cycle = cycle_signatures(&graph, &dart, &files, &own);
+        let libraries = libraries(&files, &facts, &edges, &env, &cycle)?;
+        let mut shape = blake3::Hasher::new();
+        add(&mut shape, FORMAT);
+        let mut roots: Vec<String> = inputs
+            .roots
+            .iter()
+            .map(|root| relative(&base, root))
+            .collect();
+        roots.sort();
+        for root in &roots {
+            add(&mut shape, root.as_bytes());
+        }
+        add(
+            &mut shape,
+            inputs
+                .packages
+                .map(|packages| relative(&base, packages))
+                .unwrap_or_default()
+                .as_bytes(),
+        );
+        let shape = finish(&shape);
+        Ok(Self {
+            base,
+            shape,
+            files,
+            env,
+            inputs_key,
+            libraries,
+            stamps,
+            external,
+        })
+    }
+
+    /// Whether `path` lies in the pub cache or the SDK installation —
+    /// pinned by the environment key.
+    pub(crate) fn pinned(&self, path: &Path) -> bool {
+        self.external.pinned(path)
+    }
+
+    /// The file at `path`, if the load read it.
+    pub(crate) fn file(&self, path: &Path) -> Option<&File> {
+        self.files
+            .binary_search_by(|file| file.path.as_path().cmp(path))
+            .ok()
+            .map(|at| &self.files[at])
+    }
+}
+
+/// `path` relative to `base`, `/`-separated; a path sharing no prefix
+/// with the base keeps its absolute spelling.
+pub(crate) fn relative(base: &Path, path: &Path) -> String {
+    if let Ok(rest) = path.strip_prefix(base) {
+        return rest.to_string_lossy().replace('\\', "/");
+    }
+    let mut up = 0;
+    let mut ancestor = base;
+    while let Some(parent) = ancestor.parent() {
+        up += 1;
+        if parent.parent().is_none() {
+            break;
+        }
+        if let Ok(rest) = path.strip_prefix(parent) {
+            let mut out = "../".repeat(up);
+            out.push_str(&rest.to_string_lossy());
+            return out;
+        }
+        ancestor = parent;
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn add(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    crate::add(hasher, bytes);
+}
+
+fn finish(hasher: &blake3::Hasher) -> Hash {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    out
+}
+
+/// A resolved directive target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    /// A walked Dart file.
+    File(usize),
+    /// A target the key spells instead of hashing: a `dart:` library, a
+    /// pub-cache or SDK file, a missing file, an unknown package.
+    Leaf(String),
+}
+
+/// The package configs of the tree. A file resolves through the
+/// `--packages` override when there is one, else through the nearest
+/// `.dart_tool/package_config.json` above it — the analyzer's own
+/// choice; the walk records every candidate.
+struct Configs {
+    /// Deepest first.
+    configs: Vec<Config>,
+    over: Option<Config>,
+}
+
+struct Config {
+    /// The directory holding `.dart_tool/`.
+    dir: PathBuf,
+    /// The config's content hash.
+    hash: Hash,
+    /// Each package's `package:` directory.
+    packages: FxHashMap<String, PathBuf>,
+    /// Each package root with its language version, deepest first.
+    versions: Vec<(PathBuf, (u32, u32))>,
+}
+
+impl Config {
+    fn read(path: &Path) -> Result<Self, Uncacheable> {
+        #[derive(serde::Deserialize)]
+        struct File {
+            packages: Vec<Package>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Package {
+            name: String,
+            root_uri: String,
+            package_uri: Option<String>,
+            language_version: Option<String>,
+        }
+        let bytes = std::fs::read(path).map_err(|_| Uncacheable::new("package config"))?;
+        let file: File = serde_json::from_slice(&bytes)
+            .map_err(|_| Uncacheable::new("unparsable package config"))?;
+        // Relative roots resolve against the config's own directory.
+        let tool = path.parent().expect("a config file's directory");
+        let mut out = Self {
+            dir: tool.parent().unwrap_or(tool).to_path_buf(),
+            hash: hash_of(&bytes),
+            packages: FxHashMap::default(),
+            versions: Vec::new(),
+        };
+        for package in file.packages {
+            let root = match package.root_uri.strip_prefix("file://") {
+                Some(absolute) => PathBuf::from(crate::snapshot::percent_decode(absolute)),
+                None if package.root_uri.contains(':') => {
+                    return Err(Uncacheable::new("package root scheme"));
+                }
+                None => tool.join(crate::snapshot::percent_decode(&package.root_uri)),
+            };
+            let root = lexical(&root);
+            let lib = package.package_uri.as_deref().unwrap_or("lib/");
+            if lib.contains(':') {
+                return Err(Uncacheable::new("package uri scheme"));
+            }
+            if let Some(version) = package.language_version.as_deref() {
+                let parsed = version
+                    .split_once('.')
+                    .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
+                    .ok_or_else(|| Uncacheable::new("a package language version"))?;
+                out.versions.push((root.clone(), parsed));
+            }
+            let lib = lexical(&root.join(crate::snapshot::percent_decode(lib)));
+            out.packages.insert(package.name, lib);
+        }
+        out.versions
+            .sort_by_key(|(root, _)| std::cmp::Reverse(root.components().count()));
+        Ok(out)
+    }
+}
+
+impl Configs {
+    fn read(stamps: &Stamps, packages: Option<&Path>) -> Result<Self, Uncacheable> {
+        let mut configs = stamps
+            .iter()
+            .filter(|(path, ..)| path.ends_with(".dart_tool/package_config.json"))
+            .map(|(path, ..)| Config::read(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        configs.sort_by_key(|config| std::cmp::Reverse(config.dir.components().count()));
+        Ok(Self {
+            configs,
+            over: packages.map(Config::read).transpose()?,
+        })
+    }
+
+    /// The config `path` resolves through.
+    fn governing(&self, path: &Path) -> Option<&Config> {
+        self.over.as_ref().or_else(|| {
+            self.configs
+                .iter()
+                .find(|config| path.starts_with(&config.dir))
+        })
+    }
+
+    /// The `package:` directory of `name` as `path` resolves it.
+    fn lib(&self, path: &Path, name: &str) -> Option<&Path> {
+        self.governing(path)?
+            .packages
+            .get(name)
+            .map(PathBuf::as_path)
+    }
+
+    /// The language version of the package `path` belongs to: the
+    /// deepest package root of its config holding it.
+    fn version(&self, path: &Path) -> Option<(u32, u32)> {
+        self.governing(path)?
+            .versions
+            .iter()
+            .find(|(root, _)| path.starts_with(root))
+            .map(|(_, version)| *version)
+    }
+
+    /// Fails when a package outside the walk (the pub cache, the SDK)
+    /// declares a dependency on a package inside it: an override that
+    /// makes pinned code import walked code.
+    fn check_overrides(&self, external: &External) -> Result<(), Uncacheable> {
+        for config in self.configs.iter().chain(&self.over) {
+            let local: BTreeSet<&str> = config
+                .packages
+                .iter()
+                .filter(|(_, lib)| !external.pinned(lib))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            for lib in config.packages.values().filter(|lib| external.pinned(lib)) {
+                let Some(pubspec) = lib
+                    .parent()
+                    .map(|package| package.join("pubspec.yaml"))
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                else {
+                    continue;
+                };
+                if !local.iter().any(|name| pubspec.contains(name)) {
+                    continue;
+                }
+                let parsed: serde_yaml::Value = serde_yaml::from_str(&pubspec)
+                    .map_err(|_| Uncacheable::new("unparsable pinned pubspec"))?;
+                for section in ["dependencies", "dev_dependencies", "dependency_overrides"] {
+                    let Some(deps) = parsed.get(section).and_then(|deps| deps.as_mapping()) else {
+                        continue;
+                    };
+                    if deps
+                        .keys()
+                        .filter_map(serde_yaml::Value::as_str)
+                        .any(|name| local.contains(name))
+                    {
+                        return Err(Uncacheable::new("a pinned package depends on a walked one"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The pinned locations: the pub cache and the SDK installation.
+struct External {
+    pub_cache: Option<PathBuf>,
+    sdk_home: PathBuf,
+}
+
+impl External {
+    fn new(sdk_home: &Path) -> Self {
+        Self {
+            pub_cache: crate::snapshot::pub_cache(),
+            sdk_home: sdk_home.to_path_buf(),
+        }
+    }
+
+    fn pinned(&self, path: &Path) -> bool {
+        path.starts_with(&self.sdk_home)
+            || self
+                .pub_cache
+                .as_deref()
+                .is_some_and(|cache| path.starts_with(cache))
+            || path
+                .components()
+                .any(|c| c == std::path::Component::Normal(".pub-cache".as_ref()))
+    }
+}
+
+struct Resolver<'a> {
+    base: &'a Path,
+    index: &'a FxHashMap<&'a Path, usize>,
+    files: &'a [File],
+    configs: &'a Configs,
+    external: &'a External,
+}
+
+impl Resolver<'_> {
+    /// Every target `uri` may name from `from`.
+    fn resolve(&self, from: &Path, uri: &str) -> Result<Vec<Target>, Uncacheable> {
+        if let Some(library) = uri.strip_prefix("dart:") {
+            return Ok(vec![Target::Leaf(format!("dart:{library}"))]);
+        }
+        if uri.contains(['%', '\\', '?', '#']) {
+            return Err(Uncacheable::new("an escaped uri"));
+        }
+        if let Some(rest) = uri.strip_prefix("package:") {
+            let Some((name, path)) = rest.split_once('/') else {
+                return Ok(vec![Target::Leaf(format!("bad:{uri}"))]);
+            };
+            let Some(lib) = self.configs.lib(from, name) else {
+                return Ok(vec![Target::Leaf(format!("unknown:{uri}"))]);
+            };
+            return Ok(vec![self.classify(&lexical(&lib.join(path)))?]);
+        }
+        if uri.split('/').next().is_some_and(|head| head.contains(':')) {
+            return Err(Uncacheable::new("a uri scheme"));
+        }
+        let dir = from.parent().expect("a file's directory");
+        Ok(vec![self.classify(&lexical(&dir.join(uri)))?])
+    }
+
+    fn classify(&self, path: &Path) -> Result<Target, Uncacheable> {
+        if let Some(&at) = self.index.get(path) {
+            return Ok(if self.files[at].dart {
+                Target::File(at)
+            } else {
+                Target::Leaf(format!("input:{}", self.files[at].rel))
+            });
+        }
+        if self.external.pinned(path) {
+            return Ok(Target::Leaf(format!("pinned:{}", path.display())));
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(Uncacheable::new(format!(
+                "a target outside the walk: {}",
+                path.display()
+            )));
+        }
+        Ok(Target::Leaf(format!(
+            "missing:{}",
+            relative(self.base, path)
+        )))
+    }
+
+    fn spell(&self, target: &Target) -> String {
+        match target {
+            Target::File(at) => format!("file:{}", self.files[*at].rel),
+            Target::Leaf(leaf) => leaf.clone(),
+        }
+    }
+}
+
+/// The environment key; see the module docs.
+fn environment(
+    inputs: &Inputs<'_>,
+    files: &[File],
+    read: &[&[u8]],
+    configs: &Configs,
+    resolver: &Resolver<'_>,
+) -> Result<Hash, Uncacheable> {
+    let mut hasher = blake3::Hasher::new();
+    add(&mut hasher, FORMAT);
+    add(&mut hasher, inputs.sdk_root.as_os_str().as_encoded_bytes());
+    add(&mut hasher, inputs.sdk_version.as_bytes());
+    add(&mut hasher, inputs.sdk_home.as_os_str().as_encoded_bytes());
+    for release in [
+        inputs.sdk_root.join("version"),
+        inputs.sdk_root.join("revision"),
+        inputs.sdk_home.join("version"),
+        inputs.sdk_home.join("bin/cache/flutter.version.json"),
+    ] {
+        add(&mut hasher, &fingerprint(&release));
+    }
+    let mut roots: Vec<String> = inputs
+        .roots
+        .iter()
+        .map(|root| relative(inputs.base, root))
+        .collect();
+    roots.sort();
+    for root in &roots {
+        add(&mut hasher, root.as_bytes());
+    }
+    match inputs.packages {
+        Some(packages) => {
+            add(&mut hasher, relative(inputs.base, packages).as_bytes());
+            add(&mut hasher, &fingerprint(packages));
+        }
+        None => add(&mut hasher, b"-"),
+    }
+    for (file, bytes) in files.iter().zip(read) {
+        if file.dart {
+            continue;
+        }
+        add(&mut hasher, file.rel.as_bytes());
+        add(&mut hasher, &file.hash);
+        let name = file.path.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(|name| name.starts_with("analysis_options")) {
+            includes(&mut hasher, &file.path, bytes, configs, resolver, 0)?;
+        }
+        if name == Some("pubspec.yaml") {
+            pubspec_paths(&mut hasher, &file.path, bytes)?;
+        }
+    }
+    Ok(finish(&hasher))
+}
+
+/// What `path` holds: absent, unreadable, a file's content hash, or a
+/// directory's entry names and kinds.
+fn fingerprint(path: &Path) -> Vec<u8> {
+    match std::fs::metadata(path) {
+        Err(_) => b"n".to_vec(),
+        Ok(meta) if meta.is_file() => match std::fs::read(path) {
+            Ok(bytes) => [b"f".as_slice(), &hash_of(&bytes)].concat(),
+            Err(_) => b"u".to_vec(),
+        },
+        Ok(meta) if meta.is_dir() => listing(path),
+        Ok(_) => b"o".to_vec(),
+    }
+}
+
+/// A directory's sorted entry names, each with its kind.
+fn listing(dir: &Path) -> Vec<u8> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return b"u".to_vec();
+    };
+    let mut names: Vec<(Vec<u8>, u8)> = entries
+        .flatten()
+        .map(|entry| {
+            let kind = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => b'l',
+                Ok(kind) if kind.is_dir() => b'd',
+                _ => b'f',
+            };
+            (entry.file_name().as_encoded_bytes().to_vec(), kind)
+        })
+        .collect();
+    names.sort();
+    let mut out = b"d".to_vec();
+    for (name, kind) in names {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&name);
+        out.push(kind);
+    }
+    out
+}
+
+/// The options include chain of `path` outside the walk: each included
+/// file's content (or absence), recursively.
+fn includes(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    bytes: &[u8],
+    configs: &Configs,
+    resolver: &Resolver<'_>,
+    depth: u32,
+) -> Result<(), Uncacheable> {
+    if depth > 16 {
+        return Err(Uncacheable::new("an include chain too deep"));
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return Ok(());
+    };
+    let uris: Vec<String> = match yaml.get("include") {
+        None => return Ok(()),
+        Some(serde_yaml::Value::String(uri)) => vec![uri.clone()],
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Uncacheable::new("an include that is not a uri"))?,
+        Some(_) => return Err(Uncacheable::new("an include that is not a uri")),
+    };
+    for uri in uris {
+        add(hasher, uri.as_bytes());
+        let targets: Vec<PathBuf> = if let Some(rest) = uri.strip_prefix("package:") {
+            let Some((name, rest)) = rest.split_once('/') else {
+                continue;
+            };
+            configs
+                .lib(path, name)
+                .map(|lib| lexical(&lib.join(rest)))
+                .into_iter()
+                .collect()
+        } else if uri.split('/').next().is_some_and(|head| head.contains(':')) {
+            return Err(Uncacheable::new("an include scheme"));
+        } else {
+            vec![lexical(&path.parent().expect("a directory").join(&uri))]
+        };
+        for target in targets {
+            if resolver.index.contains_key(target.as_path()) {
+                // Walked: its content is already a leg, and its own
+                // includes join from its own entry.
+                continue;
+            }
+            add(hasher, target.as_os_str().as_encoded_bytes());
+            let print = fingerprint(&target);
+            add(hasher, &print);
+            if print.first() == Some(&b'f')
+                && let Ok(bytes) = std::fs::read(&target)
+            {
+                includes(hasher, &target, &bytes, configs, resolver, depth + 1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a pubspec's strings name on disk, as the pubspec validators read
+/// it: every string value is taken as a path relative to the pubspec
+/// (assets, fonts, screenshots, path dependencies, workspace members);
+/// an absent one also fingerprints its directory and that directory's
+/// subdirectories' same-named entries (the asset variant lookup), and a
+/// wildcard pattern its literal prefix.
+fn pubspec_paths(
+    hasher: &mut blake3::Hasher,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), Uncacheable> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(());
+    };
+    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
+        return Ok(());
+    };
+    let mut strings = Vec::new();
+    collect_strings(&yaml, &mut strings);
+    let mut assets = Vec::new();
+    if let Some(flutter) = yaml.get("flutter") {
+        collect_strings(flutter, &mut assets);
+    }
+    if strings.len() > 10_000 {
+        return Err(Uncacheable::new("a pubspec too large"));
+    }
+    strings.sort();
+    strings.dedup();
+    let dir = path.parent().expect("a pubspec's directory");
+    let mut listings: FxHashMap<PathBuf, Vec<u8>> = FxHashMap::default();
+    let mut list = |dir: &Path| {
+        listings
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| listing(dir))
+            .clone()
+    };
+    for string in strings {
+        if string.is_empty() || string.len() > 4096 || string.contains(['\n', '\0']) {
+            continue;
+        }
+        let literal = match string.find('*') {
+            Some(star) => string[..star].rsplit_once('/').map_or("", |(head, _)| head),
+            None => string.as_str(),
+        };
+        let target = lexical(&dir.join(literal));
+        add(hasher, string.as_bytes());
+        let kind = std::fs::metadata(&target);
+        match kind {
+            Ok(meta) if meta.is_dir() => add(hasher, &list(&target)),
+            Ok(_) => add(hasher, b"f"),
+            Err(_) => {
+                add(hasher, b"n");
+                // Only an asset is looked up among its directory's
+                // resolution variants.
+                if !assets.contains(&string) {
+                    continue;
+                }
+                let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+                    continue;
+                };
+                if !parent.is_dir() {
+                    continue;
+                }
+                let names = list(parent);
+                add(hasher, &names);
+                for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                        let variant = entry.path().join(name);
+                        add(hasher, &[u8::from(variant.exists())]);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_strings(value: &serde_yaml::Value, out: &mut Vec<String>) {
+    match value {
+        serde_yaml::Value::String(text) => out.push(text.clone()),
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                collect_strings(item, out);
+            }
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for item in map.values() {
+                collect_strings(item, out);
+            }
+        }
+        serde_yaml::Value::Tagged(tagged) => collect_strings(&tagged.value, out),
+        _ => {}
+    }
+}
+
+/// Each Dart file's cycle signature: Tarjan's strongly connected
+/// components over the graph (iteratively — a deep import chain must not
+/// overflow the stack), each component's signature folding its members'
+/// own legs and the signatures of the components it reaches. Tarjan
+/// emits a component after every component it reaches, so one pass in
+/// emission order computes them all.
+fn cycle_signatures(
+    graph: &[Vec<usize>],
+    dart: &[bool],
+    files: &[File],
+    own: &[Hash],
+) -> Vec<Hash> {
+    const UNSEEN: usize = usize::MAX;
+    let n = graph.len();
+    let mut index = vec![UNSEEN; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut component = vec![UNSEEN; n];
+    let mut signatures: Vec<Hash> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut next = 0;
+    for start in (0..n).filter(|&at| dart[at]) {
+        if index[start] != UNSEEN {
+            continue;
+        }
+        let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
+        index[start] = next;
+        low[start] = next;
+        next += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&mut (node, ref mut edge)) = frames.last_mut() {
+            if let Some(&target) = graph[node].get(*edge) {
+                *edge += 1;
+                if index[target] == UNSEEN {
+                    index[target] = next;
+                    low[target] = next;
+                    next += 1;
+                    stack.push(target);
+                    on_stack[target] = true;
+                    frames.push((target, 0));
+                } else if on_stack[target] {
+                    low[node] = low[node].min(index[target]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] != index[node] {
+                continue;
+            }
+            let mut members = Vec::new();
+            loop {
+                let member = stack.pop().expect("the component's members");
+                on_stack[member] = false;
+                members.push(member);
+                if member == node {
+                    break;
+                }
+            }
+            let id = signatures.len();
+            for &member in &members {
+                component[member] = id;
+            }
+            let mut reached: Vec<Hash> = members
+                .iter()
+                .flat_map(|&member| &graph[member])
+                .filter(|&&target| component[target] != id)
+                .map(|&target| signatures[component[target]])
+                .collect();
+            reached.sort_unstable();
+            reached.dedup();
+            members.sort_by(|&a, &b| files[a].rel.cmp(&files[b].rel));
+            let mut hasher = blake3::Hasher::new();
+            add(&mut hasher, b"cycle");
+            for &member in &members {
+                add(&mut hasher, files[member].rel.as_bytes());
+                add(&mut hasher, &own[member]);
+            }
+            for signature in &reached {
+                add(&mut hasher, signature);
+            }
+            signatures.push(finish(&hasher));
+        }
+    }
+    (0..n)
+        .map(|at| {
+            if component[at] == UNSEEN {
+                [0; 16]
+            } else {
+                signatures[component[at]]
+            }
+        })
+        .collect()
+}
+
+/// The libraries and their keys, attributed as the analyzer attributes
+/// parts (`PartFileKind.library`): a `part of 'uri'` file belongs to the
+/// library its URI names when that file includes it (through a chain of
+/// including parts), a `part of name` file to the first library by path
+/// of that name that includes it; any other part is analyzed as a
+/// library of its own (`kind.asLibrary`). A library's units are the
+/// library file and the parts that belong to it.
+fn libraries(
+    files: &[File],
+    facts: &[Option<&Facts>],
+    edges: &[Vec<(Edge, String, Vec<Target>)>],
+    env: &Hash,
+    cycle: &[Hash],
+) -> Result<Vec<Library>, Uncacheable> {
+    let includes = |container: usize, part: usize| {
+        edges[container]
+            .iter()
+            .any(|(edge, _, targets)| *edge == Edge::Part && targets.contains(&Target::File(part)))
+    };
+    let is_part = |at: usize| facts[at].is_some_and(|facts| facts.part);
+    let mut owner: Vec<Option<usize>> = vec![None; files.len()];
+    for part in (0..files.len()).filter(|&at| is_part(at)) {
+        let facts_of = facts[part].expect("a part has facts");
+        owner[part] = if facts_of.name.is_some() {
+            (0..files.len())
+                .filter(|&library| {
+                    facts[library].is_some_and(|facts| !facts.part && facts.name == facts_of.name)
+                        && includes(library, part)
+                })
+                .min_by(|&a, &b| files[a].path.as_os_str().cmp(files[b].path.as_os_str()))
+        } else {
+            // Walk the including containers up to a library.
+            let mut current = part;
+            let mut seen = vec![part];
+            loop {
+                let up: Vec<usize> = edges[current]
+                    .iter()
+                    .filter(|(edge, ..)| *edge == Edge::PartOf)
+                    .flat_map(|(_, _, targets)| targets)
+                    .filter_map(|target| match target {
+                        Target::File(at) => Some(*at),
+                        Target::Leaf(_) => None,
+                    })
+                    .collect();
+                let [container] = up[..] else { break None };
+                if !includes(container, current) || seen.contains(&container) {
+                    break None;
+                }
+                if !is_part(container) {
+                    break Some(container);
+                }
+                seen.push(container);
+                current = container;
+            }
+        };
+    }
+    let mut parts: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    for (part, owner) in owner.iter().enumerate() {
+        if let Some(library) = owner {
+            parts.entry(*library).or_default().push(part);
+        }
+    }
+    let mut out = Vec::new();
+    for (at, file) in files.iter().enumerate() {
+        if facts[at].is_none() || owner[at].is_some() {
+            continue;
+        }
+        let mut units = vec![at];
+        let mut own = parts.remove(&at).unwrap_or_default();
+        own.sort_by(|&a, &b| files[a].rel.cmp(&files[b].rel));
+        units.extend(own);
+        let mut hasher = blake3::Hasher::new();
+        add(&mut hasher, FORMAT);
+        add(&mut hasher, env);
+        add(&mut hasher, file.rel.as_bytes());
+        for &unit in &units {
+            add(&mut hasher, files[unit].rel.as_bytes());
+            add(&mut hasher, &files[unit].hash);
+            // A unit's own cycle: a part's imports join the library's
+            // dependencies through it.
+            add(&mut hasher, &cycle[unit]);
+        }
+        out.push(Library {
+            key: finish(&hasher),
+            units,
+        });
+    }
+    Ok(out)
+}

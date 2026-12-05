@@ -112,6 +112,8 @@ pub mod daemon;
 #[cfg(unix)]
 mod disk;
 pub mod face;
+#[cfg(unix)]
+pub mod libcache;
 pub mod report;
 pub mod server;
 #[cfg(unix)]
@@ -419,7 +421,7 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// `$XDG_CACHE_HOME|~/.cache` + `dartq/analyzer`.
-fn cache_root() -> PathBuf {
+pub(crate) fn cache_root() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The per-library result cache of the official analyze path (off by
+  default: `DARTQ_LIBRARY_CACHE=1`, or `analyzer.official.library_cache:
+  true` in `dartq.yaml`). A daemon that starts with no live server — the
+  last one exited or was released — keys every library of the walked
+  tree and, when every key hits, renders the stored diagnostics through
+  the server's own render with no Dart process started; any miss runs
+  the server as before. A library's key is its units' full content, the
+  conservative API signatures of everything it reaches through
+  imports, exports and parts (computed with dartq's own scanner and
+  parser: only top-level function and class, mixin, enum and extension
+  member bodies without `super` are left out), every analyzer input the
+  walk records (options and their include chains, pubspecs and the paths
+  their strings name, package configs), the SDK and the plugin mode.
+  Entries are written only from a settled server's error map, after a
+  second walk and load proved the tree held still through the analysis;
+  they live in one pack per served shape, relative to the repository
+  root so worktrees share them, and count in `dartq cache stats|gc`
+  (the `library` face) and the analyzer caches' disk budget. A file
+  dartq cannot parse makes the tree uncacheable.
+- `scripts/fuzz-parity.sh --cold P`: a step's ask finds no resident with
+  probability P (the library cache on, answer records off), and
+  `checkout` steps return the tree to an earlier cold step's state.
+
 - Orphan defense: every dartq process that starts children it must not
   outlive keeps a record under `<ledger>/procs/` (pid + start time, so a
   reused pid is never signaled) and a guard — `dartq __guard`, in its

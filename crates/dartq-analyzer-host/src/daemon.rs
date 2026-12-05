@@ -521,6 +521,17 @@ struct Host {
     /// or the family off), and consumed by the one persist a served
     /// render writes.
     record_capture: Option<Stamps>,
+    /// Whether the library cache is on ([`crate::libcache`]): the env
+    /// switch over the dartq.yaml key, resolved once at start.
+    libraries: bool,
+    /// The cold arm's loaded tree after a library-cache miss: the keys
+    /// the served render's entries are written under, once a second
+    /// load proves the tree held still through the analysis.
+    library_capture: Option<crate::libcache::workspace::Workspace>,
+    /// The library cache's per-file facts table and the base it is kept
+    /// for, opened at the first load and saved after each reply that
+    /// changed it.
+    facts: Option<(PathBuf, crate::libcache::workspace::Table)>,
     /// The [`crate::snapshot::tree_digest`] of the roots as the live
     /// server last read them, while that server runs analyzer plugins
     /// itself; `None` otherwise.
@@ -597,7 +608,14 @@ impl Host {
             standby_lease: None,
             warm,
             warm_ttl,
-            freshness: Freshness::new(&spec.roots, spec.packages.as_deref(), &spec.sdk_home()),
+            // With the library cache on, the first ask's probe walks the
+            // tree itself: the baseline's take waits for it instead of
+            // contending with it.
+            freshness: if crate::libcache::enabled(&spec.roots) {
+                Freshness::deferred(&spec.roots, spec.packages.as_deref(), &spec.sdk_home())
+            } else {
+                Freshness::new(&spec.roots, spec.packages.as_deref(), &spec.sdk_home())
+            },
             degrade_streak: 0,
             degrade_noted: false,
             files,
@@ -617,6 +635,9 @@ impl Host {
             spec: spec.clone(),
             records: records_enabled(&spec.roots),
             record_capture: None,
+            libraries: crate::libcache::enabled(&spec.roots),
+            library_capture: None,
+            facts: None,
             plugin_tree: None,
             record_saved: None,
             pending_record: None,
@@ -910,8 +931,8 @@ impl Host {
         } else {
             aims.to_vec()
         };
-        if let Some(line) = self.record_probe(&owned, face) {
-            return Reply::Wire(crate::server::Wire::Line(line));
+        if let Some(wire) = self.record_probe(&owned, face) {
+            return Reply::Wire(wire);
         }
         match self.analyze_result(client) {
             Ok(()) => {
@@ -1071,8 +1092,8 @@ impl Host {
     }
 
     fn analyze(&mut self, client: &UnixStream, aims: &[crate::Aim], face: Option<&Face>) -> Reply {
-        if let Some(line) = self.record_probe(aims, face) {
-            return Reply::Wire(crate::server::Wire::Line(line));
+        if let Some(wire) = self.record_probe(aims, face) {
+            return Reply::Wire(wire);
         }
         match self.analyze_result(client) {
             Ok(()) => {
@@ -1125,9 +1146,26 @@ impl Host {
     /// baseline, the family off, an unservable SDK) skips the probe and
     /// clears any earlier capture, so a stale one never pins a later
     /// render.
-    fn record_probe(&mut self, aims: &[crate::Aim], face: Option<&Face>) -> Option<Arc<[u8]>> {
+    fn record_probe(
+        &mut self,
+        aims: &[crate::Aim],
+        face: Option<&Face>,
+    ) -> Option<crate::server::Wire> {
+        let probed = self.cold_probe(aims, face);
+        self.freshness.release_priming();
+        probed
+    }
+
+    /// [`Host::record_probe`]'s body: the answered-turn record, then the
+    /// library cache.
+    fn cold_probe(
+        &mut self,
+        aims: &[crate::Aim],
+        face: Option<&Face>,
+    ) -> Option<crate::server::Wire> {
         self.record_capture = None;
-        if !self.records
+        self.library_capture = None;
+        if !(self.records || self.libraries)
             || self.launch.is_none()
             || self.server.is_some()
             || self.freshness.primed()
@@ -1148,33 +1186,198 @@ impl Host {
                 u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
             return None;
         };
-        let key = record_key(&self.spec, &roots, aims, face, &mode);
-        let path = record_path(&self.spec.cache_dir(), &key);
         let (snapshot, _plan) = crate::snapshot::Snapshot::take_with_plan(
             &roots,
             self.spec.packages.as_deref(),
             &self.spec.sdk_home(),
         );
         let stamps = snapshot.stamps();
-        let probed = match probe_record(&path, &stamps) {
-            Ok(line) => {
-                self.files.event(&format!(
-                    "dartq analyze: answer record hit ({} bytes)",
-                    line.len()
-                ));
-                Some(line)
+        let walked = probing.elapsed();
+        let mut probed = None;
+        if self.records {
+            let key = record_key(&self.spec, &roots, aims, face, &mode);
+            let path = record_path(&self.spec.cache_dir(), &key);
+            match probe_record(&path, &stamps) {
+                Ok(line) => {
+                    self.files.event(&format!(
+                        "dartq analyze: answer record hit ({} bytes)",
+                        line.len()
+                    ));
+                    probed = Some(crate::server::Wire::Line(line));
+                }
+                Err(miss) => {
+                    self.files.event(&format!(
+                        "dartq analyze: answer record miss ({})",
+                        miss.as_str()
+                    ));
+                    self.record_capture = Some(stamps.clone());
+                }
             }
-            Err(miss) => {
-                self.files.event(&format!(
-                    "dartq analyze: answer record miss ({})",
-                    miss.as_str()
-                ));
-                self.record_capture = Some(stamps);
-                None
-            }
-        };
+        }
+        if probed.is_none() && self.libraries {
+            probed = self.library_probe(&roots, &mode, stamps, aims, face, walked);
+        }
         self.ask_legs.probe_ms = u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
         probed
+    }
+
+    /// The library cache's half of the cold-arm probe
+    /// ([`crate::libcache`]): load the walked tree, look every library
+    /// up, and render a full hit through the server's own render. A
+    /// miss keeps the loaded tree as the capture the served render's
+    /// entries are written under.
+    fn library_probe(
+        &mut self,
+        roots: &[PathBuf],
+        mode: &[u8],
+        stamps: Stamps,
+        aims: &[crate::Aim],
+        face: Option<&Face>,
+        walked: Duration,
+    ) -> Option<crate::server::Wire> {
+        use crate::libcache::Probe;
+        let loading = Instant::now();
+        let workspace = match self.load_workspace(roots, stamps) {
+            Ok(workspace) => workspace,
+            Err(why) => {
+                self.files.event(&format!(
+                    "dartq analyze: library cache off for this tree ({})",
+                    why.0
+                ));
+                return None;
+            }
+        };
+        let loaded = loading.elapsed();
+        let looking = Instant::now();
+        let probed = crate::libcache::probe(&crate::libcache::root(), &workspace, mode);
+        let timings = format!(
+            "walk {} ms, load {} ms, lookup {} ms",
+            walked.as_millis(),
+            loaded.as_millis(),
+            looking.elapsed().as_millis()
+        );
+        match probed {
+            Probe::Hit(files) => {
+                let libraries = workspace.libraries.len();
+                let rendering = Instant::now();
+                let rendered = crate::server::render_cached(files, aims, face, self.renderer);
+                self.ask_legs.report_ms =
+                    u64::try_from(rendering.elapsed().as_millis()).unwrap_or(u64::MAX);
+                match rendered {
+                    Some((wire, (files, diagnostics))) => {
+                        self.ask_legs.files = files;
+                        self.ask_legs.diagnostics = diagnostics;
+                        self.files.event(&format!(
+                            "dartq analyze: library cache hit ({libraries} libraries; {timings})"
+                        ));
+                        Some(wire)
+                    }
+                    None => {
+                        self.library_capture = Some(workspace);
+                        None
+                    }
+                }
+            }
+            Probe::Miss(why) => {
+                self.files.event(&format!(
+                    "dartq analyze: library cache miss ({why}; {timings})"
+                ));
+                self.library_capture = Some(workspace);
+                None
+            }
+        }
+    }
+
+    /// Loads the tree `stamps` walked under the spec's legs.
+    fn load_workspace(
+        &mut self,
+        roots: &[PathBuf],
+        stamps: Stamps,
+    ) -> Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable> {
+        let base = crate::libcache::base(roots)
+            .ok_or_else(|| crate::libcache::Uncacheable::new("no roots"))?;
+        let sdk_home = self.spec.sdk_home();
+        let inputs = crate::libcache::workspace::Inputs {
+            base: &base,
+            roots,
+            packages: self.spec.packages.as_deref(),
+            sdk_root: &self.spec.sdk_root,
+            sdk_version: &self.spec.sdk_version,
+            sdk_home: &sdk_home,
+        };
+        if self.facts.as_ref().is_none_or(|(kept, _)| *kept != base) {
+            let table = crate::libcache::workspace::Table::open(&crate::libcache::root(), &base);
+            self.facts = Some((base.clone(), table));
+        }
+        let (_, table) = self.facts.as_mut().expect("opened above");
+        crate::libcache::workspace::Workspace::load(&inputs, stamps, table)
+    }
+
+    /// Writes the library entries of the cold arm's capture from the
+    /// settled server's error map ([`crate::libcache::persist`]) — only
+    /// when a fresh walk and load of the tree find every stamp and every
+    /// key the capture was taken under, so the entries hold the rows of
+    /// the bytes they are keyed by. Runs after the reply.
+    fn library_persist(&mut self) {
+        let Some(captured) = self.library_capture.take() else {
+            return;
+        };
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        let files = server.error_files();
+        let roots = self.roots();
+        let (snapshot, _plan) = crate::snapshot::Snapshot::take_with_plan(
+            &roots,
+            self.spec.packages.as_deref(),
+            &self.spec.sdk_home(),
+        );
+        let stamps = snapshot.stamps();
+        if stamps != captured.stamps {
+            self.files.event(
+                "dartq analyze: library cache not saved (the tree moved during the analysis)",
+            );
+            return;
+        }
+        let reloaded = match self.load_workspace(&roots, stamps) {
+            Ok(reloaded) => reloaded,
+            Err(why) => {
+                self.files.event(&format!(
+                    "dartq analyze: library cache not saved ({})",
+                    why.0
+                ));
+                return;
+            }
+        };
+        let same = reloaded.env == captured.env
+            && reloaded.inputs_key == captured.inputs_key
+            && reloaded
+                .libraries
+                .iter()
+                .map(|library| library.key)
+                .eq(captured.libraries.iter().map(|library| library.key));
+        if !same {
+            self.files.event(
+                "dartq analyze: library cache not saved (the keys moved during the analysis)",
+            );
+            return;
+        }
+        // The mode the rows were served under: a host built during this
+        // analysis is named by its resolved id, as the next probe names
+        // it.
+        let mode = self.sidecar.served_tag();
+        match crate::libcache::persist(&crate::libcache::root(), &reloaded, &mode, files) {
+            Ok(written) => {
+                self.files.event(&format!(
+                    "dartq analyze: library cache saved ({written} new of {} entries)",
+                    reloaded.libraries.len() + 1
+                ));
+            }
+            Err(why) => self.files.event(&format!(
+                "dartq analyze: library cache not saved ({})",
+                why.0
+            )),
+        }
     }
 
     /// Parks the served render's record write until the reply is on the
@@ -1198,6 +1401,10 @@ impl Host {
     /// `deferred_persist_ms` for the next metrics ask's
     /// `record_persist_ms` leg: this ask's metrics line already left.
     fn flush_record(&mut self) {
+        self.library_persist();
+        if let Some((base, table)) = self.facts.as_mut() {
+            table.save(&crate::libcache::root(), base);
+        }
         let Some(pending) = self.pending_record.take() else {
             return;
         };

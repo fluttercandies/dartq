@@ -14,6 +14,10 @@
 //!   and resolution, each with its byte store, collected least recently
 //!   used first down to the sidecar's own cap — the one its daemons
 //!   enforce — and never while a host runs.
+//! * `library` — the official analyze path's per-library result cache
+//!   (`dartq_analyzer_host::libcache`, unix): one pack per served shape
+//!   plus one facts table per repository, collected least recently
+//!   written first down to the cache's cap.
 //!
 //! The session registry shares the cache root but holds runtime state, so
 //! it is an informational row only: outside every total, never touched.
@@ -77,6 +81,30 @@ pub struct CacheConfig {
     pub content: Option<StoreConfig>,
     /// The plugin sidecar's hosts; `None` where the sidecar does not run.
     pub plugin_host: Option<PluginHostConfig>,
+    /// The per-library result cache; `None` where it does not run.
+    pub library: Option<LibraryConfig>,
+}
+
+/// Where the per-library result cache lives and the byte cap `gc`
+/// enforces.
+#[derive(Debug, Clone)]
+pub struct LibraryConfig {
+    pub root: PathBuf,
+    pub cap_bytes: u64,
+}
+
+#[cfg(unix)]
+fn library_config() -> Option<LibraryConfig> {
+    use dartq_analyzer_host::libcache;
+    Some(LibraryConfig {
+        root: libcache::root(),
+        cap_bytes: libcache::CAP,
+    })
+}
+
+#[cfg(not(unix))]
+fn library_config() -> Option<LibraryConfig> {
+    None
 }
 
 /// Where the plugin sidecar's hosts live and the byte cap `gc` enforces.
@@ -140,6 +168,7 @@ impl CacheConfig {
                 size_limit: limit.unwrap_or(DEFAULT_SIZE_LIMIT),
             }),
             plugin_host: plugin_host_config(),
+            library: library_config(),
         })
     }
 }
@@ -208,6 +237,14 @@ pub enum StatsRow {
         entries: u64,
         bytes: u64,
     },
+    /// The per-library result cache: `entries` are its files (packs and
+    /// facts tables).
+    Library {
+        root: PathBuf,
+        cap_bytes: u64,
+        entries: u64,
+        bytes: u64,
+    },
     /// The session registry, for the record: `cache` is always `false`.
     Sessions {
         root: PathBuf,
@@ -231,9 +268,9 @@ impl StatsRow {
         match self {
             Self::Bcache { stats, .. } => (stats.entries, stats.blob_bytes),
             Self::Snapshot { stats, .. } => (stats.entries, stats.bytes),
-            Self::Content { entries, bytes, .. } | Self::PluginHost { entries, bytes, .. } => {
-                (*entries, *bytes)
-            }
+            Self::Content { entries, bytes, .. }
+            | Self::PluginHost { entries, bytes, .. }
+            | Self::Library { entries, bytes, .. } => (*entries, *bytes),
             Self::Sessions { .. } | Self::Total { .. } | Self::Failed { .. } => (0, 0),
         }
     }
@@ -284,6 +321,12 @@ pub enum GcRow {
         entries_evicted: u64,
         bytes_freed: u64,
     },
+    /// The per-library result cache's pass down to its cap.
+    Library {
+        root: PathBuf,
+        entries_evicted: u64,
+        bytes_freed: u64,
+    },
     /// The sum over the faces that answered.
     Total { bytes_freed: u64, failed: u64 },
     /// A face that could not answer.
@@ -297,9 +340,9 @@ impl GcRow {
         match self {
             Self::Bcache { report, .. } => report.bytes_freed,
             Self::Snapshot { report, .. } => report.bytes_freed,
-            Self::Content { bytes_freed, .. } | Self::PluginHost { bytes_freed, .. } => {
-                *bytes_freed
-            }
+            Self::Content { bytes_freed, .. }
+            | Self::PluginHost { bytes_freed, .. }
+            | Self::Library { bytes_freed, .. } => *bytes_freed,
             Self::Total { .. } | Self::Failed { .. } => 0,
         }
     }
@@ -317,6 +360,9 @@ pub fn stats(config: &CacheConfig) -> CacheReport<StatsRow> {
     ];
     if let Some(hosts) = &config.plugin_host {
         faces.push(("plugin-host", Ok(plugin_host_row(hosts))));
+    }
+    if let Some(library) = &config.library {
+        faces.push(("library", Ok(library_row(library))));
     }
     let mut rows: Vec<StatsRow> = faces
         .into_iter()
@@ -352,6 +398,9 @@ pub fn gc(config: &CacheConfig) -> CacheReport<GcRow> {
     ];
     if let Some(hosts) = &config.plugin_host {
         faces.push(("plugin-host", Ok(plugin_host_gc_row(hosts))));
+    }
+    if let Some(library) = &config.library {
+        faces.push(("library", Ok(library_gc_row(library))));
     }
     let mut rows: Vec<GcRow> = faces
         .into_iter()
@@ -499,6 +548,38 @@ fn plugin_host_gc_row(config: &PluginHostConfig) -> GcRow {
     }
 }
 
+#[cfg(unix)]
+fn library_row(config: &LibraryConfig) -> StatsRow {
+    let (entries, bytes) = dartq_analyzer_host::libcache::stats(&config.root);
+    StatsRow::Library {
+        root: config.root.clone(),
+        cap_bytes: config.cap_bytes,
+        entries,
+        bytes,
+    }
+}
+
+#[cfg(unix)]
+fn library_gc_row(config: &LibraryConfig) -> GcRow {
+    let (entries_evicted, bytes_freed) =
+        dartq_analyzer_host::libcache::gc(&config.root, config.cap_bytes);
+    GcRow::Library {
+        root: config.root.clone(),
+        entries_evicted,
+        bytes_freed,
+    }
+}
+
+#[cfg(not(unix))]
+fn library_row(_: &LibraryConfig) -> StatsRow {
+    unreachable!("no library cache config off unix")
+}
+
+#[cfg(not(unix))]
+fn library_gc_row(_: &LibraryConfig) -> GcRow {
+    unreachable!("no library cache config off unix")
+}
+
 #[cfg(not(unix))]
 fn plugin_host_row(_: &PluginHostConfig) -> StatsRow {
     unreachable!("no plugin host config off unix")
@@ -595,6 +676,7 @@ mod tests {
                 root: root.join("plugin-host"),
                 cap_bytes: 1 << 30,
             }),
+            library: None,
         }
     }
 
@@ -679,6 +761,42 @@ mod tests {
         }
         files.sort();
         files
+    }
+
+    /// The library face counts its packs and facts tables, and `gc`
+    /// drops the least recently written ones down to its cap.
+    #[cfg(unix)]
+    #[test]
+    fn the_library_face_counts_and_collects_its_files() {
+        let scratch = Scratch::new("library");
+        let mut config = config_at(&scratch.0);
+        let root = scratch.0.join("libraries");
+        config.library = Some(LibraryConfig {
+            root: root.clone(),
+            cap_bytes: 150,
+        });
+        let now = FileTime::now().unix_seconds();
+        for (dir, name, age) in [("packs", "old.json", 3600), ("facts", "new.json", 0)] {
+            fs::create_dir_all(root.join(dir)).expect("dir");
+            let path = root.join(dir).join(name);
+            fs::write(&path, vec![b'x'; 100]).expect("file");
+            set_file_mtime(&path, FileTime::from_unix_time(now - age, 0)).expect("age");
+        }
+        let report = stats(&config);
+        assert!(report.rows.contains(&StatsRow::Library {
+            root: root.clone(),
+            cap_bytes: 150,
+            entries: 2,
+            bytes: 200,
+        }));
+        let report = gc(&config);
+        assert!(report.rows.contains(&GcRow::Library {
+            root: root.clone(),
+            entries_evicted: 1,
+            bytes_freed: 100,
+        }));
+        assert!(!root.join("packs/old.json").exists());
+        assert!(root.join("facts/new.json").exists());
     }
 
     /// One row per face in print order, the session line outside the sums.

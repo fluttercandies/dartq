@@ -16,7 +16,9 @@
 //!
 //! The same pass collects the plugin sidecar's hosts
 //! (`<cache>/dartq/plugin-host`, [`crate::sidecar`]) down to their cap,
-//! least recently used first.
+//! least recently used first, and the per-library result cache
+//! (`<cache>/dartq/analyzer/libraries`, [`crate::libcache`]) down to its
+//! own.
 //!
 //! Passes run on a daemon's background thread, machine-wide single-flight
 //! (`caches/.budget.lock`, `.budget.stamp`): after a daemon start and
@@ -203,6 +205,7 @@ fn budget(root: &Path, own: &Path, pass: Pass, probe: Probe) {
             None,
         );
     }
+    crate::libcache::gc(&root.join("libraries"), crate::libcache::CAP);
 }
 
 /// The caches live daemons serve: a daemon whose pid lives, or one being

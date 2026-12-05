@@ -681,6 +681,10 @@ enum Arm {
 struct Priming {
     state: Mutex<Option<Option<Primed>>>,
     done: Condvar,
+    /// Whether the take may start: a deferred construction holds it
+    /// until [`Freshness::release_priming`] (or the first settle).
+    go: Mutex<bool>,
+    started: Condvar,
 }
 
 /// One completed first take: the baseline snapshot, its companion plan,
@@ -814,7 +818,24 @@ impl Freshness {
     /// worse one.
     #[cfg(not(test))]
     pub(crate) fn new(roots: &[PathBuf], packages: Option<&Path>, sdk_home: &Path) -> Self {
-        Self::build(roots, packages, sdk_home, Instant::now)
+        Self::build(roots, packages, sdk_home, Instant::now, false)
+    }
+
+    /// [`Freshness::new`] whose priming take waits for
+    /// [`Freshness::release_priming`]: a daemon whose first ask walks the
+    /// tree itself (the library cache's probe) keeps the two walks from
+    /// contending. The watcher arms at once, so the later take is still
+    /// covered; any settle releases the hold first.
+    pub(crate) fn deferred(roots: &[PathBuf], packages: Option<&Path>, sdk_home: &Path) -> Self {
+        Self::build(roots, packages, sdk_home, Instant::now, true)
+    }
+
+    /// Lets a deferred priming take start.
+    pub(crate) fn release_priming(&self) {
+        if let Some(priming) = &self.priming {
+            *priming.go.lock() = true;
+            priming.started.notify_all();
+        }
     }
 
     /// `new` under `cfg(test)`: the same construction, delegating to the
@@ -839,7 +860,7 @@ impl Freshness {
         sdk_home: &Path,
         now: fn() -> Instant,
     ) -> Self {
-        Self::build(roots, packages, sdk_home, now)
+        Self::build(roots, packages, sdk_home, now, false)
     }
 
     /// The construction body shared by `new` (production clock) and
@@ -850,6 +871,7 @@ impl Freshness {
         packages: Option<&Path>,
         sdk_home: &Path,
         now: fn() -> Instant,
+        hold: bool,
     ) -> Self {
         let shared = Arc::new(Shared {
             journal: Mutex::new(Journal {
@@ -878,6 +900,7 @@ impl Freshness {
         // serial construction the daemon always paid, never a worse
         // one (the first check installs it like any other landing).
         let priming = Arc::new(Priming::default());
+        *priming.go.lock() = !hold;
         let spawned = std::thread::Builder::new()
             .name("dartq-analyzer-prime".to_owned())
             .spawn({
@@ -886,6 +909,12 @@ impl Freshness {
                 let packages = packages.map(Path::to_path_buf);
                 let sdk_home = sdk_home.to_path_buf();
                 move || {
+                    {
+                        let mut go = cell.go.lock();
+                        while !*go {
+                            cell.started.wait(&mut go);
+                        }
+                    }
                     let take = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let start = Instant::now();
                         let primed =
@@ -971,6 +1000,7 @@ impl Freshness {
     /// walks right here: the serial construction the daemon always
     /// paid.
     fn settle_priming(&mut self) {
+        self.release_priming();
         let Some(priming) = self.priming.take() else {
             return;
         };

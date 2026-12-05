@@ -21,6 +21,11 @@ parking_lot = { workspace = true }
 rayon = { workspace = true }
 # The daemon map of per-file error lists.
 rustc-hash = { workspace = true }
+# The library cache's API signature: scan and parse each Dart file.
+dartq-language = { workspace = true }
+dartq-parser = { workspace = true }
+dartq-scanner = { workspace = true }
+dartq-source = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # The answered-turn record kill switch's dartq.yaml leg (#4278): the

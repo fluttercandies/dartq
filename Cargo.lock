@@ -331,6 +331,10 @@ name = "dartq-analyzer-host"
 version = "0.1.32"
 dependencies = [
  "blake3",
+ "dartq-language",
+ "dartq-parser",
+ "dartq-scanner",
+ "dartq-source",
  "dartq-toolchain",
  "hex",
  "libc",

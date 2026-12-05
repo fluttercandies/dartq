@@ -1853,6 +1853,67 @@ impl State {
     }
 }
 
+/// One file's error list outside a server: what the library cache stores
+/// from a settled error map and renders back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedFile {
+    pub path: Arc<str>,
+    /// The server's rows, then the plugin sidecar's.
+    pub rows: Vec<Row>,
+    /// Whether the server pushed the file (see [`FileErrors::served`]).
+    pub served: bool,
+}
+
+/// Renders an error map the library cache rebuilt through the server's
+/// own render — the same filter, order and writer, so the bytes are the
+/// ones the server's map would have rendered. Returns the wire and the
+/// face counts (`(0, 0)` on the report line).
+#[cfg(unix)]
+pub(crate) fn render_cached(
+    files: Vec<CachedFile>,
+    aims: &[crate::Aim],
+    face: Option<&Face>,
+    renderer: FaceRenderer,
+) -> Option<(Wire, (u64, u64))> {
+    let mut state = State::default();
+    for file in files {
+        let server = file.rows.len();
+        state.files.insert(
+            file.path,
+            FileErrors {
+                rows: file.rows,
+                server,
+                served: file.served,
+                segs: None,
+            },
+        );
+    }
+    match face {
+        Some(face) => {
+            let wire = state.render_face(aims, face, renderer)?;
+            Some((wire, state.face_counts.unwrap_or_default()))
+        }
+        None => Some((state.render(aims)?, (0, 0))),
+    }
+}
+
+impl Server {
+    /// The error map as it stands: every file's rows (the plugin rows
+    /// merged) and whether the server pushed it.
+    pub(crate) fn error_files(&self) -> Vec<CachedFile> {
+        let state = self.shared.state.lock();
+        state
+            .files
+            .iter()
+            .map(|(path, errors)| CachedFile {
+                path: Arc::clone(path),
+                rows: errors.rows.clone(),
+                served: errors.served,
+            })
+            .collect()
+    }
+}
+
 /// The answer cache's key for one aims list: the canonical aims spelling
 /// (variant-tagged, path-sorted, deduped, serialized) — asks that name
 /// the same coverage in a different order reuse one line, in the cache
