@@ -46,12 +46,16 @@
 //!   (the user's IDE, the Gradle daemons a build leaves behind, the OS
 //!   itself on a small machine). An unreadable figure skips the check.
 //!   The figure is the memory a job gets without compressing or swapping
-//!   anyone ([`crate::memory::available`]); a job short of it with no
-//!   other job running still runs alone at its least, so the host's own
-//!   load never parks dartq.
-//! * **Pressure.** The OS's level ([`crate::memory::level`]): at warn a
+//!   anyone ([`crate::memory::sample`]). A job with no other job running
+//!   needs only its least in that figure (the reserve is the cushion for
+//!   a crowd); short even of that, it waits for the host
+//!   ([`Shortfall::Host`]).
+//! * **Pressure.** The OS's level ([`crate::memory::sample`]): at warn a
 //!   slot job starts only while no other job runs, at critical nothing
 //!   starts; residents shed their idle state ([`Pressure::tick`]).
+//! * **Host waits.** A wait on the host itself — critical pressure, or a
+//!   lone job short of clean memory — gives up after [`HOST_WAIT`]
+//!   ([`Error::Host`]): dartq cannot end it, the user can.
 //! * **Admission.** Under one gate lock. Slot requests wait in arrival
 //!   order (waiter tickets `w-<seq>-<pid>.lock`, locked by their waiter).
 //!   On a memory or count shortfall, idle releasable holders are released
@@ -101,6 +105,18 @@ pub const RESERVE_FLOOR: u64 = 2 << 30;
 
 /// How often a waiter re-checks admission.
 const POLL: Duration = Duration::from_millis(250);
+/// How often a waiter repeats its note: what it waits for, how long it
+/// has, and what the user can do about it.
+const NOTE_EVERY: Duration = Duration::from_secs(15);
+/// How long a wait on the host itself lasts before it gives up
+/// ([`Error::Host`]); [`HOST_WAIT_ENV`] overrides it.
+pub const HOST_WAIT: Duration = Duration::from_mins(5);
+/// Overrides [`HOST_WAIT`], in seconds.
+pub const HOST_WAIT_ENV: &str = "DARTQ_HOST_WAIT_SECS";
+/// The phrase every [`Error::Host`] message carries: the faces that see
+/// the message only as text (a resident's answer) map it to their exit
+/// code by it ([`host_short`]).
+pub const HOST_SHORT: &str = "host memory stayed short";
 /// How long a released holder is given to exit before its lease is
 /// treated as freed anyway (its file is still locked by a dying process).
 const RELEASE_GRACE: Duration = Duration::from_secs(10);
@@ -298,6 +314,11 @@ pub(crate) enum Shortfall {
     /// The host reads memory pressure: at warn one heavy job runs at a
     /// time, at critical none starts.
     Pressure(Level),
+    /// No other job runs, and the host's clean memory (`available`
+    /// bytes) is short of the job's least: only the host can end it.
+    Host {
+        available: u64,
+    },
 }
 
 impl Shortfall {
@@ -317,13 +338,29 @@ impl Shortfall {
             Self::Pressure(_) => {
                 "host memory pressure to ease (warn: one heavy job at a time)".into()
             }
+            Self::Host { available } => format!(
+                "host memory ({} wanted, {} free without swapping; no other dartq job runs)",
+                gib(min),
+                gib(available)
+            ),
         }
+    }
+
+    /// Whether memory is what the wait is short of: freeing some helps.
+    fn memory(self) -> bool {
+        matches!(self, Self::Memory | Self::Pressure(_) | Self::Host { .. })
+    }
+
+    /// Whether only the host can end the wait: nothing dartq runs holds
+    /// what it waits for.
+    fn host(self) -> bool {
+        matches!(self, Self::Pressure(Level::Critical) | Self::Host { .. })
     }
 
     /// The timeout's spelling: what was waited for, without the figures.
     fn resource(self) -> &'static str {
         match self {
-            Self::Memory => "host memory",
+            Self::Memory | Self::Host { .. } => "host memory",
             Self::Count { .. } => "a job slot",
             Self::FirstRun => "the first-run slot",
             Self::Pressure(_) => "host memory pressure to ease",
@@ -355,11 +392,13 @@ pub(crate) enum Decision {
 /// holder always stays.
 ///
 /// Pressure comes first: at critical nothing starts; at warn a slot job
-/// starts only while no other job runs. Progress is never lost to the
-/// host's own state, though: a job short of memory with no other job
-/// running ([`running`] — idle residents are released first) and the host
-/// not critical runs alone at its least, as one job did under
-/// `max_concurrent: 1`; the growth brake still bounds it.
+/// starts only while no other job runs. A job short of memory with no
+/// other job running ([`running`] — idle residents are released first)
+/// needs only its least in the available figure: the reserve keeps room
+/// for a crowd, and the job runs alone, as one job did under
+/// `max_concurrent: 1` (the growth brake still bounds it). Short even of
+/// that, it waits on the host ([`Shortfall::Host`]) — starting it would
+/// push the host into swap.
 pub(crate) fn decide(holders: &[Holder], ask: Ask, figures: Figures) -> Decision {
     match figures.level {
         Level::Critical => return Decision::Wait(Shortfall::Pressure(Level::Critical)),
@@ -409,7 +448,7 @@ pub(crate) fn decide(holders: &[Holder], ask: Ask, figures: Figures) -> Decision
         let helps = |holder: &Holder| match shortfall {
             Shortfall::Memory => true,
             Shortfall::Count { .. } => holder.slot,
-            Shortfall::FirstRun | Shortfall::Pressure(_) => false,
+            Shortfall::FirstRun | Shortfall::Pressure(_) | Shortfall::Host { .. } => false,
         };
         let Some(at) = idle
             .iter()
@@ -420,9 +459,14 @@ pub(crate) fn decide(holders: &[Holder], ask: Ask, figures: Figures) -> Decision
                 .zip(&gone)
                 .any(|(holder, gone)| !gone && running(holder, ask.owner));
             if shortfall == Shortfall::Memory && alone {
-                return Decision::Admit {
-                    release,
-                    headroom: ask.min,
+                return match figures.available {
+                    Some(available) if available.saturating_add(freed) < ask.min => {
+                        Decision::Wait(Shortfall::Host { available })
+                    }
+                    _ => Decision::Admit {
+                        release,
+                        headroom: ask.min,
+                    },
                 };
             }
             return Decision::Wait(shortfall);
@@ -470,13 +514,17 @@ fn first_run(holder: &Holder) -> bool {
     !holder.sized && holder.idle != Some(true)
 }
 
-/// Physical memory: [`TOTAL_ENV`] when set, else the OS figure. `0` when
-/// neither answers.
+/// Physical memory: [`TOTAL_ENV`] when set, else the OS figure, capped
+/// by the process's cgroup memory limit ([`crate::memory::limit`]). `0`
+/// when neither answers.
 #[must_use]
 pub fn total_memory() -> u64 {
     env_number(TOTAL_ENV)
         .filter(|&bytes| bytes > 0)
-        .unwrap_or_else(crate::proc::physical_memory)
+        .unwrap_or_else(|| {
+            let physical = crate::proc::physical_memory();
+            crate::memory::limit().map_or(physical, |limit| limit.min(physical))
+        })
 }
 
 /// Memory the OS can hand a new job without compressing or swapping
@@ -485,14 +533,6 @@ pub fn total_memory() -> u64 {
 #[must_use]
 pub fn available_memory() -> Option<u64> {
     crate::memory::available()
-}
-
-/// The OS's own memory-pressure level — `kern.memorystatus_vm_pressure_level`
-/// on macOS (1 = normal, 2 = warn, 4 = critical), `None` where the counter
-/// does not exist or cannot be read ([`crate::memory::kernel_level`]).
-#[must_use]
-pub fn pressure_level() -> Option<u32> {
-    crate::memory::kernel_level()
 }
 
 /// The job cap in force for a requester that declared `configured`:
@@ -1112,6 +1152,20 @@ pub enum Error {
     /// The caller's stop flag rose while it waited.
     #[error("stopped while waiting for the job gate")]
     Stopped,
+    /// The wait was on the host itself (critical pressure, or a lone job
+    /// short of clean memory) and outlasted [`HOST_WAIT`].
+    #[error("{HOST_SHORT} for {waited}: waited for {what}. {advice}")]
+    Host {
+        waited: String,
+        what: String,
+        advice: String,
+    },
+}
+
+/// Whether `message` is an [`Error::Host`]'s, as text.
+#[must_use]
+pub fn host_short(message: &str) -> bool {
+    message.contains(HOST_SHORT)
 }
 
 /// Leases `request.bytes` (at least `min`, at most the request, both
@@ -1126,8 +1180,9 @@ pub enum Error {
 ///
 /// # Errors
 ///
-/// [`Error::Timeout`] when `deadline` passes first; [`Error::Io`] when the
-/// ledger directory cannot be used.
+/// [`Error::Timeout`] when `deadline` passes first; [`Error::Host`] when
+/// a wait on the host itself outlasts [`HOST_WAIT`]; [`Error::Io`] when
+/// the ledger directory cannot be used.
 pub fn acquire(
     request: Request,
     min: u64,
@@ -1173,12 +1228,16 @@ pub fn acquire_or_stop(
         return Ok(None);
     }
     let stopped = || stop.load(Ordering::Relaxed);
-    let figures = || Figures {
-        total,
-        available: available_memory(),
-        max_percent: max_percent.clamp(1, 100),
-        level: crate::memory::level(),
+    let figures = || {
+        let sample = crate::memory::sample();
+        Figures {
+            total,
+            available: sample.available,
+            max_percent: max_percent.clamp(1, 100),
+            level: sample.level,
+        }
     };
+    let host_wait = env_number(HOST_WAIT_ENV).map_or(HOST_WAIT, Duration::from_secs);
     acquire_in(
         &dir,
         request,
@@ -1187,8 +1246,19 @@ pub fn acquire_or_stop(
         &stopped,
         on_note,
         figures,
-        SIZED_WAIT_DECAY,
+        Waits {
+            decay: SIZED_WAIT_DECAY,
+            host: host_wait,
+        },
     )
+}
+
+/// The bounds of one wait: [`SIZED_WAIT_DECAY`] and [`HOST_WAIT`],
+/// shortened by tests.
+#[derive(Clone, Copy)]
+struct Waits {
+    decay: Duration,
+    host: Duration,
 }
 
 /// The nesting rule: a slot request of a process that holds a slot itself
@@ -1232,7 +1302,7 @@ fn open_gate(dir: &Path) -> io::Result<File> {
 }
 
 /// [`acquire`] over an explicit directory and figures source (the tests'
-/// seam); `decay_after` is [`SIZED_WAIT_DECAY`], shortened by tests.
+/// seam).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn acquire_in(
     dir: &Path,
@@ -1242,12 +1312,15 @@ fn acquire_in(
     stop: &dyn Fn() -> bool,
     mut on_note: impl FnMut(&str),
     figures: impl Fn() -> Figures,
-    decay_after: Duration,
+    waits: Waits,
 ) -> Result<Option<Lease>, Error> {
     fs::create_dir_all(dir)?;
     let gate = open_gate(dir)?;
     let started = Instant::now();
     let mut waiting: Option<Shortfall> = None;
+    let mut noted = started;
+    // Since when the wait is one only the host can end.
+    let mut host_since: Option<Instant> = None;
     let mut released: Vec<(PathBuf, Instant)> = Vec::new();
     let mut ticket: Option<Ticket> = None;
     loop {
@@ -1326,11 +1399,37 @@ fn acquire_in(
                 // next pass re-measures before admitting.
             }
             Some(Decision::Wait(shortfall)) => {
-                if waiting.is_none() {
+                if !shortfall.host() {
+                    host_since = None;
+                } else if let since = *host_since.get_or_insert_with(Instant::now)
+                    && since.elapsed() >= waits.host
+                {
+                    drop(ticket);
+                    drop(gate);
+                    return Err(Error::Host {
+                        waited: span(since.elapsed()),
+                        what: shortfall.what(ask.min),
+                        advice: advice(&snapshot, true),
+                    });
+                }
+                if waiting.is_none() || noted.elapsed() >= NOTE_EVERY {
+                    noted = Instant::now();
+                    let bound = host_since.map_or_else(String::new, |since| {
+                        format!(
+                            "; giving up in {}",
+                            span(waits.host.saturating_sub(since.elapsed()))
+                        )
+                    });
+                    let still = if waiting.is_some() {
+                        format!("still waiting ({} so far)", span(started.elapsed()))
+                    } else {
+                        "waiting".to_owned()
+                    };
                     on_note(&format!(
-                        "dartq: waiting for {}; held by {}",
+                        "dartq: {still} for {}; held by {}{bound}. {}",
                         shortfall.what(ask.min),
-                        describe(&snapshot)
+                        describe(&snapshot),
+                        advice(&snapshot, shortfall.memory())
                     ));
                 }
                 // Bounded decay: a sized wait the ledger keeps turning
@@ -1339,10 +1438,10 @@ fn acquire_in(
                 // birth can never shrink on its own) ends in a smaller
                 // ask, never in a silent park to the deadline. The wait
                 // keeps its ticket; only the ask shrinks.
-                if shortfall == Shortfall::Memory
+                if matches!(shortfall, Shortfall::Memory | Shortfall::Host { .. })
                     && request.sized
                     && request.bytes > DEFAULT_LEASE
-                    && started.elapsed() >= decay_after
+                    && started.elapsed() >= waits.decay
                 {
                     on_note(&format!(
                         "dartq: {} has not fit for {}s; re-sizing the ask to the {} default lease",
@@ -1356,11 +1455,15 @@ fn acquire_in(
                 waiting = Some(shortfall);
             }
             None => {
-                if waiting.is_none() {
+                host_since = None;
+                if waiting.is_none() || noted.elapsed() >= NOTE_EVERY {
+                    noted = Instant::now();
                     on_note(&format!(
-                        "dartq: waiting in line ({ahead} ahead, first come first served); \
-                         held by {}",
-                        describe(&snapshot)
+                        "dartq: waiting in line ({ahead} ahead, first come first served, {} so far); \
+                         held by {}. {}",
+                        span(started.elapsed()),
+                        describe(&snapshot),
+                        advice(&snapshot, false)
                     ));
                 }
                 waiting = Some(waiting.unwrap_or(Shortfall::Count {
@@ -1540,15 +1643,51 @@ fn gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / f64::from(1u32 << 30))
 }
 
-/// How long ago `since` (seconds since the epoch) was, as `1h02m`, `4m05s`
-/// or `12s`.
+/// How long ago `since` (seconds since the epoch) was ([`span`]).
 fn age(since: u64) -> String {
-    let secs = unix_secs(SystemTime::now()).saturating_sub(since);
+    span(Duration::from_secs(
+        unix_secs(SystemTime::now()).saturating_sub(since),
+    ))
+}
+
+/// A duration as `1h02m`, `4m05s` or `12s`.
+fn span(duration: Duration) -> String {
+    let secs = duration.as_secs();
     match secs {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m{:02}s", secs / 60, secs % 60),
         _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// What the user can do about a wait: on a memory wait, close the
+/// heaviest programs outside dartq's holders; on any, skip the gate.
+fn advice(holders: &[Holder], memory: bool) -> String {
+    if !memory {
+        return "Rerun with --no-queue to skip the gate".into();
+    }
+    let skip: Vec<u32> = holders
+        .iter()
+        .map(|holder| holder.owner)
+        .chain([std::process::id()])
+        .collect();
+    let heavy: Vec<String> = crate::proc::heaviest(3, &skip)
+        .into_iter()
+        .map(|(name, count, bytes)| match count {
+            1 => format!("{name} {}", gib(bytes)),
+            _ => format!("{name} ×{count} {}", gib(bytes)),
+        })
+        .collect();
+    let close = if heavy.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "To free memory, quit what you do not need (largest now: {}), or ",
+            heavy.join(", ")
+        )
+    };
+    let rerun = if close.is_empty() { "Rerun" } else { "rerun" };
+    format!("{close}{rerun} with --no-queue to skip the gate (at the risk of swapping)")
 }
 
 /// The holders for a note: face, worktree, pid, how long it has run and
@@ -1586,48 +1725,68 @@ fn describe(holders: &[Holder]) -> String {
 /// the monitor never sleeps past its cadence).
 pub const PRESSURE_TICK: Duration = Duration::from_secs(2);
 const PRESSURE_SAMPLE: Duration = PRESSURE_TICK;
-/// Two consecutive low samples arm one eviction — a single blip never does.
-const PRESSURE_LOW_SAMPLES: u8 = 2;
-/// The machine-wide spacing between two evictions (the ledger's file, not
-/// one resident's clock — five daemons may not shed five holders at once).
-const PRESSURE_COOLDOWN: Duration = Duration::from_secs(10);
+/// How long the available figure must stay under the reserve before idle
+/// residents go. A cold analysis's spawn burst, a browser's tab restore
+/// or an IDE's indexing dips under it for seconds and comes back, and
+/// shedding a warm resident on such a dip turns the next ask for its key
+/// into a cold start (#4266) — the old two-sample debounce shed within
+/// 4 s. Thirty seconds of shortfall on an idle machine is the host's
+/// state, not a burst.
+const PRESSURE_SUSTAIN: Duration = Duration::from_secs(30);
+/// How long warn (or a shortfall) must last before a standby goes: two
+/// samples, so one blip never sheds it.
+const STANDBY_SUSTAIN: Duration = PRESSURE_SAMPLE;
 /// An idle resident is evictable only after this much silence — an
 /// eviction must never cut a daemon whose next request is mid-flight.
 const PRESSURE_UNUSED: Duration = Duration::from_secs(10);
 
-/// One resident's pressure-monitor state (per daemon, cheap to keep).
+/// One resident's pressure monitor: one host sample per tick, and the
+/// verdicts its daemon acts on ([`Pressure::tick`],
+/// [`Pressure::idle_window`], [`Pressure::sheds_standby`]).
 #[derive(Default)]
 pub struct Pressure {
     next_sample: Option<Instant>,
-    lows: u8,
+    /// Since when the available figure is under the reserve.
+    short_since: Option<Instant>,
+    /// Since when the host reads warn or worse, or short.
+    pressed_since: Option<Instant>,
+    /// When the last sample was taken.
+    sampled: Option<Instant>,
+    /// Whether the last sample read warn or worse, or the available figure
+    /// under twice the reserve.
+    tight: bool,
 }
 
 impl Pressure {
-    /// Clears the arm when this resident went busy — a daemon mid-request
-    /// neither evicts nor is evicted.
+    /// Clears the arms when this resident went busy — a daemon
+    /// mid-request neither evicts nor is evicted.
     pub fn reset(&mut self) {
         self.next_sample = None;
-        self.lows = 0;
+        self.short_since = None;
+        self.pressed_since = None;
     }
 
-    /// The monitor's one tick. On cadence ([`PRESSURE_SAMPLE`]) reads the
-    /// host: the available figure against the reserve ([`memory_low`]) and
-    /// the pressure level ([`crate::memory::level`], critical also when
-    /// free memory is under [`critical_floor`]). Returns the released
-    /// holders' labels for the caller's note/log — empty while calm,
-    /// arming, or under the cooldown.
+    /// The monitor's one tick. On cadence ([`PRESSURE_SAMPLE`]) it takes
+    /// one host sample ([`crate::memory::sample`]) and acts by severity:
     ///
-    /// * **Warn or critical**: every idle releasable resident goes at once
-    ///   (SIGTERM — each holder's own shutdown ladder): analysis servers
-    ///   with their plugin hosts and standbys, session daemons. The caller
-    ///   itself goes too when `self_evictable` (an analyzer daemon in its
-    ///   idle loop, a session daemon hosting no client and not busy), last.
-    ///   Warn waits out [`PRESSURE_LOW_SAMPLES`] samples — a spawn burst's
-    ///   one-sample blip never sheds a warm resident (#4266) — critical
-    ///   sheds on its first sample (#4274).
-    /// * **Low only** (available under the reserve, the kernel calm): one
-    ///   least-recently-used idle resident of another owner per
-    ///   machine-wide cooldown, after the same debounce.
+    /// * **Warn** (the kernel's level, a swap storm, PSI) is the steady
+    ///   state of a busy Mac — it reads warn with gigabytes clean, and
+    ///   shedding there only trades warm answers for cold starts (#4266,
+    ///   #4269). It releases no resident: admission serializes heavy jobs
+    ///   ([`decide`]), the standby goes ([`Pressure::sheds_standby`]), and
+    ///   the idle window shortens ([`Pressure::idle_window`]).
+    /// * **Short** — the available figure under the reserve
+    ///   ([`short_of`], the one real shortfall) — for [`PRESSURE_SUSTAIN`]
+    ///   releases every idle resident.
+    /// * **Critical** — the kernel's or PSI's, or available under
+    ///   [`critical_floor`] — releases every idle resident on its first
+    ///   sample (#4274).
+    ///
+    /// Every idle releasable resident quiet for [`PRESSURE_UNUSED`] goes
+    /// (SIGTERM — each holder's own shutdown ladder), the caller last when
+    /// `self_evictable` (an analyzer daemon in its idle loop, a session
+    /// daemon hosting no client and not busy). Returns the released
+    /// holders' labels for the caller's note/log.
     ///
     /// `max_percent` is the resident's configured `memory.max_percent`.
     pub fn tick(&mut self, own_pid: u32, max_percent: u8, self_evictable: bool) -> Vec<String> {
@@ -1637,63 +1796,59 @@ impl Pressure {
             return Vec::new();
         }
         *due = now + PRESSURE_SAMPLE;
-        let level = if critical() {
-            Level::Critical
-        } else {
-            crate::memory::level()
+        let total = total_memory();
+        if total == 0 {
+            return Vec::new();
+        }
+        let sample = crate::memory::sample();
+        let figures = Figures {
+            total,
+            available: sample.available,
+            max_percent: max_percent.clamp(1, 100),
+            level: sample.level,
         };
-        self.tick_measured(
+        self.observe(
             ledger_dir().as_deref(),
+            now,
+            figures,
             own_pid,
             self_evictable,
-            memory_low(max_percent),
-            level,
         )
     }
 
-    /// The measured tick — the body of [`Pressure::tick`] on a host sample
-    /// the caller supplies (the tests' injected signal source): `low` is
-    /// [`memory_low`], `level` the pressure level, `dir` the ledger to pick
-    /// victims from. A sample on neither line disarms; a critical sample
-    /// neither extends nor restarts the streak.
-    fn tick_measured(
+    /// The body of [`Pressure::tick`] over one sample the caller supplies
+    /// (the tests' seam): updates the verdicts and releases what the
+    /// severity calls for, from `dir`'s holders.
+    fn observe(
         &mut self,
         dir: Option<&Path>,
+        now: Instant,
+        figures: Figures,
         own_pid: u32,
         self_evictable: bool,
-        low: bool,
-        level: Level,
     ) -> Vec<String> {
-        let pressed = level >= Level::Warn;
-        if !pressed && !low {
-            self.lows = 0;
+        let short = short_of(figures);
+        let critical = figures.level == Level::Critical
+            || figures
+                .available
+                .is_some_and(|available| available < critical_floor(figures.total));
+        self.sampled = Some(now);
+        self.tight = figures.level >= Level::Warn || tight(figures);
+        self.short_since = short.then(|| self.short_since.unwrap_or(now));
+        self.pressed_since =
+            (short || figures.level >= Level::Warn).then(|| self.pressed_since.unwrap_or(now));
+        let sustained = self
+            .short_since
+            .is_some_and(|since| now.duration_since(since) >= PRESSURE_SUSTAIN);
+        if !(critical || sustained) {
             return Vec::new();
-        }
-        if level < Level::Critical {
-            self.lows = self.lows.saturating_add(1);
-            if self.lows < PRESSURE_LOW_SAMPLES {
-                return Vec::new();
-            }
         }
         let Some(dir) = dir else {
             return Vec::new();
         };
-        let victims = if pressed {
-            idle_victims(dir, own_pid, self_evictable)
-        } else {
-            // The cooldown is machine-wide: any resident's last eviction
-            // paces every other one's next.
-            if under_cooldown(dir) {
-                return Vec::new();
-            }
-            let victims: Vec<_> = evictable_idle(dir, own_pid).into_iter().take(1).collect();
-            if !victims.is_empty() {
-                let _ = fs::write(cooldown_file(dir), unix_secs(SystemTime::now()).to_string());
-            }
-            victims
-        };
+        let victims = idle_victims(dir, own_pid, self_evictable);
         if !victims.is_empty() {
-            self.lows = 0;
+            self.short_since = None;
         }
         victims
             .into_iter()
@@ -1701,72 +1856,48 @@ impl Pressure {
             .map(|(_, holder)| format!("{} {}", holder.face.noun(), holder.label))
             .collect()
     }
-}
 
-/// Whether the host is under the ledger's memory-pressure line: the
-/// available figure under the reserve. An unreadable figure is never low.
-fn memory_low(max_percent: u8) -> bool {
-    let total = total_memory();
-    if total == 0 {
-        return false;
+    /// How long an idle resident keeps its warm state: `configured` (the
+    /// 15-minute default keeps answers hot) while the host is calm,
+    /// [`TIGHT_IDLE`] once the last sample read warn or worse, or the
+    /// available figure under twice the reserve — 4.8 GB on a 24 GB Mac,
+    /// where one more cold analysis (1.3–2.5 GB measured peaks) would land
+    /// inside the reserve.
+    #[must_use]
+    pub fn idle_window(&self, configured: Duration) -> Duration {
+        if self.tight {
+            configured.min(TIGHT_IDLE)
+        } else {
+            configured
+        }
     }
-    short_of(Figures {
-        total,
-        available: available_memory(),
-        max_percent,
-        level: Level::Normal,
-    })
+
+    /// Whether a warm standby (a spare server no request uses yet) goes:
+    /// the host read warn or worse, or short, for [`STANDBY_SUSTAIN`].
+    #[must_use]
+    pub fn sheds_standby(&self) -> bool {
+        match (self.pressed_since, self.sampled) {
+            (Some(since), Some(at)) => at.duration_since(since) >= STANDBY_SUSTAIN,
+            _ => false,
+        }
+    }
 }
 
 /// Whether the ledger's figures show a real shortfall: the available figure
 /// under the reserve.
 ///
-/// The macOS kernel's warn level is deliberately **not** part of it. The
-/// kernel reads warn (level 2) during any large spawn burst — a page cache
-/// it can reclaim — while gigabytes are still available; shedding a warm
-/// resident on that signal protects nothing and turns every following
-/// request for the same key into a cold start (#4266: five 1.3 GB residents,
-/// two released at 42-43 % free, four times the 3.2 GB reserve, and the
-/// next asks for those keys paid 39-53 s again). Level 4 stays the
-/// critical signal in [`critical`]: an idle resident that sees critical
-/// pressure and no other victim sheds itself.
+/// The OS's warn level is deliberately **not** part of it. The macOS
+/// kernel reads warn during any large spawn burst — a page cache it can
+/// reclaim — and stays there on a Mac that keeps 20 GB in swap, while
+/// gigabytes are still clean; shedding a warm resident on that signal
+/// protects nothing and turns every following request for the same key
+/// into a cold start (#4266: five 1.3 GB residents, two released at 42-43 %
+/// free, four times the 3.2 GB reserve, and the next asks for those keys
+/// paid 39-53 s again).
 fn short_of(figures: Figures) -> bool {
     figures
         .available
         .is_some_and(|available| available < figures.reserve())
-}
-
-/// Whether the host is at the pressure monitor's critical line: free
-/// memory under [`critical_floor`], or the macOS kernel pressure level at
-/// critical (4) — the point where the last idle resident sheds itself.
-fn critical() -> bool {
-    let total = total_memory();
-    if total == 0 {
-        return false;
-    }
-    let floor = critical_floor(total);
-    if let Some(available) = available_memory()
-        && available < floor
-    {
-        return true;
-    }
-    crate::memory::level() == Level::Critical
-}
-
-/// The machine-wide cooldown file's path inside the ledger dir.
-fn cooldown_file(dir: &Path) -> PathBuf {
-    dir.join("pressure-eviction.ts")
-}
-
-fn under_cooldown(dir: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(cooldown_file(dir)) else {
-        return false;
-    };
-    let Ok(at) = text.trim().parse::<u64>() else {
-        return false;
-    };
-    let now = unix_secs(SystemTime::now());
-    now.saturating_sub(at) < PRESSURE_COOLDOWN.as_secs()
 }
 
 // ---------------------------------------------------------------------------
@@ -1786,33 +1917,8 @@ pub fn critical_floor(total: u64) -> u64 {
     (total / 25).max(1 << 30)
 }
 
-/// The idle window a tight host gives a resident ([`idle_window`]).
+/// The idle window a tight host gives a resident ([`Pressure::idle_window`]).
 pub const TIGHT_IDLE: Duration = Duration::from_mins(2);
-
-/// How long an idle resident keeps its warm state: `configured` (the
-/// 15-minute default keeps answers hot) while memory is plentiful,
-/// [`TIGHT_IDLE`] once the available figure is under twice the reserve —
-/// 4.8 GB on a 24 GB Mac, where one more cold analysis (1.3–2.5 GB
-/// measured peaks) would land inside the reserve. Warn and critical
-/// pressure release idle residents outright ([`Pressure::tick`]).
-#[must_use]
-pub fn idle_window(configured: Duration, max_percent: u8) -> Duration {
-    let total = total_memory();
-    let tight = total > 0
-        && available_memory().is_some_and(|available| {
-            tight(Figures {
-                total,
-                available: Some(available),
-                max_percent: max_percent.clamp(1, 100),
-                level: Level::Normal,
-            })
-        });
-    if tight {
-        configured.min(TIGHT_IDLE)
-    } else {
-        configured
-    }
-}
 
 /// Whether `figures` show a host too tight to keep idle residents warm for
 /// long: available under twice the reserve.
@@ -1842,16 +1948,19 @@ impl GrowthBrake {
 
     /// The one-second sample: `true` when the brake fires — the host sat
     /// under [`critical_floor`] or at critical pressure
-    /// ([`crate::memory::level`]) for [`BRAKE_LOW_SAMPLES`] consecutive
+    /// ([`crate::memory::sample`]) for [`BRAKE_LOW_SAMPLES`] consecutive
     /// samples, `own_pid` owns the youngest active heavy holder in the
     /// ledger, and no brake fired inside [`BRAKE_COOLDOWN`]. A sample the
     /// OS cannot read is never low (fail-open: the budget path still
     /// bounds the tree's own RSS).
     pub fn check(&mut self, own_pid: u32) -> bool {
         let total = total_memory();
-        let floor = critical_floor(total);
-        let low = total > 0 && available_memory().is_some_and(|available| available < floor)
-            || crate::memory::level() == Level::Critical;
+        let sample = crate::memory::sample();
+        let low = total > 0
+            && sample
+                .available
+                .is_some_and(|available| available < critical_floor(total))
+            || sample.level == Level::Critical;
         if !low {
             self.lows = 0;
             return false;
@@ -1966,6 +2075,14 @@ mod tests {
         }
     }
 
+    /// The wait bounds with `decay` and the default host bound.
+    fn waits(decay: Duration) -> Waits {
+        Waits {
+            decay,
+            host: HOST_WAIT,
+        }
+    }
+
     /// One admission in `dir`, waiting at most `wait`; the notes it wrote.
     fn admit(
         dir: &Path,
@@ -1982,7 +2099,7 @@ mod tests {
             &|| false,
             |note| notes.push(note.to_owned()),
             roomy,
-            SIZED_WAIT_DECAY,
+            waits(SIZED_WAIT_DECAY),
         );
         (result, notes)
     }
@@ -2084,13 +2201,35 @@ mod tests {
             decide(&running, ask(headroom + 1, false, 0, true), figures),
             Decision::Wait(Shortfall::Memory)
         );
-        // …and a job alone runs at its least: the host's own state never
-        // starves dartq of progress.
+        // …and a job alone runs at its least while the clean memory holds
+        // it: the reserve is a crowd's cushion…
         assert_eq!(
             decide(&[], ask(headroom + 1, false, 0, true), figures),
             Decision::Admit {
                 release: vec![],
                 headroom: headroom + 1
+            }
+        );
+        assert!(matches!(
+            decide(&[], ask(4 * GIB, false, 0, true), figures),
+            Decision::Admit { .. }
+        ));
+        // …but past the clean memory itself it waits on the host: starting
+        // it would push the host into swap.
+        assert_eq!(
+            decide(&[], ask(4 * GIB + 1, false, 0, true), figures),
+            Decision::Wait(Shortfall::Host { available: 4 * GIB })
+        );
+        // An idle resident it releases counts toward the clean memory.
+        let idle = [Holder {
+            rss: 2 * GIB,
+            ..holder(2 * GIB, 0, Some(true))
+        }];
+        assert_eq!(
+            decide(&idle, ask(5 * GIB, false, 0, true), figures),
+            Decision::Admit {
+                release: vec![0],
+                headroom: 5 * GIB
             }
         );
         // The requester's own slot (a test run asking for shard memory)
@@ -2557,7 +2696,7 @@ mod tests {
             &|| false,
             |note| notes.push(note.to_owned()),
             tight,
-            Duration::from_millis(300),
+            waits(Duration::from_millis(300)),
         );
         let lease = result.expect("decayed and admitted").expect("a lease");
         assert_eq!(lease.bytes(), DEFAULT_LEASE, "the decayed ask");
@@ -2597,7 +2736,7 @@ mod tests {
             &|| false,
             |note| notes.push(note.to_owned()),
             roomy,
-            Duration::ZERO,
+            waits(Duration::ZERO),
         );
         let lease = result.expect("admitted at once").expect("a lease");
         assert_eq!(lease.bytes(), 3 * GIB, "the full ask");
@@ -2621,7 +2760,7 @@ mod tests {
             &|| false,
             |note| notes.push(note.to_owned()),
             roomy,
-            Duration::from_millis(100),
+            waits(Duration::from_millis(100)),
         );
         match result {
             Err(Error::Timeout { what, .. }) => assert_eq!(what, "the first-run slot"),
@@ -2739,7 +2878,7 @@ mod tests {
             &|| false,
             |_| {},
             roomy,
-            SIZED_WAIT_DECAY,
+            waits(SIZED_WAIT_DECAY),
         )
         .expect("admitted")
         .expect("a lease");
@@ -3276,15 +3415,21 @@ mod tests {
         assert_eq!(all.last().map(String::as_str), Some("own"), "self last");
     }
 
-    /// Warn sheds every idle resident once its debounce passes — the
-    /// caller included when it is releasable — where the low line alone
-    /// sheds one.
-    #[test]
-    fn warn_sheds_every_idle_resident_after_its_debounce() {
-        let dir = tempfile::tempdir().expect("ledger dir");
+    /// A 32 GiB host at 90 %: a 3.2 GiB reserve, a 1.28 GiB critical floor.
+    fn host(available: u64, level: Level) -> Figures {
+        Figures {
+            total: 32 * GIB,
+            available: Some(available),
+            max_percent: 90,
+            level,
+        }
+    }
+
+    /// Two quiet idle residents of other owners, as `sleep` processes.
+    fn idle_peers(dir: &Path) -> (Vec<std::process::Child>, Vec<File>) {
         let now = SystemTime::now();
         let old = now - PRESSURE_UNUSED - Duration::from_secs(20);
-        let mut peers: Vec<_> = (0..2)
+        let peers: Vec<_> = (0..2)
             .map(|_| {
                 std::process::Command::new("sleep")
                     .arg("30")
@@ -3292,12 +3437,12 @@ mod tests {
                     .expect("sleep")
             })
             .collect();
-        let _records: Vec<File> = peers
+        let records = peers
             .iter()
             .enumerate()
             .map(|(index, peer)| {
                 live_record(
-                    dir.path(),
+                    dir,
                     &format!("peer{index}"),
                     peer.id(),
                     unix_secs(now),
@@ -3306,17 +3451,97 @@ mod tests {
                 )
             })
             .collect();
+        (peers, records)
+    }
+
+    /// Warn — the steady state of a busy Mac, 20 GB in swap — releases no
+    /// resident however long it lasts: it sheds the standby after two
+    /// samples and shortens the idle window, nothing more.
+    #[test]
+    fn warn_releases_no_resident() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let (mut peers, _records) = idle_peers(dir.path());
+        let mut pressure = Pressure::default();
+        let start = Instant::now();
+        for second in (0..120).step_by(2) {
+            let at = start + Duration::from_secs(second);
+            assert!(
+                pressure
+                    .observe(Some(dir.path()), at, host(8 * GIB, Level::Warn), 1, true)
+                    .is_empty(),
+                "warn released a resident at {second}s"
+            );
+            assert_eq!(pressure.sheds_standby(), second >= 2, "at {second}s");
+        }
+        assert_eq!(
+            pressure.idle_window(Duration::from_mins(15)),
+            TIGHT_IDLE,
+            "warn shortens the idle window"
+        );
+        // A calm sample clears both verdicts.
+        pressure.observe(
+            Some(dir.path()),
+            start,
+            host(8 * GIB, Level::Normal),
+            1,
+            true,
+        );
+        assert!(!pressure.sheds_standby());
+        assert_eq!(
+            pressure.idle_window(Duration::from_mins(15)),
+            Duration::from_mins(15)
+        );
+        for peer in &mut peers {
+            assert!(peer.try_wait().expect("try_wait").is_none(), "alive");
+            let _ = peer.kill();
+            let _ = peer.wait();
+        }
+    }
+
+    /// A shortfall releases every idle resident only once it has lasted
+    /// [`PRESSURE_SUSTAIN`] — the caller last when it is releasable — and
+    /// a calm sample in between restarts the clock (the old two-sample
+    /// debounce shed within 4 s).
+    #[test]
+    fn a_sustained_shortfall_releases_every_idle_resident() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let (mut peers, _records) = idle_peers(dir.path());
         let (own, mut own_child, _busy) =
             unsized_resident(dir.path(), Face::AnalysisServer, "self-tree", true);
-        let mut pressure = Pressure::default();
         let me = std::process::id();
-        assert!(
-            pressure
-                .tick_measured(Some(dir.path()), me, true, false, Level::Warn)
-                .is_empty(),
-            "one warn sample only arms"
+        let mut pressure = Pressure::default();
+        let start = Instant::now();
+        let short = host(3 * GIB, Level::Normal);
+        let observe = |pressure: &mut Pressure, secs: u64, figures| {
+            pressure.observe(
+                Some(dir.path()),
+                start + Duration::from_secs(secs),
+                figures,
+                me,
+                true,
+            )
+        };
+        assert_eq!(observe(&mut pressure, 0, short), [""; 0]);
+        assert_eq!(observe(&mut pressure, 4, short), [""; 0], "no 4 s shed");
+        assert!(pressure.sheds_standby(), "a shortfall sheds the standby");
+        assert_eq!(observe(&mut pressure, 20, short), [""; 0]);
+        assert_eq!(
+            observe(&mut pressure, 22, host(5 * GIB, Level::Normal)),
+            [""; 0],
+            "a calm sample disarms"
         );
-        let mut released = pressure.tick_measured(Some(dir.path()), me, true, false, Level::Warn);
+        assert_eq!(observe(&mut pressure, 24, short), [""; 0]);
+        assert_eq!(
+            observe(&mut pressure, 52, short),
+            [""; 0],
+            "the clock restarted at 24 s"
+        );
+        let mut released = observe(&mut pressure, 54, short);
+        assert_eq!(
+            released.last().map(String::as_str),
+            Some("resident analyzer self-tree"),
+            "self last"
+        );
         released.sort_unstable();
         assert_eq!(
             released,
@@ -3333,100 +3558,27 @@ mod tests {
         drop(own);
     }
 
-    /// #4274: the tick's gate used to early-return on `!memory_low`, so a
-    /// critical sample with the available figure above the reserve (the
-    /// macOS level-4 state, or free under the critical floor when
-    /// `max_percent` pushes the reserve below it) never reached the victim
-    /// arm the doc promises — the last idle resident sheds itself there.
-    /// A critical-only sample now sheds on its first tick: no low-sample
-    /// accrual and no other victim.
+    /// #4274: a critical sample — the kernel's level, or free under the
+    /// critical floor — releases on its first tick, even with the
+    /// available figure above the reserve; the lone idle self sheds itself.
     #[test]
     fn a_critical_sample_sheds_with_ample_available_memory() {
-        let dir = tempfile::tempdir().expect("ledger dir");
-        let (resident, mut child, _busy) =
-            unsized_resident(dir.path(), Face::AnalysisServer, "self-tree", true);
-        let mut pressure = Pressure::default();
-        // low = false (the available figure is fat), critical = true.
-        let released = pressure.tick_measured(
-            Some(dir.path()),
-            std::process::id(),
-            true,
-            false,
-            Level::Critical,
-        );
-        assert_eq!(
-            released,
-            ["resident analyzer self-tree"],
-            "the lone idle self sheds itself"
-        );
-        let status = child.wait().expect("the resident exits");
-        assert!(!status.success(), "the resident was signalled");
-        drop(resident);
-    }
-
-    /// The low line keeps its two-sample debounce (#4266's guard: one blip
-    /// never sheds a warm resident) and a healthy sample disarms it. A
-    /// critical sample needs no accrual — it sheds immediately.
-    #[test]
-    fn the_low_line_debounces_while_the_critical_line_does_not() {
-        let dir = tempfile::tempdir().expect("ledger dir");
-        let now = SystemTime::now();
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep");
-        let _victim = live_record(
-            dir.path(),
-            "idle-tree",
-            child.id(),
-            unix_secs(now),
-            true,
-            now - PRESSURE_UNUSED - Duration::from_secs(20),
-        );
-        let mut pressure = Pressure::default();
-        let own_pid = 1;
-        assert!(
-            pressure
-                .tick_measured(Some(dir.path()), own_pid, true, true, Level::Normal)
-                .is_empty(),
-            "one low sample arms without shedding"
-        );
-        assert!(
-            pressure
-                .tick_measured(Some(dir.path()), own_pid, true, false, Level::Normal)
-                .is_empty(),
-            "a healthy sample disarms"
-        );
-        assert!(
-            pressure
-                .tick_measured(Some(dir.path()), own_pid, true, true, Level::Normal)
-                .is_empty(),
-            "the low streak starts over"
-        );
-        assert_eq!(
-            pressure.tick_measured(Some(dir.path()), own_pid, true, true, Level::Normal),
-            ["resident analyzer idle-tree"],
-            "two consecutive low samples shed"
-        );
-        let status = child.wait().expect("the resident exits");
-        assert!(!status.success(), "the resident was signalled");
-    }
-
-    /// The cooldown is machine-wide and time-boxed: a fresh timestamp
-    /// blocks, an aged one frees.
-    #[test]
-    fn the_pressure_cooldown_paces_every_resident() {
-        let dir = tempfile::tempdir().expect("ledger dir");
-        assert!(!under_cooldown(dir.path()), "no file, no cooldown");
-        let now = unix_secs(SystemTime::now());
-        fs::write(cooldown_file(dir.path()), now.to_string()).expect("stamp");
-        assert!(under_cooldown(dir.path()), "a fresh stamp blocks");
-        fs::write(
-            cooldown_file(dir.path()),
-            (now - PRESSURE_COOLDOWN.as_secs() - 1).to_string(),
-        )
-        .expect("old stamp");
-        assert!(!under_cooldown(dir.path()), "an aged stamp frees");
+        for figures in [host(16 * GIB, Level::Critical), host(GIB, Level::Normal)] {
+            let dir = tempfile::tempdir().expect("ledger dir");
+            let (resident, mut child, _busy) =
+                unsized_resident(dir.path(), Face::AnalysisServer, "self-tree", true);
+            let mut pressure = Pressure::default();
+            let released = pressure.observe(
+                Some(dir.path()),
+                Instant::now(),
+                figures,
+                std::process::id(),
+                true,
+            );
+            assert_eq!(released, ["resident analyzer self-tree"], "{figures:?}");
+            assert!(!child.wait().expect("the resident exits").success());
+            drop(resident);
+        }
     }
 
     /// Three estimated sibling worktrees admitted in parallel when the
@@ -3463,6 +3615,62 @@ mod tests {
             3,
             "all three estimated and admitted"
         );
+    }
+
+    /// A wait only the host can end — critical pressure, or a lone job
+    /// short of clean memory — gives up at its bound with an
+    /// [`Error::Host`] that says what it waited for and what the user can
+    /// do; its first note already says when it will give up.
+    #[test]
+    fn a_host_wait_gives_up_at_its_bound() {
+        let critical = || Figures {
+            level: Level::Critical,
+            ..roomy()
+        };
+        let short = || Figures {
+            total: 32 * GIB,
+            available: Some(GIB),
+            max_percent: 90,
+            level: Level::Normal,
+        };
+        for (figures, what) in [
+            (&critical as &dyn Fn() -> Figures, "critical"),
+            (&short, "free without swapping"),
+        ] {
+            let dir = tempfile::tempdir().expect("ledger dir");
+            let mut notes = Vec::new();
+            let started = Instant::now();
+            let result = acquire_in(
+                dir.path(),
+                Request {
+                    bytes: 2 * GIB,
+                    ..slot(Face::Analyze, "wt", 0, true)
+                },
+                2 * GIB,
+                Instant::now() + Duration::from_secs(30),
+                &|| false,
+                |note| notes.push(note.to_owned()),
+                figures,
+                Waits {
+                    decay: SIZED_WAIT_DECAY,
+                    host: Duration::from_millis(400),
+                },
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let Err(error @ Error::Host { .. }) = result else {
+                panic!("expected a host give-up, got {result:?}");
+            };
+            let message = error.to_string();
+            assert!(host_short(&message), "{message}");
+            assert!(message.contains(what), "{message}");
+            assert!(message.contains("--no-queue"), "{message}");
+            assert!(
+                notes
+                    .first()
+                    .is_some_and(|note| note.contains("giving up in")),
+                "{notes:?}"
+            );
+        }
     }
 
     #[test]

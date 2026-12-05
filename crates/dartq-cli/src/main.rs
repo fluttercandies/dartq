@@ -220,6 +220,10 @@ mod exit {
     pub const ERRORS: u8 = 3;
     pub const INTERNAL_ERROR: u8 = 4;
     pub const USAGE: u8 = 64;
+    /// `EX_TEMPFAIL` — the job gate gave up on the host: critical memory
+    /// pressure, or too little clean memory for a job that runs alone,
+    /// outlasted the host wait. Rerun once memory is freed.
+    pub const HOST_SHORT: u8 = 75;
     /// `EX_DATAERR` — a request payload the consumer could not parse
     /// (reserved for the session/events protocol faces).
     #[expect(
@@ -2001,7 +2005,7 @@ fn official_face(
                 }
                 dartq_analyzer_host::Outcome::Budget(message) => {
                     eprintln!("error: {message}");
-                    return exit::USAGE;
+                    return gate_code(&message, exit::USAGE);
                 }
                 dartq_analyzer_host::Outcome::PerRun { reason, sdk: found } => {
                     if let Some(reason) = reason {
@@ -2019,7 +2023,7 @@ fn official_face(
             Ok(slot) => slot,
             Err(message) => {
                 eprintln!("error: {message}");
-                return exit::USAGE;
+                return gate_code(&message, exit::USAGE);
             }
         };
         if face.stats {
@@ -2365,9 +2369,22 @@ pub(crate) fn job_slot(
             peak_key: peak_key.to_owned(),
             face,
         })),
-        Err(error @ ledger::Error::Timeout { .. }) => Err(error.to_string()),
+        Err(error @ (ledger::Error::Timeout { .. } | ledger::Error::Host { .. })) => {
+            Err(error.to_string())
+        }
         Err(ledger::Error::Io(_) | ledger::Error::Stopped) => Ok(None),
     }
+}
+
+/// The exit code of a job-gate failure `message`: [`exit::HOST_SHORT`]
+/// when the gate gave up on the host, else `otherwise`.
+pub(crate) fn gate_code(message: &str, otherwise: u8) -> u8 {
+    #[cfg(unix)]
+    if dartq_toolchain::ledger::host_short(message) {
+        return exit::HOST_SHORT;
+    }
+    let _ = message;
+    otherwise
 }
 
 #[cfg(not(unix))]
@@ -2794,7 +2811,7 @@ fn analyze_targets(
         Ok(slot) => slot,
         Err(reason) => {
             eprintln!("dartq: {reason}");
-            return exit::INTERNAL_ERROR;
+            return gate_code(&reason, exit::INTERNAL_ERROR);
         }
     };
     // The cross-process facts cache (#2630): the one-shot face opens the
@@ -3654,7 +3671,7 @@ fn daemon(args: &DaemonArgs) -> u8 {
         Ok(slot) => slot,
         Err(reason) => {
             eprintln!("dartq: {reason}");
-            return exit::INTERNAL_ERROR;
+            return gate_code(&reason, exit::INTERNAL_ERROR);
         }
     };
     let mut runtime = dartq_daemon::SessionRuntime::default();

@@ -343,6 +343,8 @@ fn direct_drive(
         |text| eprintln!("{text}"),
     ) {
         Ok(lease) => lease,
+        // A per-run analysis would wait on the same host.
+        Err(error @ ledger::Error::Host { .. }) => return Outcome::Budget(error.to_string()),
         Err(error) => {
             return Outcome::PerRun {
                 reason: fallback_line(
@@ -740,7 +742,6 @@ fn ask(
 fn start(spec: &Spec, dir: &Path, files: &Files) -> Result<std::os::unix::net::UnixStream, String> {
     use std::os::unix::io::AsRawFd as _;
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
 
     std::fs::create_dir_all(dir)
@@ -787,8 +788,9 @@ fn start(spec: &Spec, dir: &Path, files: &Files) -> Result<std::os::unix::net::U
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("DARTQ_SHIM")
-        .process_group(0)
+        .env_remove("DARTQ_SHIM");
+    dartq_toolchain::guard::own_group(&mut command);
+    command
         .spawn()
         .map_err(|error| format!("cannot start the daemon: {error}"))?;
     let deadline = std::time::Instant::now() + BIND_TIMEOUT;

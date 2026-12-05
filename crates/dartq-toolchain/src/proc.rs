@@ -105,7 +105,15 @@ pub fn kill_tree(root: u32) {
 /// guard of every reaper that kills by a recorded pid.
 #[must_use]
 pub fn started(pid: u32) -> Option<u64> {
+    status(pid).map(|(start, _)| start)
+}
+
+/// `pid`'s start ([`started`]) and whether it is a zombie: exited, its
+/// entry kept until its parent waits for it.
+fn status(pid: u32) -> Option<(u64, bool)> {
     let pid = libc::c_int::try_from(pid).ok().filter(|&pid| pid > 0)?;
+    // A zombie has no BSD info: proc_pidinfo refuses it, so macOS answers
+    // `None` for it and only Linux reads the state.
     #[cfg(target_os = "macos")]
     {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
@@ -122,26 +130,36 @@ pub fn started(pid: u32) -> Option<u64> {
         };
         // SAFETY: a full-size answer filled the (zeroed) struct.
         let info = (filled == size).then(|| unsafe { info.assume_init() })?;
-        Some(
-            info.pbi_start_tvsec
-                .saturating_mul(1_000_000)
-                .saturating_add(info.pbi_start_tvusec),
-        )
+        let start = info
+            .pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec);
+        Some((start, false))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // Field 22 (`starttime`); the fields after the parenthesized
-        // command start at field 3.
-        let (_, rest) = stat.rsplit_once(')')?;
-        rest.split_whitespace().nth(19)?.parse().ok()
+        stat_status(&stat)
     }
 }
 
-/// Whether `pid` is the process that started at `start` ([`started`]).
+/// A `/proc/<pid>/stat` line's start (field 22, `starttime`) and zombie
+/// state (field 3: `Z`, or `X` while being torn down). The fields after
+/// the parenthesized command start at field 3.
+#[cfg(any(not(target_os = "macos"), test))]
+fn stat_status(stat: &str) -> Option<(u64, bool)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    let starttime = fields.nth(18)?.parse().ok()?;
+    Some((starttime, matches!(state, "Z" | "X")))
+}
+
+/// Whether `pid` is the live process that started at `start`
+/// ([`started`]): a zombie has exited, whatever its entry says.
 #[must_use]
 pub fn is(pid: u32, start: u64) -> bool {
-    started(pid) == Some(start)
+    status(pid) == Some((start, false))
 }
 
 /// The process group `pid` belongs to; `None` when it does not exist.
@@ -159,6 +177,45 @@ pub fn descendants(root: u32) -> Vec<u32> {
     let mut members = tree(&table(), root);
     members.remove(0);
     members
+}
+
+/// The `n` heaviest programs outside `skip`, by summed RSS bytes across
+/// their processes (twenty browser helpers are one program): name,
+/// process count, bytes, heaviest first. Empty when `ps` cannot answer.
+#[must_use]
+pub fn heaviest(n: usize, skip: &[u32]) -> Vec<(String, usize, u64)> {
+    let Ok(output) = Command::new("ps")
+        .args(["-axo", "pid=,rss=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut programs: Vec<(String, usize, u64)> = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(rss)) = (
+            fields.next().and_then(|pid| pid.parse::<u32>().ok()),
+            fields.next().and_then(|rss| rss.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        let command = fields.collect::<Vec<_>>().join(" ");
+        let name = command.rsplit('/').next().unwrap_or_default();
+        if skip.contains(&pid) || name.is_empty() {
+            continue;
+        }
+        let bytes = rss.saturating_mul(1024);
+        match programs.iter_mut().find(|(known, _, _)| known == name) {
+            Some(program) => {
+                program.1 += 1;
+                program.2 += bytes;
+            }
+            None => programs.push((name.to_owned(), 1, bytes)),
+        }
+    }
+    programs.sort_by_key(|program| std::cmp::Reverse(program.2));
+    programs.truncate(n);
+    programs
 }
 
 /// The machine's physical memory in bytes; `0` when the host does not say.
@@ -264,6 +321,44 @@ mod tests {
         let mut members = tree(&rows, 10);
         members.sort_unstable();
         assert_eq!(members, [10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn a_stat_line_reads_its_start_and_zombie_state() {
+        let line = |state: &str| {
+            format!(
+                "42 (a (tricky) name) {state} 1 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0"
+            )
+        };
+        assert_eq!(stat_status(&line("S")), Some((98765, false)));
+        assert_eq!(stat_status(&line("Z")), Some((98765, true)));
+        assert_eq!(stat_status("garbage"), None);
+    }
+
+    /// A child that exited but was not waited for is a zombie: it is not
+    /// the live process [`is`] asks about.
+    #[test]
+    fn a_zombie_is_not_its_process() {
+        let mut child = Command::new("true").spawn().expect("true");
+        let pid = child.id();
+        let start = started(pid).expect("start");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while is(pid, start) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps");
+        assert!(
+            String::from_utf8_lossy(&ps.stdout).starts_with('Z'),
+            "not yet waited for, the child is a zombie"
+        );
+        let _ = child.wait();
     }
 
     /// The pid-reuse guard: this test's own process is alive and its

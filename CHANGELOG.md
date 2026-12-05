@@ -16,11 +16,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   death closes the pipe however it died, `kill -9` included, and the
   guard also watches the owner itself (kqueue `NOTE_EXIT` on macOS,
   `PR_SET_PDEATHSIG` plus the parent pid on Linux); it then takes down
-  every watched child with its tree, and the owner's group when the
-  owner led it — SIGTERM, one second, SIGKILL; Gradle and Kotlin
-  compile daemons are spared. Watched: the analysis server and plugin
-  host (the analyze daemon leads their group; the server ignores stdin
-  EOF, so the guard is what stops it), `dart test` / `flutter test`
+  every watched child with its tree — SIGTERM, one second, SIGKILL,
+  each pid re-checked against its start time right before each signal;
+  Gradle and Kotlin compile daemons are spared. A process group is
+  signaled whole only when dartq made it (a resident started as a group
+  leader by its dartq client, or a watched child leading its own) and
+  every member is a target; a member outside the watched trees — the
+  `tee` of a shell job `dartq … | tee` — is never signaled. A guard
+  killed before its owner is started again a second later. Watched: the
+  analysis server and plugin host (the server ignores stdin EOF, so the
+  guard is what stops it), `dart test` / `flutter test`
   runners, `frontend_server` and kernel compilers, the `flutter` child of
   `dartq flutter` and the shims, debug apps, engine plugins, per-run
   `dart analyze`. A record whose owner and guard are both dead is reaped
@@ -31,26 +36,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Job gate: the available figure on macOS is free + speculative +
-  purgeable + the file-backed inactive pages (`host_statistics64`), the
+- Job gate: the available figure on macOS is free (speculative pages
+  included) + purgeable + the file-backed inactive pages
+  (`host_statistics64`, its host port taken once per process), the
   memory a new job gets without compressing or swapping anyone —
   `kern.memorystatus_level` counted active anonymous pages too (36 %
   free on a 24 GB Mac whose clean pages were 3–4 GB). Admission also
   reads the pressure level (`kern.memorystatus_vm_pressure_level`,
-  raised to warn by a swap-out rate past 32 MiB/s; PSI on Linux): at
-  warn a heavy job starts only while no other runs, at critical none
-  starts. A job short of memory with no other job running runs alone
-  at its least, as under `max_concurrent: 1`, so the host's own state
-  never parks dartq. `memory.max_percent` stays the budget's cap and
-  `memory.max_concurrent` an optional one. `DARTQ_MEMORY_PRESSURE`
-  injects the level.
-- Residents under pressure: at warn (two samples) or critical every idle
-  resident is released at once — analysis servers with their plugin
-  hosts and standbys, session daemons, the sampling resident itself
-  last; the available figure under the reserve alone still releases one
-  per cooldown. The growth brake also fires at critical pressure. The
-  idle timeout shortens to 2 minutes while available memory is under
-  twice the reserve (4.8 GB on a 24 GB Mac).
+  raised to warn by a swap-out rate past 32 MiB/s measured over a window
+  every dartq process shares, so a one-shot CLI sees it too; on Linux
+  PSI `full avg10` ≥ 10 critical, ≥ 2 warn (or `some` ≥ 50), read from
+  the process's cgroup v2 `memory.pressure` when it has one, whose
+  `memory.max` also caps the physical and available figures): at warn a
+  heavy job starts only while no other runs, at critical none starts. A
+  job short of memory with no other job running runs alone at its least
+  as long as the clean memory holds that least; short even of it, it
+  waits. A wait only the host can end — critical pressure, or that
+  clean-memory wait — repeats its note every 15 s (what it waits for,
+  the largest programs to quit, `--no-queue`) and gives up after 5
+  minutes (`DARTQ_HOST_WAIT_SECS`) with exit code 75 for `analyze`,
+  `test`, the engine faces and `dartq flutter`. `memory.max_percent`
+  stays the budget's cap and `memory.max_concurrent` an optional one.
+  `DARTQ_MEMORY_PRESSURE` injects the level.
+- Residents under pressure, graded: warn — the steady state of a busy
+  Mac — releases no resident; it sheds the warm standby (two samples)
+  and shortens the idle timeout to 2 minutes, as does available memory
+  under twice the reserve (4.8 GB on a 24 GB Mac). Available memory
+  under the reserve for 30 s, or critical pressure (or available under
+  the critical floor) on its first sample, releases every idle resident
+  — analysis servers with their plugin hosts and standbys, session
+  daemons, the sampling resident itself last. Each tick takes one host
+  sample. The growth brake also fires at critical pressure.
 
 ## [0.1.32] - 2026-12-05
 

@@ -159,8 +159,8 @@ pub(crate) fn spawn_server(layout: &Layout, triple: &SessionTriple) -> io::Resul
         .stderr(Stdio::null());
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
+        // A group of its own, which the daemon claims for its guard.
+        dartq_toolchain::guard::own_group(&mut command);
         // The daemon outlives the starter's job slot and takes its own.
         dartq_toolchain::ledger::detach(&mut command);
     }
@@ -770,16 +770,16 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
                 exit::CLEAN,
             );
         }
-        // Memory pressure evicts an idle peer: while this daemon itself
-        // is idle (no client, nothing hosted) the shared ledger monitor
-        // samples host memory on its own cadence; consecutive lows under
-        // the ledger's reserve line release the least-recently-used idle
-        // ledger holder — a resident analyzer or a peer session, busy
-        // lock free, quiet past its unused window — and the machine-wide
-        // cooldown paces evictions so one pressure episode cannot strip
-        // the fleet in a burst. The monitor complements the job gate:
-        // the gate releases idle residents only when an admission needs
-        // the memory; the monitor gives it back before anyone has to ask.
+        // Memory pressure releases idle residents: while this daemon
+        // itself is idle (no client, nothing hosted) the shared ledger
+        // monitor samples host memory on its own cadence; a shortfall
+        // under the ledger's reserve that lasts, or critical pressure,
+        // releases every idle ledger holder — resident analyzers, peer
+        // sessions, this one last — busy lock free and quiet past its
+        // unused window. Warn only shortens the idle window. The monitor
+        // complements the job gate: the gate releases idle residents only
+        // when an admission needs the memory; the monitor gives it back
+        // before anyone has to ask.
         if hosting(&session) == 0 && !busy.held {
             for victim in pressure.tick(std::process::id(), max_percent, true) {
                 let _ = events.append(
@@ -792,7 +792,7 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
             pressure.reset();
         }
         if idle_elapsed(last_client, Instant::now(), hosting(&session))
-            > dartq_toolchain::ledger::idle_window(idle_timeout, max_percent)
+            > pressure.idle_window(idle_timeout)
         {
             stop_accepting(listener, &layout);
             return serve_shutdown(
@@ -990,9 +990,11 @@ fn lease_session(
         eprintln!("{note}");
     }) {
         Ok(lease) => Ok(lease),
-        Err(error @ (ledger::Error::Timeout { .. } | ledger::Error::Stopped)) => {
-            Err(error.to_string())
-        }
+        Err(
+            error @ (ledger::Error::Timeout { .. }
+            | ledger::Error::Host { .. }
+            | ledger::Error::Stopped),
+        ) => Err(error.to_string()),
         Err(ledger::Error::Io(_)) => Ok(None),
     }
 }

@@ -790,7 +790,7 @@ fn run_guard(dir: &Path, inv: &Invocation) -> Result<Option<crate::JobSlot>, u8>
         }
         Err(reason) => {
             eprintln!("dartq test: {reason}");
-            Err(exit::INTERNAL_ERROR)
+            Err(crate::gate_code(&reason, exit::INTERNAL_ERROR))
         }
     }
 }

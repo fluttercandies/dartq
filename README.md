@@ -221,6 +221,7 @@ semantics — the oracle-parity tiers:
 | 3 | any error |
 | 4 | internal failure (stdout stays empty — a partial set never poses as a result) |
 | 64 | usage error (bad flags, missing paths/package config/SDK) |
+| 75 | the job gate gave up on the host: critical memory pressure, or too little clean memory for a lone job, for 5 minutes (`DARTQ_HOST_WAIT_SECS`) |
 
 The query-family faces (`query`, `impact`, `compatibility`, `fix`, `assists`,
 `index`, `explain`) use the query tiers: 0 on a successful query — zero

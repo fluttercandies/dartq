@@ -331,13 +331,11 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     host.prime();
     let mut last = Instant::now();
     // The shared pressure monitor: while this daemon is idle it samples
-    // host memory through the ledger's one policy; two consecutive lows
-    // evict the least-recently-used idle releasable resident on the
-    // machine (a peer analyzer or a session daemon — the heavy holders).
+    // host memory once per tick through the ledger's one policy — a
+    // sustained shortfall or critical pressure releases every idle
+    // resident on the machine (peer analyzers, session daemons, this one
+    // last); warn sheds the standby and shortens the idle window.
     let mut pressure = dartq_toolchain::ledger::Pressure::default();
-    // The standby's own pressure debounce: the same two-low shape the
-    // ledger's monitor uses, so a blip never sheds it.
-    let mut warm_lows = 0u8;
     loop {
         // The idle window is the standby TTL while one lives (Tier 2),
         // the serving idle timeout otherwise — shortened while host memory
@@ -345,7 +343,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         let window = if host.standby.is_some() {
             host.warm_ttl
         } else {
-            dartq_toolchain::ledger::idle_window(idle, spec.max_percent)
+            pressure.idle_window(idle)
         };
         match rx.recv_timeout(
             OWNERSHIP_CHECK
@@ -358,19 +356,6 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 pressure.reset();
             }
             Err(RecvTimeoutError::Timeout) => {
-                // The standby sheds first: at the same low-memory signal
-                // every peer's monitor samples, this daemon drops its own
-                // few-MiB holder (Tier 3 by pressure) before any peer
-                // would release a whole fat resident.
-                if host.standby.is_some() && host_low(spec.max_percent) {
-                    warm_lows = warm_lows.saturating_add(1);
-                    if warm_lows >= 2 {
-                        host.stop_standby("warm-pressure");
-                        break;
-                    }
-                } else {
-                    warm_lows = 0;
-                }
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
@@ -378,6 +363,13 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                     files.event(&format!(
                         "dartq analyze: released the idle {victim} under memory pressure"
                     ));
+                }
+                // The standby sheds on the same sample, at warn already: a
+                // spare server no request uses is the first memory to give
+                // back (Tier 3 by pressure).
+                if host.standby.is_some() && pressure.sheds_standby() {
+                    host.stop_standby("warm-pressure");
+                    break;
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -1727,6 +1719,10 @@ impl Host {
                 }
                 Err(Fault::Memory(error.to_string()))
             }
+            Err(error @ ledger::Error::Host { .. }) => {
+                files.event(&format!("dartq analyze: analyzer gate-fault ({error})"));
+                Err(Fault::Memory(error.to_string()))
+            }
             Err(ledger::Error::Io(_) | ledger::Error::Stopped) => Ok(None),
         }
     }
@@ -1868,50 +1864,6 @@ fn standby_request(label: String, busy: PathBuf) -> dartq_toolchain::ledger::Req
 /// live — the remaining case (a standby's own TTL expiry) is Tier 3.
 fn enters_tier2(warm: bool, standby: bool, serving_sdk: bool) -> bool {
     warm && !standby && serving_sdk
-}
-
-/// Whether the host sits at the ledger monitor's own low-memory line —
-/// the same figures `Pressure::tick` samples, mirrored here because a
-/// Tier-2 daemon sheds its standby at that signal before any peer's
-/// monitor would release a whole fat resident.
-fn host_low(max_percent: u8) -> bool {
-    let total = dartq_toolchain::ledger::total_memory();
-    let available = dartq_toolchain::ledger::available_memory();
-    low_memory(total, available, max_percent)
-        || critical(total, available, dartq_toolchain::ledger::pressure_level())
-        || dartq_toolchain::memory::level() >= dartq_toolchain::memory::Level::Warn
-}
-
-/// [`host_low`]'s shortfall core: available memory under the reserve
-/// (`(100 − max_percent)%` of physical, never below the ledger's floor).
-/// An unreadable figure is never low. The kernel's warn level is
-/// deliberately absent — it fires at 40-50% free during spawn bursts
-/// and sheds warm standbys that would have been reused (#4266, #4269).
-fn low_memory(total: u64, available: Option<u64>, max_percent: u8) -> bool {
-    if total == 0 {
-        return false;
-    }
-    let share =
-        u64::try_from(u128::from(total) * u128::from(100 - max_percent.clamp(1, 100)) / 100)
-            .unwrap_or(u64::MAX);
-    let reserve = share.max(dartq_toolchain::ledger::RESERVE_FLOOR);
-    available.is_some_and(|available| available < reserve)
-}
-
-/// The critical-pressure line the standby also sheds on: available under
-/// the ledger's [`critical_floor`], or the macOS kernel's level-4
-/// critical. Mirrors `ledger::critical()` — kept local because the
-/// ledger's copy is private and this daemon's shed decision is its own.
-/// `level` is `None` on non-macOS (the counter does not exist there).
-fn critical(total: u64, available: Option<u64>, level: Option<u32>) -> bool {
-    if total == 0 {
-        return false;
-    }
-    let floor = dartq_toolchain::ledger::critical_floor(total);
-    if available.is_some_and(|available| available < floor) {
-        return true;
-    }
-    level.is_some_and(|level| level >= 4)
 }
 
 /// The pooled admission policy: append `joining` to `active`, evicting
@@ -3041,63 +2993,6 @@ mod tests {
             !enters_tier2(true, false, false),
             "a PerRun SDK never tiers"
         );
-    }
-
-    /// The standby's pressure line, mirroring the ledger monitor's own:
-    /// available under the reserve (the percent share, floored at the
-    /// ledger's reserve) or at critical pressure — never on warn alone,
-    /// never on an unreadable figure or a boundary-equal sample.
-    #[test]
-    fn low_memory_sits_at_the_ledger_monitors_line() {
-        let gib = 1 << 30;
-        let total = 16 * gib;
-        // 90 percent: the share is 1.6 GiB, the 2 GiB floor dominates.
-        let reserve = dartq_toolchain::ledger::RESERVE_FLOOR;
-        assert!(!low_memory(total, Some(reserve), 90), "boundary equal");
-        assert!(low_memory(total, Some(reserve - 1), 90), "one byte under");
-        // 50 percent: the 8 GiB share dominates the floor.
-        let share = 8 * gib;
-        assert!(!low_memory(total, Some(share), 50));
-        assert!(low_memory(total, Some(share - 1), 50));
-        assert!(!low_memory(total, None, 90), "unreadable is never low");
-        assert!(!low_memory(0, Some(0), 90));
-    }
-
-    /// The standby sheds on a real shortfall or critical pressure, never
-    /// on warn alone: the kernel's level-2 fires at 40-50% free during
-    /// spawn bursts and must not evict a warm standby that would have
-    /// been reused (#4266, #4269). Level-4 critical and available-under-
-    /// reserve remain valid shed signals.
-    #[test]
-    fn the_standby_sheds_only_on_shortfall_or_critical() {
-        let gib = 1 << 30;
-        let total = 32 * gib;
-        let sheds = |available: Option<u64>, level: Option<u32>| {
-            low_memory(total, available, 90) || critical(total, available, level)
-        };
-        // Plenty of available memory: warn (level 2) alone never sheds.
-        assert!(
-            !sheds(Some(32 * gib * 43 / 100), Some(2)),
-            "warn at 43% free is not a shortfall"
-        );
-        // Under the reserve is the one shortfall signal.
-        let reserve = dartq_toolchain::ledger::RESERVE_FLOOR.max(32 * gib / 10);
-        assert!(
-            sheds(Some(reserve - 1), Some(1)),
-            "available under the reserve sheds"
-        );
-        // Critical: available under the critical floor, or kernel level 4.
-        let floor = dartq_toolchain::ledger::critical_floor(total);
-        assert!(
-            sheds(Some(floor - 1), Some(1)),
-            "available under the critical floor sheds"
-        );
-        assert!(
-            sheds(Some(20 * gib), Some(4)),
-            "kernel level 4 sheds even with plenty available"
-        );
-        // Level 3 (between warn and critical) never sheds on its own.
-        assert!(!sheds(Some(20 * gib), Some(3)), "level 3 is not critical");
     }
 
     // ------------------------------------------------------------------

@@ -621,14 +621,23 @@ fn run_shim_with_space(
         Ok(gate) => gate,
         Err(message) => {
             note(&message);
+            // 75 (`EX_TEMPFAIL`): the gate gave up on the host itself.
+            #[cfg(unix)]
+            let host = dartq_toolchain::ledger::host_short(&message);
+            #[cfg(not(unix))]
+            let host = false;
             return ShimReport {
                 action: Action::Passthrough,
-                exit_code: Some(1),
+                exit_code: Some(if host { 75 } else { 1 }),
                 key: None,
                 materialize: None,
                 ingest_files: 0,
                 skipped_dirs: 0,
-                reason: "gate_timeout",
+                reason: if host {
+                    "gate_host_short"
+                } else {
+                    "gate_timeout"
+                },
             };
         }
     };
@@ -2436,7 +2445,9 @@ fn gate(
         },
     ) {
         Ok(lease) => Ok(lease.map(|lease| Gate { _lease: lease, key })),
-        Err(error @ ledger::Error::Timeout { .. }) => Err(error.to_string()),
+        Err(error @ (ledger::Error::Timeout { .. } | ledger::Error::Host { .. })) => {
+            Err(error.to_string())
+        }
         Err(_) => Ok(None),
     }
 }

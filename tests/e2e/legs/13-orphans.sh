@@ -3,10 +3,12 @@
 # and plugin host), of a `dartq test` run (its runner and the runner's
 # children), and of a `dartq flutter` build wrapper (the flutter tool and
 # its children) takes every descendant down within 2 s — the guard
-# (`dartq __guard`) sees the owner die and reaps its record. When the
-# guard dies too, `dartq doctor processes` lists the survivor as an
+# (`dartq __guard`) sees the owner die and reaps its record. A guard
+# killed alone is started again, and the new one reaps. When the guard
+# dies with its owner, `dartq doctor processes` lists the survivor as an
 # orphan, `--kill-orphans` reaps it, and so does the next dartq command's
-# startup sweep.
+# startup sweep. A dartq leading a shell job's group (`dartq … | tee`)
+# takes none of the job's other members down.
 #
 # The analyze and test legs need the real Dart SDK on the verified 3.12
 # line with analysis_server_plugin 0.3.14 and package:test in the pub
@@ -139,6 +141,78 @@ sys.exit(0 if any(r['pid'] == $child and r['orphan'] and r['role'] == 'flutter' 
     bad "the wrapper runs its flutter and its guard" "flutter [$child] guard [$guard]"
   fi
   pkill -9 -f 'sleep 30[78]' 2>/dev/null
+
+  leg_begin orphans-guard-respawn "a guard killed before its owner is started again, and the new one reaps"
+  ( cd "$build" && DARTQ_FLUTTER="$fake" exec "$DARTQ" flutter build apk ) >"$EVIDENCE/orphans-respawn.out" 2>&1 &
+  wrapper=$!
+  child="$(orphans_wait_for "$fake build")"
+  guard="$(pgrep -P "$wrapper" -f __guard | head -1)"
+  if [ -z "$child" ] || [ -z "$guard" ]; then
+    bad "the wrapper runs its flutter and its guard" "flutter [$child] guard [$guard]"
+  else
+    kill -9 "$guard"
+    local next=""
+    for _ in $(seq 50); do
+      next="$(pgrep -P "$wrapper" -f __guard | grep -vx "$guard" | head -1)"
+      [ -n "$next" ] && break
+      sleep 0.1
+    done
+    if [ -n "$next" ]; then
+      ok "the owner starts a new guard within 5 s"
+      orphans_kill9 "flutter after a guard respawn" "$wrapper" 4
+    else
+      bad "the owner starts a new guard within 5 s" "children of $wrapper: $(pgrep -lP "$wrapper")"
+      kill -9 "$wrapper" 2>/dev/null
+    fi
+  fi
+  pkill -9 -f 'sleep 30[78]' 2>/dev/null
+
+  # A shell job `dartq … | tee`: a job-control shell puts the pipeline in
+  # one group led by dartq (setpgid of each member to the leader's pid).
+  # kill -9 of dartq must not take its pipeline partners down: the
+  # bystander reads dartq's output in the same group, no descendant of it.
+  leg_begin orphans-shell-job "kill -9 of a dartq leading a shell job's group spares the job's other members"
+  local base="$E2E_WORK/orphans/job"
+  make_stub_sdk "$base/sdk"
+  make_pkg "$base/ws" "orphans_job"
+  python3 -c '
+import os, subprocess, sys, time
+dartq, ws, sdk, pids = sys.argv[1:]
+serve = subprocess.Popen([dartq, "session", "serve", "--dir", ws, "--sdk", sdk],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         preexec_fn=lambda: os.setpgid(0, 0))
+tee = subprocess.Popen(["sh", "-c", "tee /dev/null >/dev/null; exec sleep 309"],
+                       stdin=serve.stdout, preexec_fn=lambda: os.setpgid(0, serve.pid))
+open(pids, "w").write(f"{serve.pid} {tee.pid}\n")
+time.sleep(120)
+' "$DARTQ" "$base/ws" "$base/sdk" "$base/pids" >/dev/null 2>&1 &
+  local job=$! serve="" bystander=""
+  for _ in $(seq 100); do
+    [ -s "$base/pids" ] && break
+    sleep 0.1
+  done
+  read -r serve bystander <"$base/pids" 2>/dev/null
+  guard=""
+  for _ in $(seq 100); do
+    guard="$(pgrep -P "$serve" -f __guard | head -1)"
+    [ -n "$guard" ] && break
+    sleep 0.1
+  done
+  if [ -z "$serve" ] || [ -z "$bystander" ] || [ -z "$guard" ]; then
+    bad "the job runs dartq, its guard and the bystander" "serve [$serve] guard [$guard] bystander [$bystander]"
+  else
+    assert_eq "$(ps -o pgid= -p "$bystander" | tr -d ' ')" "$serve" "the bystander shares dartq's group"
+    kill -9 "$serve"
+    sleep 1.5
+    assert_eq "$(orphans_gone "$guard")" "" "the guard exits after its owner"
+    if kill -0 "$bystander" 2>/dev/null; then
+      ok "the job's other member survives the reap"
+    else
+      bad "the job's other member survives the reap" "the bystander $bystander was killed"
+    fi
+    kill -9 "$bystander" 2>/dev/null
+  fi
+  kill "$job" 2>/dev/null
 
   local dart="$DARTQ_DART_SDK/bin/dart"
   leg_begin orphans-analyze "kill -9 of the resident analyze daemon takes its server and plugin host down"
