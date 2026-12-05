@@ -1,0 +1,7 @@
+name: probe_lints
+publish_to: none
+environment:
+  sdk: ^3.12.0
+dependencies:
+  analysis_server_plugin: ^0.3.14
+  analyzer: ^12.1.0

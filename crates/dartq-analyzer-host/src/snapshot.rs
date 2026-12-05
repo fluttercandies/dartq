@@ -853,6 +853,65 @@ pub(crate) fn dart_files(roots: &[PathBuf]) -> Vec<(PathBuf, Stat)> {
         .collect()
 }
 
+/// The stat digest of every regular file under `roots` — dot directories
+/// and `build` output directories aside, symlinked directories not
+/// followed. An analyzer plugin running inside the server may read any of
+/// them (a rule config, a name list), and the freshness walk records only
+/// Dart sources and analyzer inputs: this digest stands in for the reads
+/// no walk observes.
+pub(crate) fn tree_digest(roots: &[PathBuf]) -> u64 {
+    fn files(dir: &Path, out: &mut Vec<(PathBuf, Stat)>) {
+        let Ok(read) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut dirs = Vec::new();
+        for entry in read.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if name.as_encoded_bytes().first() != Some(&b'.') && name != "build" {
+                    dirs.push(entry.path());
+                }
+            } else if let Some(stat) = stat(&entry.path()) {
+                out.push((entry.path(), stat));
+            }
+        }
+        let nested: Vec<Vec<(PathBuf, Stat)>> = dirs
+            .par_iter()
+            .map(|dir| {
+                let mut nested = Vec::new();
+                files(dir, &mut nested);
+                nested
+            })
+            .collect();
+        out.extend(nested.into_iter().flatten());
+    }
+    let mut entries: Vec<(PathBuf, Stat)> = roots
+        .par_iter()
+        .flat_map_iter(|root| {
+            let mut out = Vec::new();
+            files(root, &mut out);
+            out
+        })
+        .collect();
+    entries.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let mut hasher = blake3::Hasher::new();
+    for (path, stat) in &entries {
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        for leg in [stat.size, stat.mtime_ns, stat.dev, stat.ino] {
+            hasher.update(&leg.to_le_bytes());
+        }
+    }
+    u64::from_le_bytes(
+        hasher.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("8 bytes"),
+    )
+}
+
 /// The walk `take` runs over a plan: `walk_all` over `plan.walked` (the
 /// roots plus their package roots), the nested-package scan for roots
 /// the snapshot's `.dart_tool` entries name, and the per-file stat of
@@ -1127,6 +1186,34 @@ mod tests {
         for (path, read) in &files {
             assert_eq!(Some(*read), stat(path), "the stat the walk read");
         }
+    }
+
+    /// The plugin-read stand-in: any file under the roots moves the
+    /// digest — a plugin's name list included — while dot directories
+    /// and build outputs do not.
+    #[test]
+    fn tree_digest_moves_with_any_file_but_dot_dirs_and_build_outputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonical");
+        let write = |file: &str, text: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            fs::write(&path, text).expect("write");
+        };
+        write("lib/a.dart", "var a;");
+        write("listed.txt", "a\n");
+        let roots = std::slice::from_ref(&root);
+        let first = tree_digest(roots);
+        assert_eq!(tree_digest(roots), first, "an unchanged tree");
+        write(".dart_tool/cache.bin", "x");
+        write("build/out.txt", "x");
+        assert_eq!(tree_digest(roots), first, "dot dirs and build outputs");
+        // A size change: a coarse-mtime file system may stamp both writes alike.
+        write("listed.txt", "a\nb\n");
+        let edited = tree_digest(roots);
+        assert_ne!(edited, first, "a non-Dart file a plugin reads");
+        write("config/rules.json", "{}");
+        assert_ne!(tree_digest(roots), edited, "an added file");
     }
 
     /// The diff over edits, additions, deletions, configuration changes,

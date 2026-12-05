@@ -1,0 +1,17 @@
+include: package:lints/core.yaml
+
+analyzer:
+  exclude:
+    - tools/**
+  errors:
+    unused_local_variable: warning
+
+linter:
+  rules:
+    - prefer_final_locals
+
+plugins:
+  probe_lints:
+    path: tools/probe_lints
+    diagnostics:
+      no_foo: warning

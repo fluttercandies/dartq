@@ -1,0 +1,11 @@
+name: fuzz_ws
+description: Synthetic pub workspace the analyze parity fuzzer edits (scripts/fuzz-parity.sh).
+publish_to: none
+environment:
+  sdk: ^3.12.0
+workspace:
+  - packages/core
+  - packages/feature
+  - packages/app
+dev_dependencies:
+  lints: ^6.0.0

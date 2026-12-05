@@ -1,0 +1,9 @@
+name: app
+publish_to: none
+resolution: workspace
+environment:
+  sdk: ^3.12.0
+dependencies:
+  core: any
+  feature: any
+  meta: ^1.16.0

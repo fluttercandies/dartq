@@ -55,3 +55,7 @@ tests/plugin-validation/expectations/
 # (same posture as tests/plugin-validation/parity/*/.dart_tool/)
 tools/*/.dart_tool/
 conformance/mocks/.dart_tool/
+# fuzz-parity corpus: the harness pub-gets a scratch copy; these appear
+# only if someone resolves the tracked tree itself
+tests/fuzz/workspace/**/.dart_tool/
+tests/fuzz/workspace/**/pubspec.lock

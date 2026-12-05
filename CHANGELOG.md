@@ -33,6 +33,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dartq doctor processes`: one JSON line per dartq-related process —
   worktree, role, RSS, idle time of its resident, orphan state;
   `--kill-orphans` reaps the orphans first.
+- `scripts/fuzz-parity.sh`: differential parity under random edits. Each
+  step edits a corpus (function bodies, public API, syntax errors, files
+  added/deleted/renamed, parts, imports, `analysis_options.yaml`,
+  pubspecs with or without `pub get`, plugin rule sources and the files
+  a plugin reads, mixed rounds, reverts, resident kills), runs dartq at
+  once and then the oracle on the same tree with the same SDK, and
+  compares `dartq analyze --format json` with `dart analyze
+  --format=json` as (severity, code, file, line, column, message) sets,
+  or `dartq test` with `dart test` / `flutter test` as (outcome, suite,
+  name) sets, exit codes included. Oracle answers are cached by the
+  tree's content hash. A divergence is shrunk to a short scenario file
+  that `--scenario` replays. Corpora: `tests/fuzz/workspace` (a pub
+  workspace with three members inheriting the root options, a path
+  plugin and a file the plugin reads), `tests/testface/*`, or any
+  workspace given with `--corpus` (`--in-place` restores every touched
+  file). CI runs fixed seeds and the saved reproductions under
+  `tests/fuzz/regressions/` (the `fuzz-parity` job).
 
 ### Changed
 
@@ -67,6 +84,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   — analysis servers with their plugin hosts and standbys, session
   daemons, the sampling resident itself last. Each tick takes one host
   sample. The growth brake also fires at critical pressure.
+
+### Fixed
+
+- analyze (official, resident): an `analysis_options.yaml` or
+  `pubspec.yaml` ERROR — a YAML parse error — again makes the exit code
+  3. dartdev leaves these rows out of its machine and json faces but
+  counts them; the resident face rendered without them and exited 0
+  (or 2), where `dart analyze` exits 3.
+- analyze (official, resident): a server that runs analyzer plugins
+  itself (the sidecar off, refused or failed) restarts when any file
+  under its roots changed — the dot and `build` directories aside — not
+  only a Dart source or an analyzer input. Its plugins keep what they
+  read in statics: an edited file a rule reads (a name list, a rule
+  config) kept the old diagnostics where `dart analyze` reads the file
+  again. Such a start writes and serves no answered-turn record either.
+- analyze (plugin sidecar): a part that its library drops loses the
+  plugin diagnostics the library's last analysis gave it. Upstream's
+  `PluginServer` sends nothing for a part no library includes, so the
+  old rows stayed; `dart analyze` reports none for it.
 
 ## [0.1.32] - 2026-12-05
 

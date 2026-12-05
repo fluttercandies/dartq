@@ -381,6 +381,19 @@ var fooP = 2;
   dq sc-part "${env_dart[@]}"
   sidecar_same sc-oracle-part sc-part "part add: the same set"
 
+  # The library drops its part: dart analyze reports nothing for a part
+  # no library includes, so the plugin rows the part had go with it.
+  wf "$ws/lib/l.dart" 'var lValue = 1;
+'
+  oracle sc-oracle-orphan
+  dq sc-orphan "${env_dart[@]}"
+  sidecar_same sc-oracle-orphan sc-orphan "a part its library dropped: the same set"
+  wf "$ws/lib/l.dart" "part 'p.dart';
+var lValue = pValue;
+"
+  dq sc-part-back "${env_dart[@]}"
+  sidecar_same sc-oracle-part sc-part-back "the part taken back: the same set"
+
   # One round of two additions (one in a new directory), one deletion and
   # one edit; then the directory goes whole.
   wf "$ws/lib/d/e.dart" "import '../c.dart';
@@ -449,6 +462,14 @@ var foo3 = 3;
   dq sc-off "${env_dart[@]}" DARTQ_PLUGIN_SIDECAR=0
   assert_contains "$(err_of sc-off)" "plugin sidecar off" "the off switch says so"
   sidecar_same sc-oracle-plugin sc-off "off: the main server's plugins, the same set"
+  # A file the main server's plugins read moved: no walk records it, so
+  # the server restarts and its plugins read the file again.
+  printf 'plain\nfooListed\n' >"$ws/listed.txt"
+  oracle sc-oracle-off-listed
+  dq sc-off-listed "${env_dart[@]}" DARTQ_PLUGIN_SIDECAR=0
+  sidecar_same sc-oracle-off-listed sc-off-listed "off: an input file the plugins read, the same set"
+  assert_contains "$(cat "$EVIDENCE/sc-off-listed.out")" '"code":"listed"' "the plugins read the new list"
+  printf 'fooListed\n' >"$ws/listed.txt"
 
   # A pub workspace whose member package's options include the root
   # options file: the member inherits the root's plugins (dart analyze

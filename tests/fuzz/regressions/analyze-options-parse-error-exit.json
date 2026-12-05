@@ -1,0 +1,24 @@
+{
+ "face": "analyze",
+ "corpus": "tests/fuzz/workspace",
+ "target": ".",
+ "seed": 0,
+ "sdk": "3.12.2",
+ "note": "An analysis_options.yaml that fails to parse: dart analyze leaves its ERROR out of the json face yet exits 3; the resident face dropped it from the exit code too (exit 2). Fixed in dartq-analyzer-host server.rs render_face.",
+ "steps": [
+  {
+   "kind": "options",
+   "ops": [
+    {
+     "op": "write",
+     "path": "packages/core/analysis_options.yaml",
+     "text": "include: ../../analysis_options.yaml\nanalyzer: [\n"
+    }
+   ]
+  },
+  {
+   "kind": "rerun",
+   "ops": []
+  }
+ ]
+}

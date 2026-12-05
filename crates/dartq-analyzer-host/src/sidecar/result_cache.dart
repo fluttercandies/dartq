@@ -70,8 +70,49 @@ void _dartqRulesEnd(
   _dartqRules[libraryPath] = requirements;
 }
 
+/// The units each library's last analysis sent errors for.
+final _dartqUnits = <String, Set<String>>{};
+
 extension _DartqResultCache on PluginServer {
+  /// The library's errors, plus an empty list for each part its last
+  /// analysis covered that no library includes anymore. Upstream sends
+  /// nothing for such a part, which leaves the old list standing where a
+  /// fresh process would have none.
   Future<Map<String, List<protocol.AnalysisError>>> _dartqAnalysisErrors(
+    AnalysisContext analysisContext,
+    String libraryPath, {
+    required AnalysisOptionsImpl analysisOptions,
+  }) async {
+    var errors = await _dartqLibraryErrors(
+      analysisContext,
+      libraryPath,
+      analysisOptions: analysisOptions,
+    );
+    var units = errors.keys.toSet();
+    var dropped = _dartqUnits[libraryPath]?.difference(units) ?? const {};
+    if (units.isEmpty) {
+      _dartqUnits.remove(libraryPath);
+    } else {
+      _dartqUnits[libraryPath] = units;
+    }
+    var fsState =
+        (analysisContext as dartq_context.DriverBasedAnalysisContext)
+            .driver
+            .fsState;
+    var orphans = [
+      for (var path in dropped)
+        if (fsState.getFileForPath(path).kind
+            case dartq_files.PartFileKind(library: null))
+          path,
+    ];
+    if (orphans.isEmpty) return errors;
+    return {
+      ...errors,
+      for (var path in orphans) path: <protocol.AnalysisError>[],
+    };
+  }
+
+  Future<Map<String, List<protocol.AnalysisError>>> _dartqLibraryErrors(
     AnalysisContext analysisContext,
     String libraryPath, {
     required AnalysisOptionsImpl analysisOptions,
@@ -82,11 +123,17 @@ extension _DartqResultCache on PluginServer {
           libraryPath,
           analysisOptions: analysisOptions,
         );
-    _dartqStart();
-    if (!_dartqCacheOn) return compute();
     var driver =
         (analysisContext as dartq_context.DriverBasedAnalysisContext).driver;
     var kind = driver.fsState.getFileForPath(libraryPath).kind;
+    // A part no library includes has no diagnostics, and upstream sends
+    // nothing for it: an edit that orphans the part itself would leave its
+    // old list standing.
+    if (kind is dartq_files.PartFileKind && kind.library == null) {
+      return {libraryPath: <protocol.AnalysisError>[]};
+    }
+    _dartqStart();
+    if (!_dartqCacheOn) return compute();
     if (kind is! dartq_files.LibraryFileKind) return compute();
     var key = _dartqKey(analysisContext, kind, analysisOptions);
     if (_dartqRead(driver, kind, key) case var errors?) {

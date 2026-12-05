@@ -1,0 +1,35 @@
+{
+ "face": "analyze",
+ "corpus": "tests/fuzz/workspace",
+ "target": ".",
+ "seed": 12,
+ "sdk": "3.12.2",
+ "steps": [
+  {
+   "kind": "collapsed",
+   "ops": [
+    {
+     "op": "write",
+     "path": "packages/app/lib/screen_1.dart",
+     "text": "import 'screen_8.dart';  // fz\nimport 'package:core/core.dart';\nimport 'package:feature/feature.dart';\nimport 'package:meta/meta.dart';\npart 'screen_1_p22dg.dart';  // fz\n\n@immutable\nclass Screen1 {\n  const Screen1(this.title);\n\n  final String title;\n\n  int render(Feature1 feature) {\n    final value = feature.run(1);\n    if (value < 0) {\n      return -value;\n    }\n    return value + Model1(value).compute(1);\n  }\n}\n\nString title1() => makeFeature1(1).label();\n"
+    },
+    {
+     "op": "write",
+     "path": "packages/app/lib/screen_1_p22dg.dart",
+     "text": "part of 'screen_1.dart';\n\nvar fooPart22dg = 1;\nint fzPart22dg() => 0;\n"
+    }
+   ]
+  },
+  {
+   "kind": "revert_fz",
+   "ops": [
+    {
+     "op": "write",
+     "path": "packages/app/lib/screen_1.dart",
+     "text": "import 'screen_8.dart';  // fz\nimport 'package:core/core.dart';\nimport 'package:feature/feature.dart';\nimport 'package:meta/meta.dart';\n\n@immutable\nclass Screen1 {\n  const Screen1(this.title);\n\n  final String title;\n\n  int render(Feature1 feature) {\n    final value = feature.run(1);\n    if (value < 0) {\n      return -value;\n    }\n    return value + Model1(value).compute(1);\n  }\n}\n\nString title1() => makeFeature1(1).label();\n"
+    }
+   ]
+  }
+ ],
+ "note": "A library drops its part directive: the orphaned part's plugin rows stayed (upstream PluginServer sends nothing for a part no library includes). Fixed in dartq-analyzer-host sidecar/result_cache.dart."
+}

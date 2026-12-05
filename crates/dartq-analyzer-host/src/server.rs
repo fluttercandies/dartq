@@ -1709,6 +1709,7 @@ impl State {
         }
         let mut srows: Vec<Srow<'_>> = Vec::new();
         let mut covered_files = 0u64;
+        let mut priority = 0usize;
         for (file, errors) in &mut self.files {
             if !aims.is_empty() && !crate::covered(Path::new(&**file), aims) {
                 continue;
@@ -1716,6 +1717,7 @@ impl State {
             covered_files += 1;
             let rows = &errors.rows;
             let seg = errors.segs.get_or_insert_with(|| file_seg(file, rows));
+            priority += seg.priority;
             // Each fragment indexes its own `Row` — the one
             // representation the daemon keeps.
             srows.extend(seg.kept.iter().map(|frag| Srow {
@@ -1736,7 +1738,10 @@ impl State {
                 .then_with(|| a.msg16.cmp(b.msg16))
         });
         let rows: Vec<&Row> = srows.iter().map(|srow| srow.row).collect();
-        let render = renderer(&rows, face);
+        let mut render = renderer(&rows, face);
+        // The renderer sees the kept rows only: the priority-file ERROR
+        // rows the faces leave out still make the exit code 3.
+        render.meta.priority_errors = u32::try_from(priority).unwrap_or(u32::MAX);
         // The wire is the header line (the `Answer::Face` meta member plus
         // the payload length) beside the raw payload the client reads as
         // `bytes` after that line. The two runs stay separate — the header
@@ -3040,6 +3045,8 @@ mod tests {
             };
             assert_eq!(bytes as usize, payload.len(), "announced length");
             assert!(meta.has_error);
+            // The split-off priority row still reaches the exit ladder.
+            assert_eq!(meta.priority_errors, 1, "the priority ERROR is counted");
             // The kept rows in dartdev order: severity first, the file's
             // own kept order next — the priority-file ERROR row split off.
             let text = String::from_utf8(payload).expect("utf8");

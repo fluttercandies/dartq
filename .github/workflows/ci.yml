@@ -102,3 +102,49 @@ jobs:
         run: |
           dart pub get
           dart test -j 2
+
+  # Differential parity, fast tier: scripts/fuzz-parity.sh plays fixed
+  # seeds of random edits over the synthetic pub workspace
+  # (tests/fuzz/workspace) and the package:test fixture, comparing every
+  # step's `dartq analyze` / `dartq test` against `dart analyze` /
+  # `dart test` on the same tree, then replays the saved reproductions
+  # under tests/fuzz/regressions. The SDK is the line the plugin sidecar
+  # is verified on (the local fuzz runs' SDK), so a red step here is a
+  # dartq divergence, not SDK drift. The large tier is local only
+  # (`scripts/fuzz-parity.sh --corpus <path> --steps N --seed S`).
+  fuzz-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
+        run: |
+          sed -i '/^rustc-wrapper/d;/^jobs = 2/d' .cargo/config.toml
+          if grep -qE '^(rustc-wrapper|jobs = 2)' .cargo/config.toml; then
+            echo "::error::cargo config strip left matches behind (layout drift?)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.12.2
+      - name: Build dartq
+        run: cargo build -p dartq-cli --release
+      - name: Fuzz parity (fixed seeds)
+        timeout-minutes: 10
+        run: |
+          sdk="$(dirname "$(dirname "$(command -v dart)")")"
+          hosts="$RUNNER_TEMP/plugin-hosts"
+          regressions=()
+          for scenario in tests/fuzz/regressions/*.json; do
+            regressions+=(--scenario "$scenario")
+          done
+          scripts/fuzz-parity.sh --sdk "$sdk" --plugin-hosts "$hosts" --no-shrink "${regressions[@]}"
+          scripts/fuzz-parity.sh --sdk "$sdk" --plugin-hosts "$hosts" --no-shrink --steps 40 --seed 1
+          scripts/fuzz-parity.sh --sdk "$sdk" --no-shrink --face test --steps 15 --seed 1
+      - name: Upload fuzz evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-parity-evidence
+          path: target/evidence/fuzz-parity/

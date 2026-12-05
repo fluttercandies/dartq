@@ -516,6 +516,10 @@ struct Host {
     /// or the family off), and consumed by the one persist a served
     /// render writes.
     record_capture: Option<Stamps>,
+    /// The [`crate::snapshot::tree_digest`] of the roots as the live
+    /// server last read them, while that server runs analyzer plugins
+    /// itself; `None` otherwise.
+    plugin_tree: Option<u64>,
     /// The last record this daemon life persisted, `(key, stamps digest)`
     /// — the quiet-turn elision: an identical figure over an unchanged
     /// tree rewrites the bytes already on disk, so the write is skipped
@@ -608,6 +612,7 @@ impl Host {
             spec: spec.clone(),
             records: records_enabled(&spec.roots),
             record_capture: None,
+            plugin_tree: None,
             record_saved: None,
             pending_record: None,
             deferred_persist_ms: None,
@@ -1121,7 +1126,13 @@ impl Host {
         let probing = Instant::now();
         let roots = self.roots();
         let sdk = self.launch.as_ref().expect("checked above").sdk.clone();
-        let mode = self.sidecar.predicted_tag(&roots, &sdk);
+        // A start whose server would run the plugins itself has no
+        // record: the stamps pin no file those plugins read.
+        let Some(mode) = self.sidecar.predicted_tag(&roots, &sdk) else {
+            self.ask_legs.probe_ms =
+                u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return None;
+        };
         let key = record_key(&self.spec, &roots, aims, face, &mode);
         let path = record_path(&self.spec.cache_dir(), &key);
         let (snapshot, _plan) = crate::snapshot::Snapshot::take_with_plan(
@@ -1252,6 +1263,15 @@ impl Host {
             return Err(self.fail("the SDK changed under the daemon".into()));
         };
         let roots = self.roots();
+        // A server that runs analyzer plugins itself serves only the tree
+        // its plugins read: what they open is no file the freshness walk
+        // records, so any file under the roots that moved since restarts
+        // it — the fresh plugin isolate `dart analyze` runs every time.
+        // Taken before the server reads anything, so an edit racing this
+        // ask moves the next one's digest.
+        let plugin_tree = (self.server.as_ref().is_none_or(Server::runs_plugins)
+            && !crate::sidecar::admit::plugin_free(&roots))
+        .then(|| crate::snapshot::tree_digest(&roots));
         // The cold arm: with no live server and no baseline installed
         // yet, no answer observes the check's diff — any diff starts a
         // server over the same roots the same way, and that server's
@@ -1290,6 +1310,7 @@ impl Host {
             _ => (Vec::new(), Vec::new()),
         };
         let rebuild = diff.inputs
+            || (self.server.is_some() && plugin_tree != self.plugin_tree)
             || ((!edits.is_empty() || !moved.is_empty())
                 && !self
                     .server
@@ -1389,6 +1410,7 @@ impl Host {
             Ok(()) => {
                 let _ = std::fs::remove_file(&self.files.failed);
                 let server = self.server.as_ref().expect("a live server");
+                self.plugin_tree = plugin_tree.filter(|_| server.runs_plugins());
                 // The measured peak sizes this resident's own lease at
                 // once: it leaves the first-run slot, and a peer analyzer
                 // waiting there borrows the figure. A quiet answer

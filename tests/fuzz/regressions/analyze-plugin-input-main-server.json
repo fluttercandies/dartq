@@ -1,0 +1,30 @@
+{
+ "face": "analyze",
+ "corpus": "tests/fuzz/workspace",
+ "target": ".",
+ "seed": 11,
+ "sdk": "3.12.2",
+ "steps": [
+  {
+   "kind": "collapsed",
+   "ops": [
+    {
+     "op": "write",
+     "path": "packages/core/analysis_options.yaml",
+     "text": "# fz-off: include: ../../analysis_options.yaml\nanalyzer:\n  errors:\n    invalid_assignment: warning # fz\n  exclude:\n    - **/*_p*.dart # fz\nlinter:\n  rules:\n    - prefer_final_locals # fz\n"
+    }
+   ]
+  },
+  {
+   "kind": "plugin_input",
+   "ops": [
+    {
+     "op": "write",
+     "path": "packages/app/listed.txt",
+     "text": "listedApp\nfooApp\nfz19hbRef\nsum\nunused\n"
+    }
+   ]
+  }
+ ],
+ "note": "A plugin input edited under a main server that runs the plugins itself (the sidecar off: a member options file that fails to parse); the resident server kept the stale list. Fixed by the plugin-mode tree digest (dartq-analyzer-host daemon.rs)."
+}

@@ -339,15 +339,18 @@ impl Sidecar {
         build::failed(&self.hosts, key).map(|reason| format!("host build failed: {reason}"))
     }
 
-    /// The answered-turn record tag of the mode the next start would take.
-    pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Vec<u8> {
+    /// The answered-turn record tag of the mode the next start would take;
+    /// `None` when the main server would run the plugins itself — what
+    /// they read is unobserved, so no record may answer for them.
+    pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Option<Vec<u8>> {
         match self.decide(roots, sdk) {
             Decision::Host { key, .. } => {
                 let id = build::resolved(&self.hosts, &key).unwrap_or(key);
                 let inputs = inputs::digest(&self.hosts.join(&id), true);
-                tag(Some(&format!("{id}:{inputs}")))
+                Some(tag(Some(&format!("{id}:{inputs}"))))
             }
-            _ => tag(None),
+            Decision::Main(_) => None,
+            Decision::Idle => Some(tag(None)),
         }
     }
 
