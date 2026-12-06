@@ -49,12 +49,27 @@ history_events() {
   cat "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log 2>/dev/null
 }
 
+# history_has PATTERN — whether any events-log line matches (read whole:
+# an early `grep -q` exit fails the pipe under pipefail).
+history_has() {
+  [ "$(history_events | grep -c -- "$1")" -gt 0 ]
+}
+
+# history_clear — empties the events logs: a run's lines are then the
+# only ones (a log also restarts on its own past 64 KiB).
+history_clear() {
+  local log
+  for log in "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log; do
+    [ -f "$log" ] && : >"$log"
+  done
+}
+
 # history_wait_saved COUNT — until more than COUNT library-cache save
 # verdicts are logged (the entries are written after the reply).
 history_wait_saved() {
   for _ in $(seq 600); do
     [ "$(history_events | grep -c 'library cache \(saved\|not saved\)')" -gt "$1" ] && return 0
-    sleep 0.2
+    sleep 0.5
   done
   return 1
 }
@@ -62,17 +77,15 @@ history_wait_saved() {
 # history_check ID DESCRIPTION — one daemon-less run over the tree as it
 # stands: restored from the history, the oracle's rows.
 history_check() {
-  local id="$1" what="$2" before saves started
+  local id="$1" what="$2"
   history_stop
-  before="$(history_events | grep -c 'tree restored from its event history')"
-  saves="$(history_events | grep -c 'library cache \(saved\|not saved\)')"
-  started="$(history_events | grep -c 'analyzer pid .* started')"
+  history_clear
   run_dartq_in "r15-$id" "$HISTORY_PKG" analyze --format json . >/dev/null
   local rc=$DQ_RC
   ( cd "$HISTORY_PKG" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json . ) \
     >"$EVIDENCE/r15-$id-oracle.out" 2>/dev/null
   local oracle_rc=$?
-  if [ "$(history_events | grep -c 'tree restored from its event history')" -gt "$before" ]; then
+  if history_has 'tree restored from its event history'; then
     ok "$what: the tree was restored from the event history"
   else
     bad "$what: the tree was restored from the event history" \
@@ -86,18 +99,19 @@ history_check() {
       "$(diff <(history_rows "$EVIDENCE/r15-$id.out") <(history_rows "$EVIDENCE/r15-$id-oracle.out") | head -5)"
   fi
   # A miss started the daemon: let its entries land before the next run.
-  if [ "$(history_events | grep -c 'analyzer pid .* started')" -gt "$started" ]; then
-    history_wait_saved "$saves" || true
+  if history_has 'analyzer pid .* started'; then
+    history_wait_saved 0 || true
   fi
 }
 
 # history_hit ID DESCRIPTION — the last run answered from the cache, no
 # daemon started.
 history_hit() {
-  if history_events | tail -1 | grep -q 'library cache hit'; then
+  if history_has 'library cache hit' \
+    && ! history_has 'analyzer pid .* started'; then
     ok "$2: answered from the library cache"
   else
-    bad "$2: answered from the library cache" "$(history_events | tail -1)"
+    bad "$2: answered from the library cache" "$(history_events | grep 'library cache' | tail -1)"
   fi
   if ls "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/state.json >/dev/null 2>&1 \
     && kill -0 "$(cat "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/state.json | head -1)" 2>/dev/null; then
@@ -134,9 +148,13 @@ int app() => f0() + f1() + missing;
   git -C "$HISTORY_PKG" -c user.email=e2e@dartq -c user.name=e2e commit -qm base
   export DARTQ_LIBRARY_CACHE=1 DARTQ_ANSWER_RECORD=0 DARTQ_DART="$DARTQ_DART_SDK/bin/dart"
 
-  # The first run walks, starts the daemon and archives the tree.
+  # The first run walks, starts the daemon and archives the tree — its
+  # own daemon: an earlier leg's pooled daemon would take the ask in.
+  history_stop
+  history_clear
   run_dartq_in r15-seed "$HISTORY_PKG" analyze --format json . >/dev/null
-  history_wait_saved 0 || bad "the first run's entries are saved" "$(history_events | tail -2)"
+  history_wait_saved 0 || bad "the first run's entries are saved" \
+    "$(history_events | grep -E 'library cache|gate' | tail -2)"
 
   history_check same "an unchanged tree"
   history_hit same "an unchanged tree"
@@ -181,5 +199,9 @@ int app() => f0() + f1() + missing;
   git -C "$HISTORY_PKG" checkout -q rewrite
   history_check checkout "a checkout rewriting most files"
   history_stop
+  for log in "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log; do
+    echo "== $log"; cat "$log"; cat "$(dirname "$log")/spec.json"; echo
+  done > "$EVIDENCE/r15-events.log"
+  ls -la "$XDG_CACHE_HOME"/dartq/analyzer/caches/* >> "$EVIDENCE/r15-events.log" 2>&1
   unset DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD DARTQ_DART
 }

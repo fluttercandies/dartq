@@ -266,7 +266,9 @@ var plain = 2;
     skip "the fixture does not resolve offline (see sc-pubget.log)"
     return
   fi
-  local -a env_dart=(env "DARTQ_DART=$dart")
+  # The sidecar host's own result cache is under test: the library
+  # cache would answer some of these runs before the host is asked.
+  local -a env_dart=(env "DARTQ_DART=$dart" DARTQ_LIBRARY_CACHE=0)
   oracle() { ( cd "$ws" && "$dart" analyze --format=json . ) >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"; }
   dq() {
     local id="$1"; shift
