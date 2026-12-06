@@ -9,10 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The per-library result cache of the official analyze path (off by
-  default: `DARTQ_LIBRARY_CACHE=1`, or `analyzer.official.library_cache:
-  true` in `dartq.yaml`). A daemon that starts with no live server — the
-  last one exited or was released — keys every library of the walked
+- The per-library result cache of the official analyze path, on by
+  default (off: `DARTQ_LIBRARY_CACHE=0`, or
+  `analyzer.official.library_cache: false` in `dartq.yaml`). It was off
+  by default until the daemon-less starts below — the event-history
+  restore, the live daemon's writes and the client-side probe — passed
+  the differential fuzz with zero divergences: 1,250 synthetic steps
+  with half the asks daemon-less, 34 steps over one package of a
+  22k-library Flutter workspace and 12 over the whole workspace. A
+  daemon that starts with no live server — the last one exited or was
+  released — keys every library of the walked
   tree and, when every key hits, renders the stored diagnostics through
   the server's own render with no Dart process started; any miss runs
   the server as before. A library's key is its units' full content, the
@@ -49,7 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-stat'ed every time, and a package config naming roots the merge
   does not cover, a retargeted symlinked directory or an entry on
   another device fall back to the full walk, which marks its own result
-  for the next start. `DARTQ_TREE_HISTORY=0` always walks; Linux walks.
+  for the next start. The archives live beside the library cache's packs
+  and count in its stats, gc and byte cap. `DARTQ_TREE_HISTORY=0` always
+  walks; Linux walks.
 - A live daemon writes the library cache's entries after every settle
   it answered (after the reply, beside it on the worker), keyed by a load
   of the tree its freshness check answered and held to a second load

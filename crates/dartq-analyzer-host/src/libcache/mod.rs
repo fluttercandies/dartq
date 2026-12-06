@@ -462,7 +462,7 @@ const ENV: &str = "DARTQ_LIBRARY_CACHE";
 
 /// Resolves the switch, once per daemon start: the env (`0` off, `1`
 /// on) over the governing dartq.yaml's
-/// `analyzer.official.library_cache` (project over global), default off.
+/// `analyzer.official.library_cache` (project over global), default on.
 pub(crate) fn enabled(roots: &[PathBuf]) -> bool {
     let env = std::env::var(ENV).ok();
     let global = std::env::home_dir()
@@ -491,7 +491,7 @@ fn enabled_with(env: Option<&str>, global: Option<&str>, project: Option<&str>) 
             .get("library_cache")?
             .as_bool()
     };
-    yaml(project).or_else(|| yaml(global)).unwrap_or(false)
+    yaml(project).or_else(|| yaml(global)).unwrap_or(true)
 }
 
 #[cfg(test)]

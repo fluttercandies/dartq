@@ -306,7 +306,8 @@ fn dummy(_: &[&Row], _: &crate::face::Face) -> crate::face::FaceRender {
 
 #[test]
 fn the_switch_resolves_env_over_project_over_global() {
-    assert!(!super::enabled_with(None, None, None), "off by default");
+    assert!(super::enabled_with(None, None, None), "on by default");
+    assert!(!super::enabled_with(Some("0"), None, None));
     assert!(super::enabled_with(Some("1"), None, None));
     let on = "analyzer:\n  official:\n    library_cache: true\n";
     let off = "analyzer:\n  official:\n    library_cache: false\n";
