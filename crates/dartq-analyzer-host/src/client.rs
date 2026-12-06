@@ -13,10 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::Spec;
 use crate::face::{Face, FaceMeta};
 use crate::report::Report;
 use crate::support::{Sdk, Support, support};
-use crate::{Files, SERVE_FLAG, Spec};
+#[cfg(unix)]
+use crate::{Files, SERVE_FLAG};
 
 /// How long a fresh daemon may take to bind its socket.
 #[cfg(unix)]
@@ -171,17 +173,6 @@ pub fn analyze(request: &Request) -> Outcome {
     // must be order-free — sorted and deduplicated.
     roots.sort();
     roots.dedup();
-    let aims: Vec<crate::Aim> = request
-        .targets
-        .iter()
-        .map(|target| {
-            if target.is_dir() {
-                crate::Aim::Dir(target.clone())
-            } else {
-                crate::Aim::File(target.clone())
-            }
-        })
-        .collect();
     let spec = Spec {
         sdk_root: sdk.root.clone(),
         sdk_version: version,
@@ -202,6 +193,17 @@ pub fn analyze(request: &Request) -> Outcome {
     };
     #[cfg(unix)]
     {
+        let aims: Vec<crate::Aim> = request
+            .targets
+            .iter()
+            .map(|target| {
+                if target.is_dir() {
+                    crate::Aim::Dir(target.clone())
+                } else {
+                    crate::Aim::File(target.clone())
+                }
+            })
+            .collect();
         let face = request.face.clone();
         let metrics = request.metrics;
         let asked = if spec.pool {

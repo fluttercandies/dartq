@@ -74,6 +74,7 @@ fn an_in_place_edit_or_a_new_file_moves_the_proof() {
     assert_ne!(digest(&Pinned::take(&found)), digest(&edited), "a new file");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_dir_is_followed() {
     let dir = tempfile::tempdir().expect("tempdir");

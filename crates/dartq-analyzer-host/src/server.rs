@@ -480,7 +480,9 @@ impl Server {
             .spawn()
             .map_err(|error| Fault::Server(format!("cannot start the analysis server: {error}")))?;
         // The server ignores stdin EOF: the guard is what takes it down
-        // when the daemon dies.
+        // when the daemon dies. Off unix there is no guard (see
+        // `dartq_toolchain::guard`).
+        #[cfg(unix)]
         dartq_toolchain::guard::watch(child.id(), "analysis_server");
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");

@@ -190,7 +190,8 @@ impl CaptureObserver {
             })
             .ok();
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        drop(stop_rx); // nobody listens on an unsupported platform
+        // Nobody listens on an unsupported platform: the arguments go unused.
+        drop((stop_rx, cwd, engine_revision, sent));
         Self {
             stop: Some(stop),
             #[cfg(any(target_os = "macos", target_os = "linux"))]

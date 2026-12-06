@@ -234,6 +234,13 @@ impl Drop for Unlock {
     }
 }
 
+/// Off unix no flock is ever taken: [`CasStore::lock_exclusive`] yields
+/// none and [`CasStore::pin`] holds trivially, so no value of this type
+/// exists. The type only names the `Option` both paths return.
+#[cfg(not(unix))]
+#[derive(Debug)]
+enum Unlock {}
+
 /// Off unix nothing is ever marked detached, so no reclaim can run and
 /// every pin holds trivially.
 #[cfg(not(unix))]
@@ -687,6 +694,7 @@ impl CasStore {
     /// publishes nothing, a reuse touch moves the blob's stamp off its
     /// marker (the reclaim then spares it), and a placement whose blob
     /// vanished is a miss and a rebuild.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
     pub(crate) fn pin(&self) -> Option<Pin> {
         #[cfg(unix)]
         {
@@ -915,6 +923,7 @@ impl CasStore {
 
     /// The pin lock taken exclusively, without waiting: `None` while any
     /// pin is live — and always off unix, where nothing is marked.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
     fn lock_exclusive(&self) -> Result<Option<Unlock>> {
         #[cfg(unix)]
         {
