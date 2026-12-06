@@ -212,8 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event-history replay already was, and the out-of-tree config checks
   compare ctimes as well.
 - analyze (library cache): a row naming a path that holds the
-  repository root's spelling inside a longer path (`/private/tmp/w`
-  under the root `/tmp/w`) no longer makes the entries unsaveable or
+  repository root's spelling inside a longer path (a root spelled as a
+  suffix of another directory's path) no longer makes the entries unsaveable or
   respells that path under another worktree. The root is replaced only
   where a path starts, and the entries are refused only when a row names
   the root itself.
