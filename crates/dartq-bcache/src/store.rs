@@ -205,11 +205,33 @@ pub struct CasStore {
 
 /// A shared hold on the store's pin lock (see [`CasStore::pin`]): while
 /// any pin is live, no [`CasStore::reclaim_detached`] pass runs.
-/// Dropping it closes the descriptor and releases the hold.
+/// Dropping it releases the hold, even while a forked child still holds
+/// a duplicate of the descriptor (see [`Unlock`]).
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Pin {
-    _lock: File,
+    _lock: Unlock,
+}
+
+/// A `flock(2)` hold that [`Drop`] releases explicitly. A flock belongs
+/// to the open file description, not the descriptor: closing the file
+/// releases it only once every duplicate is closed, and a child forked
+/// by another thread keeps its inherited duplicate until it execs.
+/// `LOCK_UN` releases the description's lock for every holder at once,
+/// so a guard's lifetime is the hold's lifetime whatever else forks.
+#[cfg(unix)]
+#[derive(Debug)]
+struct Unlock(File);
+
+#[cfg(unix)]
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock(2) operates on the descriptor `self.0` keeps open
+        // for the whole call. A failure leaves the close below to release
+        // the hold, as before.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Off unix nothing is ever marked detached, so no reclaim can run and
@@ -672,7 +694,11 @@ impl CasStore {
             let deadline = Instant::now() + PIN_WAIT;
             loop {
                 match try_flock(&lock, libc::LOCK_SH) {
-                    Ok(true) => return Some(Pin { _lock: lock }),
+                    Ok(true) => {
+                        return Some(Pin {
+                            _lock: Unlock(lock),
+                        });
+                    }
                     Ok(false) if Instant::now() < deadline => std::thread::sleep(PIN_POLL),
                     _ => return None,
                 }
@@ -889,12 +915,12 @@ impl CasStore {
 
     /// The pin lock taken exclusively, without waiting: `None` while any
     /// pin is live — and always off unix, where nothing is marked.
-    fn lock_exclusive(&self) -> Result<Option<File>> {
+    fn lock_exclusive(&self) -> Result<Option<Unlock>> {
         #[cfg(unix)]
         {
             let lock = self.pin_lock()?;
             let taken = try_flock(&lock, libc::LOCK_EX).map_err(io_at(&self.pin_lock_path()))?;
-            Ok(taken.then_some(lock))
+            Ok(taken.then_some(Unlock(lock)))
         }
         #[cfg(not(unix))]
         Ok(None)
@@ -2072,6 +2098,40 @@ mod tests {
         assert!(!f.store.blob_path(&shared.1).exists());
         assert!(f.store.lookup(&key(1)).unwrap().is_some());
         assert!(f.store.lookup(&key(2)).unwrap().is_some());
+    }
+
+    /// A forked child holds a duplicate of every open descriptor until
+    /// it execs, and a `flock(2)` outlives its guard while any duplicate
+    /// of the descriptor lives. A pin, or a reclaim's hold, dropped in
+    /// that window must still release: otherwise a process that spawns
+    /// children concurrently (the daemon, a parallel test binary) sees
+    /// reclaims and pins defer for no pin that is live.
+    #[test]
+    #[cfg(unix)]
+    fn store_locks_release_on_drop_while_a_forked_child_holds_the_descriptor() {
+        let f = fixture();
+        let v1 = source(&f.build, "k.dill", b"kernel v1");
+        put(&f, 1, std::slice::from_ref(&v1), 100);
+        let v2 = source(&f.build, "k.dill", b"kernel v2!");
+        put(&f, 1, &[v2], 200);
+
+        let pin = f.store.pin().expect("pin");
+        let child_copy = pin._lock.0.try_clone().unwrap();
+        drop(pin);
+        assert_eq!(
+            f.store.reclaim_detached().unwrap(),
+            (1, b"kernel v1".len() as u64),
+            "a dropped pin no longer defers the reclaim"
+        );
+
+        let exclusive = f.store.lock_exclusive().unwrap().expect("no pin is live");
+        let child_copy_of_exclusive = exclusive.0.try_clone().unwrap();
+        drop(exclusive);
+        assert!(
+            f.store.pin().is_some(),
+            "a dropped exclusive hold no longer blocks pins"
+        );
+        drop((child_copy, child_copy_of_exclusive));
     }
 
     /// A live pin defers the reclaim — gc's included — so a blob its
