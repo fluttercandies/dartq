@@ -1375,7 +1375,8 @@ impl Host {
             self.facts = facts;
             (digest, loaded)
         });
-        if !self.libraries || !due {
+        // A cold arm's server (no baseline yet) wrote through its capture.
+        if !self.libraries || !due || !self.freshness.primed() {
             return;
         }
         let roots = self.roots();
@@ -1415,7 +1416,7 @@ impl Host {
         let plan = self.freshness.plan();
         if let Some(mark) = crate::archive::mark_of(plan, since, cookie) {
             crate::archive::save(
-                &crate::archive::path(&self.spec.cache_dir(), &roots),
+                &crate::archive::path(&roots, self.spec.packages.as_deref()),
                 &roots,
                 self.spec.packages.as_deref(),
                 &self.spec.sdk_home(),
@@ -1466,7 +1467,7 @@ impl Host {
         self.tree_saved = true;
         if let Some(mark) = &tree.mark {
             crate::archive::save(
-                &crate::archive::path(&self.spec.cache_dir(), &roots),
+                &crate::archive::path(&roots, self.spec.packages.as_deref()),
                 &roots,
                 self.spec.packages.as_deref(),
                 &self.spec.sdk_home(),
@@ -2537,7 +2538,7 @@ pub(crate) fn restore(
 ) -> (crate::archive::Restored, Duration) {
     let restoring = Instant::now();
     let tree = crate::archive::restore(
-        &crate::archive::path(&spec.cache_dir(), roots),
+        &crate::archive::path(roots, spec.packages.as_deref()),
         roots,
         spec.packages.as_deref(),
         &spec.sdk_home(),
@@ -2627,9 +2628,10 @@ impl Probe<'_> {
         let looking = Instant::now();
         let found = crate::libcache::probe(&crate::libcache::root(), &workspace, self.mode);
         let timings = format!(
-            "walk {} ms, load {} ms, lookup {} ms",
+            "walk {} ms, load {} ms{}, lookup {} ms",
             walked.as_millis(),
             loaded.as_millis(),
+            if workspace.remembered { " (kept)" } else { "" },
             looking.elapsed().as_millis()
         );
         if let Probe::Hit(files) = found {
@@ -2685,7 +2687,7 @@ pub(crate) fn answer_cold(
     let (tree, walked) = restore(spec, &spec.roots, libraries);
     if let Some(mark) = &tree.mark {
         crate::archive::save(
-            &crate::archive::path(&spec.cache_dir(), &spec.roots),
+            &crate::archive::path(&spec.roots, spec.packages.as_deref()),
             &spec.roots,
             spec.packages.as_deref(),
             &spec.sdk_home(),

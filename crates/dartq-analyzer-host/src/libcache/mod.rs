@@ -374,7 +374,8 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
-/// The cache's size: `(files, bytes)` — the packs and the facts tables.
+/// The cache's size: `(files, bytes)` — the packs, the facts tables and
+/// the freshness archives.
 #[must_use]
 pub fn stats(root: &Path) -> (u64, u64) {
     let files = files(root);
@@ -419,10 +420,10 @@ pub fn gc(root: &Path, cap: u64) -> (u64, u64) {
     (removed, freed)
 }
 
-/// Every file of the cache's two subdirectories: path, size, mtime.
+/// Every file of the cache's subdirectories: path, size, mtime.
 fn files(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
     let mut out = Vec::new();
-    for dir in ["packs", "facts"] {
+    for dir in ["packs", "facts", "trees"] {
         for file in std::fs::read_dir(root.join(dir))
             .into_iter()
             .flatten()

@@ -93,6 +93,8 @@ pub(crate) struct Workspace {
     external: External,
     /// The import targets the load found missing.
     missing: Vec<PathBuf>,
+    /// Whether the load was [`Workspace::remembered`].
+    pub remembered: bool,
 }
 
 /// A load's result, kept for the next load of the same tree
@@ -386,24 +388,19 @@ impl Workspace {
                     .collect::<Result<Vec<_>, Uncacheable>>()
             })
             .collect::<Result<_, _>>()?;
-        let mut inputs_hasher = blake3::Hasher::new();
-        add(&mut inputs_hasher, FORMAT);
-        add(&mut inputs_hasher, &env);
         // Each Dart file's own leg: its API signature beside its edges.
         let own: Vec<Hash> = files
-            .iter()
+            .par_iter()
             .enumerate()
-            .map(|(at, file)| {
+            .map(|(at, _)| {
                 let Some(facts) = facts[at] else {
                     return [0; 16];
                 };
                 let mut hasher = blake3::Hasher::new();
                 add(&mut hasher, &facts.api);
-                add(&mut inputs_hasher, file.rel.as_bytes());
                 for (edge, uri, targets) in &edges[at] {
                     add(&mut hasher, &[*edge as u8]);
                     add(&mut hasher, uri.as_bytes());
-                    add(&mut inputs_hasher, uri.as_bytes());
                     for target in targets {
                         add(&mut hasher, resolver.spell(target).as_bytes());
                     }
@@ -411,6 +408,18 @@ impl Workspace {
                 finish(&hasher)
             })
             .collect();
+        let mut inputs_hasher = blake3::Hasher::new();
+        add(&mut inputs_hasher, FORMAT);
+        add(&mut inputs_hasher, &env);
+        for (at, file) in files.iter().enumerate() {
+            if facts[at].is_none() {
+                continue;
+            }
+            add(&mut inputs_hasher, file.rel.as_bytes());
+            for (_, uri, _) in &edges[at] {
+                add(&mut inputs_hasher, uri.as_bytes());
+            }
+        }
         let inputs_key = finish(&inputs_hasher);
         let graph: Vec<Vec<usize>> = edges
             .iter()
@@ -445,6 +454,7 @@ impl Workspace {
             stamps,
             external,
             missing,
+            remembered: false,
         })
     }
 
@@ -533,6 +543,7 @@ impl Workspace {
             stamps,
             external,
             missing: memo.missing,
+            remembered: true,
         })
     }
 

@@ -111,15 +111,23 @@ pub(crate) struct Restored {
     pub(crate) how: How,
 }
 
-/// Where the archive of `roots` lives under the spec's cache dir.
-pub(crate) fn path(cache_dir: &Path, roots: &[PathBuf]) -> PathBuf {
+/// Where the archive of the tree `roots` (under `packages`) is kept: in
+/// the library cache's directory, so a pooled spec and a worktree's own
+/// one share it, and the cache's byte cap bounds it.
+pub(crate) fn path(roots: &[PathBuf], packages: Option<&Path>) -> PathBuf {
     let mut hasher = blake3::Hasher::new();
     for root in roots {
         crate::add(&mut hasher, root.as_os_str().as_encoded_bytes());
     }
-    cache_dir.join(format!(
-        "tree-{}.bin",
-        hex::encode(&hasher.finalize().as_bytes()[..8])
+    crate::add(
+        &mut hasher,
+        packages.map_or(&b"-"[..], |packages| {
+            packages.as_os_str().as_encoded_bytes()
+        }),
+    );
+    crate::libcache::root().join("trees").join(format!(
+        "{}.bin",
+        hex::encode(&hasher.finalize().as_bytes()[..16])
     ))
 }
 
