@@ -277,6 +277,7 @@ def test_rows(text, root):
 
 
 VERDICT = re.compile(r"^\S+ → (\w+)", re.M)
+TREE_EVENT = re.compile(r"tree (restored from its event history|walked \(([^;)]*))")
 LIBRARY_EVENT = re.compile(r"library cache (hit|miss|saved|not saved|off)(?: for this tree)?(?: \((?:\d+ new of \d+ entries|\d+ libraries)\))?(?: \(([^();]*?)(?: \(|;|\)|$))?")
 
 
@@ -1104,8 +1105,10 @@ class Session:
         return result
 
     def library_events(self):
-        """The library-cache events the daemons logged since the last call:
-        `library hit`, `library miss`, `library saved`, `library off` ..."""
+        """The library-cache events the daemons and daemon-less clients
+        logged since the last call: `library hit`, `library miss`,
+        `library saved`, `library off` ..., and how each cold probe got its
+        tree: `tree replayed` or `tree walked (why)`."""
         out = []
         for path in glob.glob(os.path.join(self.state, "xdg", "dartq", "analyzer", "daemons", "*", "events.log")):
             try:
@@ -1118,6 +1121,10 @@ class Session:
                 seen = 0
             self.event_offsets[path] = len(text)
             for line in text[seen:].splitlines():
+                tree = TREE_EVENT.search(line)
+                if tree:
+                    out.append("tree replayed" if tree.group(2) is None else "tree walked (" + tree.group(2) + ")")
+                    continue
                 found = LIBRARY_EVENT.search(line)
                 if found:
                     why = found.group(2)
