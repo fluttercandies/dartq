@@ -30,7 +30,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dartq cannot parse makes the tree uncacheable.
 - `scripts/fuzz-parity.sh --cold P`: a step's ask finds no resident with
   probability P (the library cache on, answer records off), and
-  `checkout` steps return the tree to an earlier cold step's state.
+  `checkout` steps return the tree to an earlier cold step's state. The
+  summary also tallies how each daemon-less start got its tree
+  (`tree replayed`, `tree walked (why)`).
+- The library cache's daemon-less starts no longer walk the tree on
+  macOS: the freshness snapshot is archived with the file-system event
+  id read before it was taken and a canary written into every streamed
+  directory, and the next start replays the event history since that id
+  (`FSEventStreamCreate` from it), re-stat'ing only the paths it names
+  through the live watcher's own merge. The history is trusted only when
+  every stream's canary shows up in it (a purged or truncated database
+  or a volume that logs nothing loses it), the volume's event-database
+  UUID, the streamed directories' device and inode and the dartq binary
+  are the archived ones, the file system is local, no
+  `MustScanSubDirs`/`UserDropped`/`KernelDropped`/`EventIdsWrapped`/
+  `RootChanged`/`Mount`/`Unmount` event arrives, and the replay finishes
+  within 2 s; files with several links and out-of-tree config files are
+  re-stat'ed every time, and a package config naming roots the merge
+  does not cover, a retargeted symlinked directory or an entry on
+  another device fall back to the full walk, which marks its own result
+  for the next start. `DARTQ_TREE_HISTORY=0` always walks; Linux walks.
+- A live daemon writes the library cache's entries after every settle
+  it answered (after the reply, beside it on the worker), keyed by a load
+  of the tree its freshness check answered and held to a second load
+  once a sync barrier proved nothing moved; it archives the tree under
+  that barrier too, and does both again before it idles out or exits.
+- With no daemon up, `dartq analyze` runs the cold probe itself: an
+  answered-turn record or a full library-cache hit answers without
+  starting a daemon (any miss starts it as before). `DARTQ_CLIENT_PROBE=0`
+  always asks the daemon.
 
 - Orphan defense: every dartq process that starts children it must not
   outlive keeps a record under `<ledger>/procs/` (pid + start time, so a
@@ -75,6 +103,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `tests/fuzz/regressions/` (the `fuzz-parity` job).
 
 ### Changed
+
+- The freshness walk stats only the files it records and `realpath`s
+  only symlinked directories (`d_type` tells the rest apart), and the
+  plugin sidecar's search for nested options files walks in parallel the
+  same way: on a 60k-file workspace the walk took 0.3 s instead of 3 s,
+  the options search 0.5 s instead of 1.8 s.
+- The library cache reads its tree faster: a load of an unchanged tree
+  is kept per served shape and reused while every file's identity, the
+  environment key (recomputed) and every missing import target hold;
+  the per-file facts table is binary; the snapshot's own stats prove a
+  file's identity instead of a second stat per file. Entries stay for 32
+  writes without a reference (was 8), at most four trees' worth per pack.
+  A daemon-less hit over a 22k-library workspace took 0.2 s.
 
 - Job gate: the available figure on macOS is free (speculative pages
   included) + purgeable + the file-backed inactive pages

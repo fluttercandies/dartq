@@ -81,6 +81,14 @@ pub(crate) enum Source {
 /// `Err(reason)` when plugins exist in a shape the sidecar does not
 /// serve.
 pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
+    admit_with(roots, None)
+}
+
+/// [`admit`] with the nested options files given (`None`: walked for).
+pub(crate) fn admit_with(
+    roots: &[PathBuf],
+    nested: Option<Vec<PathBuf>>,
+) -> Result<Option<Plan>, String> {
     let found = roots
         .iter()
         .map(|root| nearest_options(root))
@@ -110,7 +118,7 @@ pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
     for include in includes(&map, &options, config.as_deref())? {
         chain_clean(&include, &mut seen, 1, config.as_deref(), false)?;
     }
-    for nested in nested_options(roots) {
+    for nested in nested.unwrap_or_else(|| nested_options(roots)) {
         if nested != options {
             let config = package_config(&nested);
             let inherits = same_context(&nested, &options);
@@ -425,26 +433,91 @@ fn package_file(config: &Path, uri: &str) -> Option<PathBuf> {
 
 /// Every options file under `roots`, through the directories the
 /// analyzer's walk enters (dot-prefixed names skipped) and symlinked
-/// directories followed once.
+/// directories followed once — in path order. Real directories are walked
+/// first, in parallel (a real subdirectory of a canonical directory is
+/// canonical under the parent's spelling, so only links pay a
+/// `realpath`, and `d_type` spares a stat per entry); the symlinked
+/// directories they hold follow in path order, each once per canonical
+/// target, until none is new.
 fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
+    use rayon::prelude::*;
+
+    let visited = parking_lot::Mutex::new(FxHashSet::default());
     let mut found = Vec::new();
-    let mut visited = FxHashSet::default();
-    for root in roots.iter().filter(|root| root.is_dir()) {
-        walk(root, &mut visited, &mut found);
+    let mut links: Vec<PathBuf> = roots.iter().filter(|root| root.is_dir()).cloned().collect();
+    while !links.is_empty() {
+        links.sort();
+        let next: Vec<(PathBuf, PathBuf)> = links
+            .iter()
+            .filter_map(|link| Some((link.clone(), std::fs::canonicalize(link).ok()?)))
+            .collect();
+        let mut walked = Vec::new();
+        for (dir, canonical) in next {
+            if visited.lock().insert(canonical.clone()) {
+                walked.push((dir, canonical));
+            }
+        }
+        let (files, more): (Vec<Vec<PathBuf>>, Vec<Vec<PathBuf>>) = walked
+            .par_iter()
+            .map(|(dir, canonical)| {
+                let (mut files, mut links) = (Vec::new(), Vec::new());
+                walk(dir, canonical, &visited, &mut files, &mut links);
+                (files, links)
+            })
+            .unzip();
+        found.extend(files.into_iter().flatten());
+        links = more.into_iter().flatten().collect();
     }
+    found.sort();
     found
 }
 
-fn walk(dir: &Path, visited: &mut FxHashSet<PathBuf>, found: &mut Vec<PathBuf>) {
-    let Ok(canonical) = std::fs::canonicalize(dir) else {
-        return;
-    };
-    if !visited.insert(canonical) {
-        return;
+/// The options files [`nested_options`] finds under `roots`, read off a
+/// freshness snapshot that covers them (its walk enters the same
+/// directories and records every `.yaml` file). `None` when the snapshot
+/// cannot tell: an options file under a symlinked directory's target
+/// outside the roots (the walk records it under the target's spelling),
+/// or a directory under that name.
+pub(crate) fn nested_in(
+    snapshot: &crate::snapshot::Snapshot,
+    roots: &[PathBuf],
+    links: &[(PathBuf, PathBuf)],
+) -> Option<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for (path, _) in snapshot.entries() {
+        let mut components = path.components().rev();
+        let last = components.next();
+        if components.any(|part| part.as_os_str() == OPTIONS) {
+            return None;
+        }
+        if last.is_none_or(|last| last.as_os_str() != OPTIONS) {
+            continue;
+        }
+        if roots.iter().any(|root| path.starts_with(root)) {
+            found.push(path.to_path_buf());
+        } else if links.iter().any(|(target, _)| path.starts_with(target)) {
+            return None;
+        }
     }
+    Some(found)
+}
+
+/// One real directory (`canonical` its canonical spelling, already
+/// visited): its options files into `found`, its real subdirectories in
+/// parallel, its symlinked ones into `links` for the next round.
+fn walk(
+    dir: &Path,
+    canonical: &Path,
+    visited: &parking_lot::Mutex<FxHashSet<PathBuf>>,
+    found: &mut Vec<PathBuf>,
+    links: &mut Vec<PathBuf>,
+) {
+    use rayon::prelude::*;
+
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut dirs = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.as_encoded_bytes().first() == Some(&b'.') {
@@ -453,9 +526,39 @@ fn walk(dir: &Path, visited: &mut FxHashSet<PathBuf>, found: &mut Vec<PathBuf>) 
         let path = entry.path();
         if name == OPTIONS {
             found.push(path);
-        } else if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-            walk(&path, visited, found);
+            continue;
         }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                let real = canonical.join(&name);
+                if visited.lock().insert(real.clone()) {
+                    dirs.push((path, real));
+                }
+            }
+            Ok(kind) if kind.is_symlink() => {
+                if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    links.push(path);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    links.push(path);
+                }
+            }
+        }
+    }
+    let nested: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = dirs
+        .par_iter()
+        .map(|(dir, real)| {
+            let (mut files, mut links) = (Vec::new(), Vec::new());
+            walk(dir, real, visited, &mut files, &mut links);
+            (files, links)
+        })
+        .collect();
+    for (files, more) in nested {
+        found.extend(files);
+        links.extend(more);
     }
 }
 

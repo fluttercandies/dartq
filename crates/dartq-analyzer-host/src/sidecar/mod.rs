@@ -293,20 +293,20 @@ impl Sidecar {
         self.decision = None;
     }
 
-    fn decide(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Decision {
+    fn decide(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<Vec<PathBuf>>) -> Decision {
         if let Some(decision) = &self.decision {
             return decision.clone();
         }
         let decision = match &self.allowed {
             Err(reason) => Decision::Main(reason.clone()),
-            Ok(()) => self.admit(roots, sdk),
+            Ok(()) => self.admit(roots, sdk, nested),
         };
         self.decision = Some(decision.clone());
         decision
     }
 
-    fn admit(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Decision {
-        let plan = match admit::admit(roots) {
+    fn admit(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<Vec<PathBuf>>) -> Decision {
+        let plan = match admit::admit_with(roots, nested) {
             Ok(None) => return Decision::Idle,
             Ok(Some(plan)) => plan,
             Err(reason) => return Decision::Main(reason),
@@ -343,7 +343,18 @@ impl Sidecar {
     /// `None` when the main server would run the plugins itself — what
     /// they read is unobserved, so no record may answer for them.
     pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Option<Vec<u8>> {
-        match self.decide(roots, sdk) {
+        self.predicted_tag_with(roots, sdk, None)
+    }
+
+    /// [`Sidecar::predicted_tag`] with the nested options files given
+    /// ([`admit::nested_in`]; `None`: walked for).
+    pub(crate) fn predicted_tag_with(
+        &mut self,
+        roots: &[PathBuf],
+        sdk: &Sdk,
+        nested: Option<Vec<PathBuf>>,
+    ) -> Option<Vec<u8>> {
+        match self.decide(roots, sdk, nested) {
             Decision::Host { key, .. } => {
                 let id = build::resolved(&self.hosts, &key).unwrap_or(key);
                 let inputs = inputs::digest(&self.hosts.join(&id), true);
@@ -385,7 +396,7 @@ impl Sidecar {
         self.abandon();
         self.broken = None;
         self.results = None;
-        let (plan, key, inputs) = match self.decide(roots, sdk) {
+        let (plan, key, inputs) = match self.decide(roots, sdk, None) {
             Decision::Idle => {
                 self.stop();
                 self.status = None;
@@ -899,30 +910,31 @@ mod tests {
 
         let mut off = Sidecar::with(Err("DARTQ_PLUGIN_SIDECAR=0".into()), hosts.clone(), quick());
         assert_eq!(
-            main(off.decide(&roots, &sdk(&root, "3.12.2"))),
+            main(off.decide(&roots, &sdk(&root, "3.12.2"), None)),
             "DARTQ_PLUGIN_SIDECAR=0"
         );
 
         let mut sidecar = Sidecar::with(Ok(()), hosts, quick());
         assert!(
-            main(sidecar.decide(&roots, &sdk(&root, "3.13.0"))).contains("not a verified SDK line")
+            main(sidecar.decide(&roots, &sdk(&root, "3.13.0"), None))
+                .contains("not a verified SDK line")
         );
         sidecar.reset();
         let sdk = sdk(&root, "3.12.2");
-        let decision = sidecar.decide(&roots, &sdk);
+        let decision = sidecar.decide(&roots, &sdk, None);
         let key = serve(&mut sidecar, decision, &roots);
         assert_eq!(sidecar.fault(&Failure::Fixed("boom".into())), "boom");
         assert_eq!(sidecar.status().as_deref(), Some("off (host failed: boom)"));
-        assert!(main(sidecar.decide(&roots, &sdk)).contains("host faulted earlier: boom"));
+        assert!(main(sidecar.decide(&roots, &sdk, None)).contains("host faulted earlier: boom"));
 
         // A transient fault lapses after its retry window.
         sidecar.fault(&Failure::Transient("timed out".into()));
         sidecar.reset();
-        assert!(main(sidecar.decide(&roots, &sdk)).contains("timed out"));
+        assert!(main(sidecar.decide(&roots, &sdk, None)).contains("timed out"));
         sidecar.faults.get_mut(&key).expect("recorded").until = Some(Instant::now());
         sidecar.reset();
         assert!(matches!(
-            sidecar.decide(&roots, &sdk),
+            sidecar.decide(&roots, &sdk, None),
             Decision::Host { key: again, .. } if again == key
         ));
 
@@ -935,7 +947,7 @@ mod tests {
         .expect("write");
         sidecar.reset();
         assert!(matches!(
-            sidecar.decide(&roots, &sdk),
+            sidecar.decide(&roots, &sdk, None),
             Decision::Host { key: moved, .. } if moved != key
         ));
     }
@@ -954,7 +966,7 @@ mod tests {
         let roots = [root.join("ws")];
         let sdk = sdk(&root, "3.12.2");
         let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
-        let decision = sidecar.decide(&roots, &sdk);
+        let decision = sidecar.decide(&roots, &sdk, None);
         let key = serve(&mut sidecar, decision, &roots);
         let overlay = sidecar
             .serving
@@ -1070,7 +1082,7 @@ mod tests {
         let hosts = dir.path().join("hosts");
         let sdk = sdk(&root, "3.12.2");
         let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
-        let decision = sidecar.decide(&roots, &sdk);
+        let decision = sidecar.decide(&roots, &sdk, None);
         let key = serve(&mut sidecar, decision, &roots);
         let plan = sidecar.serving.as_ref().expect("serving").plan.clone();
         // A peer holds the key's build lock: this start's build waits.
@@ -1085,7 +1097,10 @@ mod tests {
         assert_eq!(result.err(), Some(Failure::Building));
         sidecar.fault(&Failure::Building);
         sidecar.reset();
-        assert!(matches!(sidecar.decide(&roots, &sdk), Decision::Main(_)));
+        assert!(matches!(
+            sidecar.decide(&roots, &sdk, None),
+            Decision::Main(_)
+        ));
         // The build lands (here: by hand): the fallback lifts.
         let id = format!("{key}-aaaa");
         std::fs::create_dir_all(hosts.join(&id).join("bin")).expect("mkdir");
@@ -1098,7 +1113,7 @@ mod tests {
         .expect("write");
         sidecar.reset();
         assert!(matches!(
-            sidecar.decide(&roots, &sdk),
+            sidecar.decide(&roots, &sdk, None),
             Decision::Host { .. }
         ));
 
@@ -1123,7 +1138,7 @@ mod tests {
         let roots = [root.join("ws")];
         let sdk = sdk(&root, "3.12.2");
         let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
-        let decision = sidecar.decide(&roots, &sdk);
+        let decision = sidecar.decide(&roots, &sdk, None);
         serve(&mut sidecar, decision, &roots);
         sidecar.edit(&[], &[(root.join("ws/lib/a.dart"), Some("var a;".into()))]);
         assert_eq!(sidecar.broken.as_deref(), Some("the plugin host is gone"));

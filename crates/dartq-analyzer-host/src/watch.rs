@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashSet;
 
-use crate::snapshot::{Diff, Snapshot, WalkPlan, merge_target, recorded};
+use crate::snapshot::{Diff, Snapshot, WalkPlan, moves};
 
 #[cfg(target_os = "macos")]
 use fsevents::Stream;
@@ -264,7 +264,7 @@ fn count_changed(diff: &Diff) -> u32 {
 /// an existing `.dart_tool` — else `dir` itself. Sweeping stale
 /// `.dartq-fresh-*` files in the chosen dir clears a crashed request's
 /// leftovers.
-fn cookie_dir(dir: &Path, root: bool) -> PathBuf {
+pub(crate) fn cookie_dir(dir: &Path, root: bool) -> PathBuf {
     let tool = dir.join(".dart_tool").join("dartq");
     let chosen = if tool.is_dir()
         || ((root || dir.join(".dart_tool").is_dir()) && fs::create_dir_all(&tool).is_ok())
@@ -407,6 +407,11 @@ fn cookie_name(path: &Path) -> Option<String> {
         .and_then(|name| name.to_str())
         .filter(|name| name.starts_with(COOKIE_PREFIX))
         .map(str::to_owned)
+}
+
+/// The file name of this process's `seq`-th sync cookie.
+fn cookie_file(seq: u64) -> String {
+    format!("{COOKIE_PREFIX}{}-{seq}", std::process::id())
 }
 
 /// The watcher generation counter — every spawned stream takes the
@@ -1540,7 +1545,7 @@ impl Freshness {
     /// `Blocked`.
     fn create_cookies(&mut self) -> Option<(String, Vec<PathBuf>)> {
         self.seq += 1;
-        let name = format!("{COOKIE_PREFIX}{}-{}", std::process::id(), self.seq);
+        let name = cookie_file(self.seq);
         let cookies: Vec<PathBuf> = self
             .shared
             .watched
@@ -1649,18 +1654,7 @@ impl Freshness {
         // hold recorded entries and must void.
         let moved = {
             let journal = self.shared.journal.lock();
-            journal.walk
-                || journal
-                    .dirty
-                    .iter()
-                    .any(|path| match merge_target(&self.plan, path) {
-                        Some(target) => {
-                            !fs::symlink_metadata(&target).is_ok_and(|m| m.is_file())
-                                || recorded(&target)
-                                || self.plan.configs.contains(&target)
-                        }
-                        None => false,
-                    })
+            journal.walk || journal.dirty.iter().any(|path| moves(&self.plan, path))
         };
         if moved {
             return None;
@@ -1683,6 +1677,56 @@ impl Freshness {
 
     fn plan_roots(&self) -> Vec<PathBuf> {
         self.plan.roots().to_vec()
+    }
+
+    /// A barrier that consumes nothing: `Some` when every stream
+    /// delivered a fresh cookie and no event since the last check can
+    /// move the snapshot (the journal's own [`moves`] rule; the
+    /// out-of-tree configs re-stat'ed as a check would) — the snapshot is
+    /// the tree as of the cookies. Carries the event id read before the
+    /// cookies were written and their name: the history mark the
+    /// freshness archive keeps (`0` off macOS).
+    pub(crate) fn quiet(&mut self) -> Result<(u64, String), &'static str> {
+        if !self.primed || self.priming.is_some() {
+            return Err("no baseline yet");
+        }
+        if !self.armed() {
+            return Err("the watcher is unarmed");
+        }
+        #[cfg(target_os = "macos")]
+        let since = fsevents::current_event_id();
+        #[cfg(not(target_os = "macos"))]
+        let since = 0;
+        if self.sync() != Sync::Held {
+            return Err("the sync barrier did not hold");
+        }
+        let cookie = cookie_file(self.seq);
+        // inotify arms a new dir's watch only after its first merge: a
+        // carried dir may still hide an unreported file.
+        if cfg!(not(target_os = "macos")) && !self.carry_dirs.is_empty() {
+            return Err("a new directory's watch may not cover it yet");
+        }
+        let journal = self.shared.journal.lock();
+        if journal.walk {
+            return Err("the stream asks for a walk");
+        }
+        if journal.dirty.iter().any(|path| moves(&self.plan, path)) {
+            return Err("the tree moved after the analysis");
+        }
+        drop(journal);
+        if !self
+            .unwatched
+            .iter()
+            .all(|file| crate::snapshot::stat(file) == self.snapshot.stat_of(file))
+        {
+            return Err("an out-of-tree config moved");
+        }
+        Ok((since, cookie))
+    }
+
+    /// The maintained plan.
+    pub(crate) fn plan(&self) -> &WalkPlan {
+        &self.plan
     }
 
     /// How the last `check` answered — which path ran, why, and what it
@@ -1736,7 +1780,7 @@ impl Freshness {
 /// set's non-directory entries (a file root gets no recursive stream —
 /// its own stat is the coverage). Only consulted on the journal path,
 /// which an unarmed daemon never reaches.
-fn unwatched_of(plan: &WalkPlan) -> Vec<PathBuf> {
+pub(crate) fn unwatched_of(plan: &WalkPlan) -> Vec<PathBuf> {
     plan.configs
         .iter()
         .zip(plan.watched.iter())
@@ -1878,7 +1922,7 @@ mod portable {
 /// stops, and the caller flags a covering walk for the predecessor's
 /// in-flight events.
 #[cfg(target_os = "macos")]
-mod fsevents {
+pub(crate) mod fsevents {
     use std::ffi::{CStr, CString, OsStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::{Path, PathBuf};
@@ -2304,6 +2348,201 @@ mod fsevents {
                     ))
                 }),
         );
+    }
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn FSEventsGetCurrentEventId() -> u64;
+        fn FSEventsCopyUUIDForDevice(dev: libc::dev_t) -> CFRef;
+    }
+
+    /// `CFUUIDBytes`.
+    #[repr(C)]
+    struct UuidBytes {
+        bytes: [u8; 16],
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFUUIDGetUUIDBytes(uuid: CFRef) -> UuidBytes;
+    }
+
+    /// The id of the last event the system generated.
+    pub(crate) fn current_event_id() -> u64 {
+        // SAFETY: no precondition.
+        unsafe { FSEventsGetCurrentEventId() }
+    }
+
+    /// The UUID of the event database of device `dev`: event ids of two
+    /// databases are not comparable. `None` when the device keeps none.
+    pub(crate) fn volume_uuid(dev: u64) -> Option<[u8; 16]> {
+        let dev = libc::dev_t::try_from(dev).ok()?;
+        // SAFETY: no precondition; the Copy rule hands us the reference.
+        let uuid = Owned::new(unsafe { FSEventsCopyUUIDForDevice(dev) })?;
+        // SAFETY: `uuid` is a live CFUUID.
+        Some(unsafe { CFUUIDGetUUIDBytes(uuid.0) }.bytes)
+    }
+
+    /// `kFSEventStreamCreateFlagWatchRoot`.
+    const WATCH_ROOT: u32 = 0x04;
+    /// `…EventIdsWrapped | …RootChanged | …Mount | …Unmount`: with
+    /// [`LOST`], every flag after which the history cannot be trusted
+    /// path by path.
+    const UNTRUSTED: u32 = LOST | 0x08 | 0x20 | 0x40 | 0x80;
+
+    /// What a history replay collects.
+    struct Replay {
+        /// Every path an event named (canonical, as the system reports).
+        paths: Vec<PathBuf>,
+        /// The `(stream dir, file name)` marks not yet seen.
+        pending: Vec<(PathBuf, String)>,
+        history_done: bool,
+        lost: Option<u32>,
+    }
+
+    /// Replays every event under `dirs` since event `since`, until the
+    /// history is done and every `(dir, name)` mark was seen under its
+    /// dir. The marks prove the history reaches back to them: a purged or
+    /// truncated database, a volume that logs nothing, a stream that
+    /// misses a dir — each loses a mark. Any flag of [`UNTRUSTED`] or the
+    /// deadline is an error.
+    pub(crate) fn replay(
+        dirs: &[PathBuf],
+        since: u64,
+        marks: Vec<(PathBuf, String)>,
+        timeout: Duration,
+    ) -> Result<Vec<PathBuf>, String> {
+        let dirs = dirs.to_vec();
+        thread::Builder::new()
+            .name("dartq-analyzer-replay".into())
+            .spawn(move || replay_here(&dirs, since, marks, timeout))
+            .map_err(|error| format!("no replay thread: {error}"))?
+            .join()
+            .map_err(|_| "the replay thread panicked".to_owned())?
+    }
+
+    fn replay_here(
+        dirs: &[PathBuf],
+        since: u64,
+        marks: Vec<(PathBuf, String)>,
+        timeout: Duration,
+    ) -> Result<Vec<PathBuf>, String> {
+        let state = Mutex::new(Replay {
+            paths: Vec::new(),
+            pending: marks,
+            history_done: false,
+            lost: None,
+        });
+        let paths = path_array(dirs)?;
+        let context = Context {
+            version: 0,
+            info: ptr::from_ref(&state).cast_mut().cast(),
+            retain: ptr::null(),
+            release: ptr::null(),
+            copy_description: ptr::null(),
+        };
+        // SAFETY: as in `Live::start`; `state` outlives the stream, which
+        // is released below before this frame returns.
+        let stream = unsafe {
+            FSEventStreamCreate(
+                ptr::null(),
+                replay_callback,
+                &raw const context,
+                paths.0,
+                since,
+                0.0,
+                CREATE_FLAGS | WATCH_ROOT,
+            )
+        };
+        if stream.is_null() {
+            return Err("FSEventStreamCreate failed".into());
+        }
+        // SAFETY: this thread's own loop; the stream is fresh.
+        let run_loop = unsafe { CFRunLoopGetCurrent() };
+        unsafe { FSEventStreamScheduleWithRunLoop(stream, run_loop, kCFRunLoopDefaultMode) };
+        // SAFETY: scheduled above; a failed start is only invalidated.
+        if unsafe { FSEventStreamStart(stream) } == 0 {
+            unsafe {
+                FSEventStreamInvalidate(stream);
+                FSEventStreamRelease(stream);
+            }
+            return Err("FSEventStreamStart failed".into());
+        }
+        let deadline = Instant::now() + timeout;
+        let outcome = loop {
+            {
+                let state = state.lock();
+                if let Some(flags) = state.lost {
+                    break Err(format!("the history flags {flags:#x}"));
+                }
+                if state.history_done && state.pending.is_empty() {
+                    break Ok(());
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err("the replay timed out".into());
+            }
+            // SAFETY: runs this thread's loop for one bounded slice.
+            unsafe {
+                CFRunLoopRunInMode(
+                    kCFRunLoopDefaultMode,
+                    left.min(Duration::from_millis(5)).as_secs_f64(),
+                    1,
+                )
+            };
+        };
+        // SAFETY: the started stream, torn down on its own thread.
+        unsafe {
+            FSEventStreamStop(stream);
+            FSEventStreamInvalidate(stream);
+            FSEventStreamRelease(stream);
+        }
+        outcome.map(|()| state.into_inner().paths)
+    }
+
+    /// The replay stream's callback: folds paths, marks and flags into
+    /// the [`Replay`] behind `info`.
+    extern "C" fn replay_callback(
+        _stream: *const c_void,
+        info: *mut c_void,
+        count: usize,
+        paths: *mut c_void,
+        flags: *const u32,
+        _ids: *const u64,
+    ) {
+        if count == 0 {
+            return;
+        }
+        // SAFETY: `info` is the replay's state, alive for the stream's
+        // life; the framework passes `count` C-string paths and flags.
+        let (state, paths, flags) = unsafe {
+            (
+                &*info.cast::<Mutex<Replay>>(),
+                std::slice::from_raw_parts(paths.cast::<*const c_char>(), count),
+                std::slice::from_raw_parts(flags, count),
+            )
+        };
+        let mut state = state.lock();
+        for (&path, &flag) in paths.iter().zip(flags) {
+            if flag & HISTORY_DONE != 0 {
+                state.history_done = true;
+                continue;
+            }
+            if flag & UNTRUSTED != 0 {
+                state.lost = Some(flag);
+                continue;
+            }
+            // SAFETY: a NUL-terminated path alive for the whole call.
+            let path = Path::new(OsStr::from_bytes(
+                unsafe { CStr::from_ptr(path) }.to_bytes(),
+            ));
+            let name = path.file_name();
+            state.pending.retain(|(dir, mark)| {
+                !(name.is_some_and(|name| name == mark.as_str()) && path.starts_with(dir))
+            });
+            state.paths.push(path.to_path_buf());
+        }
     }
 }
 

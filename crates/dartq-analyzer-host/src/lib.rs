@@ -106,6 +106,8 @@
     clippy::unnecessary_sort_by
 )]
 
+#[cfg(unix)]
+mod archive;
 pub mod client;
 #[cfg(unix)]
 pub mod daemon;
@@ -342,8 +344,14 @@ impl Files {
     /// 64 KiB: bounded, no rotation machinery. Both sinks are best
     /// effort; an event that cannot be written never blocks the daemon.
     pub(crate) fn event(&self, line: &str) {
-        use std::io::Write as _;
         eprintln!("{line}");
+        self.log(line);
+    }
+
+    /// [`Files::event`] to the log alone — a client's stderr is the
+    /// user's.
+    pub(crate) fn log(&self, line: &str) {
+        use std::io::Write as _;
         const EVENTS_CAP: u64 = 64 * 1024;
         let restart = std::fs::metadata(&self.events).is_ok_and(|meta| meta.len() >= EVENTS_CAP);
         let line = format!("{line}\n");

@@ -45,13 +45,29 @@ pub(crate) static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// the record's set-equality sees the swap even when size and mtime
 /// collide. A non-regular file or an unreadable path is `None`,
 /// identical to absent in `take` and to the walk's filtering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The ctime and link count ride along without taking part in equality:
+/// a metadata-only change (a chmod, a new hard link) re-analyzes
+/// nothing, but the library cache's identity proof needs the ctime a
+/// content write moves, and a file with several links can change through
+/// a path no event names (see [`crate::archive`]).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stat {
     size: u64,
     mtime_ns: u64,
     dev: u64,
     ino: u64,
+    ctime_ns: u64,
+    nlink: u64,
 }
+
+impl PartialEq for Stat {
+    fn eq(&self, other: &Self) -> bool {
+        self.stamp() == other.stamp()
+    }
+}
+
+impl Eq for Stat {}
 
 /// One `fs::metadata` stat as the walk sees it. Errors and non-regular
 /// targets are `None` — identical to absent in `take` and to the walk's
@@ -78,17 +94,23 @@ impl Stat {
         // records zeros on both sides of every comparison, so equality
         // there decides on (size, mtime) alone.
         #[cfg(unix)]
-        let (dev, ino) = {
+        let (dev, ino, ctime_ns, nlink) = {
             use std::os::unix::fs::MetadataExt as _;
-            (metadata.dev(), metadata.ino())
+            let ctime_ns = u64::try_from(metadata.ctime())
+                .unwrap_or(0)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::try_from(metadata.ctime_nsec()).unwrap_or(0));
+            (metadata.dev(), metadata.ino(), ctime_ns, metadata.nlink())
         };
         #[cfg(not(unix))]
-        let (dev, ino) = (0, 0);
+        let (dev, ino, ctime_ns, nlink) = (0, 0, 0, 1);
         Self {
             size: metadata.len(),
             mtime_ns,
             dev,
             ino,
+            ctime_ns,
+            nlink,
         }
     }
 
@@ -98,6 +120,21 @@ impl Stat {
         (self.size, self.mtime_ns, self.dev, self.ino)
     }
 
+    /// The library cache's identity: size, mtime, ctime, dev, ino.
+    pub(crate) fn identity(&self) -> [u64; 5] {
+        [self.size, self.mtime_ns, self.ctime_ns, self.dev, self.ino]
+    }
+
+    pub(crate) fn dev(&self) -> u64 {
+        self.dev
+    }
+
+    /// Whether the file has other names, through which it can change
+    /// without an event under this one.
+    pub(crate) fn linked(&self) -> bool {
+        self.nlink > 1
+    }
+
     /// The file's size — the ledger's sizing figure.
     fn size(&self) -> u64 {
         self.size
@@ -105,14 +142,14 @@ impl Stat {
 }
 
 /// One file's stat facts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Entry {
     path: Box<Path>,
     stat: Stat,
 }
 
 /// One walk's result, sorted by path.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot(Vec<Entry>);
 
 /// What changed between two walks.
@@ -221,6 +258,18 @@ pub(crate) fn merge_target(plan: &WalkPlan, path: &Path) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 
+/// Whether an event naming `path` can move the snapshot — the merge's
+/// own rule: a dot path the walk ignores (the session heartbeat inside
+/// `.dart_tool/dartq/`, `.git` writes) and a non-input file never change
+/// entries, while a dir or a vanished path may hold recorded entries.
+pub(crate) fn moves(plan: &WalkPlan, path: &Path) -> bool {
+    merge_target(plan, path).is_some_and(|target| {
+        !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file())
+            || recorded(&target)
+            || plan.configs.contains(&target)
+    })
+}
+
 /// Everything a freshness pass needs precomputed — the walked root set
 /// (analysis roots plus the local package roots the reachable configs
 /// name) and the individually stat'ed config files. Computed once per
@@ -230,6 +279,7 @@ pub(crate) fn merge_target(plan: &WalkPlan, path: &Path) -> Option<PathBuf> {
 /// The plan's own inputs are kept beside it so a config move can re-run
 /// the discovery `take` runs — the same code path, never a second
 /// implementation to drift.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WalkPlan {
     /// The directory (and single-file) set `walk_all` covers, outermost
     /// first — the analysis roots plus their local package roots.
@@ -413,6 +463,37 @@ impl Snapshot {
     /// installs, its unread window re-covered through the dirty set).
     pub(crate) fn preplan(roots: &[PathBuf], packages: Option<&Path>, sdk_home: &Path) -> WalkPlan {
         plan_of(roots, packages, sdk_home, None)
+    }
+
+    /// The walked set a take over `roots` would discover in this
+    /// snapshot, sorted: the plan's own roots plus the local package
+    /// roots the package configs under them (or under the symlinked dirs
+    /// `links` they reach) name — `take_parts`' discovery, read from the
+    /// recorded configs instead of a walk.
+    pub(crate) fn discovered(
+        &self,
+        roots: &[PathBuf],
+        packages: Option<&Path>,
+        sdk_home: &Path,
+        links: &[(PathBuf, PathBuf)],
+    ) -> Vec<PathBuf> {
+        let plan = plan_of(roots, packages, sdk_home, None);
+        let local = local_filter(sdk_home);
+        let mut walked = plan.walked.clone();
+        walked.extend(
+            self.0
+                .iter()
+                .filter(|e| e.path.ends_with(".dart_tool/package_config.json"))
+                .filter(|e| {
+                    plan.walked.iter().any(|root| e.path.starts_with(root))
+                        || links.iter().any(|(target, _)| e.path.starts_with(target))
+                })
+                .flat_map(|e| package_roots(&e.path))
+                .filter(|p| local(p) && !plan.walked.iter().any(|outer| p.starts_with(outer))),
+        );
+        walked.sort();
+        walked.dedup();
+        walked
     }
 
     /// The journal-maintained freshness pass: `plan` is this snapshot's
@@ -616,8 +697,10 @@ impl Snapshot {
                         Ok(index) => {
                             if self.0[index].stat != stat {
                                 Self::classify(&mut diff, &path);
-                                self.0[index].stat = stat;
                             }
+                            // The ctime and link legs refresh even when
+                            // the stamp holds.
+                            self.0[index].stat = stat;
                         }
                         Err(index) => {
                             // A file the snapshot never held is the
@@ -708,7 +791,7 @@ impl Snapshot {
         let mut entries = Vec::new();
         let visited = Mutex::new(FxHashSet::default());
         let found = Mutex::new(Vec::new());
-        walk(dir, dir, &visited, &found, &mut entries);
+        walk(dir, dir, false, &visited, &found, &mut entries);
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         entries.dedup_by(|a, b| a.path == b.path);
         for link in found.into_inner() {
@@ -751,8 +834,8 @@ impl Snapshot {
                 Ok(index) => {
                     if self.0[index].stat != entry.stat {
                         Self::classify(diff, &entry.path);
-                        self.0[index].stat = entry.stat;
                     }
+                    self.0[index].stat = entry.stat;
                 }
                 Err(index) => {
                     Self::classify_gone(diff, &entry.path);
@@ -836,6 +919,17 @@ impl Snapshot {
             .collect()
     }
 
+    /// Each recorded path's library-cache identity ([`Stat::identity`]),
+    /// in [`Snapshot::stamps`]' order.
+    pub(crate) fn identities(&self) -> Vec<[u64; 5]> {
+        self.0.iter().map(|entry| entry.stat.identity()).collect()
+    }
+
+    /// Every recorded path with its stat, in path order.
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (&Path, &Stat)> {
+        self.0.iter().map(|entry| (&*entry.path, &entry.stat))
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -850,7 +944,7 @@ pub(crate) fn dart_files(roots: &[PathBuf]) -> Vec<(PathBuf, Stat)> {
     let links = Mutex::new(Vec::new());
     let mut entries = Vec::new();
     for root in roots {
-        walk(root, root, &visited, &links, &mut entries);
+        walk(root, root, false, &visited, &links, &mut entries);
     }
     entries
         .into_iter()
@@ -976,7 +1070,7 @@ fn walk_all(
         .flat_map_iter(|path| {
             let mut out = Vec::new();
             if path.is_dir() {
-                walk(path, path, visited, links, &mut out);
+                walk(path, path, false, visited, links, &mut out);
             } else {
                 stat_into(path, path, &mut out);
             }
@@ -994,15 +1088,27 @@ fn walk_all(
 /// every entry under this subtree takes; a dir whose canonical differs
 /// from `emit` is a link — recorded — and its subtree re-roots at the
 /// canonical path.
+///
+/// Two syscalls are skipped where the answer is already known: a real
+/// subdirectory of a canonical directory is canonical under the parent's
+/// spelling (`known`), so only entry points and symlinked dirs pay a
+/// `realpath`; and a regular file the walk does not record is never
+/// stat'ed — `d_type` already told it apart from a directory.
 fn walk(
     dir: &Path,
     emit: &Path,
+    known: bool,
     visited: &Mutex<FxHashSet<PathBuf>>,
     links: &Mutex<Vec<(PathBuf, PathBuf)>>,
     out: &mut Vec<Entry>,
 ) {
     let mut emit = emit.to_path_buf();
-    if let Ok(canonical) = fs::canonicalize(dir) {
+    let canonical = if known {
+        Some(emit.clone())
+    } else {
+        fs::canonicalize(dir).ok()
+    };
+    if let Some(canonical) = canonical {
         if canonical != emit {
             links.lock().push((canonical.clone(), dir.to_path_buf()));
             emit = canonical.clone();
@@ -1032,6 +1138,13 @@ fn walk(
         let Ok(kind) = entry.file_type() else {
             continue;
         };
+        if kind.is_dir() {
+            dirs.push((path, emit.join(&name), true));
+            continue;
+        }
+        if kind.is_file() && !recorded(&path) {
+            continue;
+        }
         let metadata = if kind.is_symlink() {
             fs::metadata(&path)
         } else {
@@ -1041,7 +1154,7 @@ fn walk(
             continue;
         };
         if metadata.is_dir() {
-            dirs.push((path, emit.join(&name)));
+            dirs.push((path, emit.join(&name), false));
         } else if recorded(&path) {
             // Only analyzer inputs are recorded — the same predicate
             // the journal merge's insert arm applies.
@@ -1050,9 +1163,9 @@ fn walk(
     }
     let nested: Vec<Vec<Entry>> = dirs
         .par_iter()
-        .map(|(dir, emit)| {
+        .map(|(dir, emit, known)| {
             let mut nested = Vec::new();
-            walk(dir, emit, visited, links, &mut nested);
+            walk(dir, emit, *known, visited, links, &mut nested);
             nested
         })
         .collect();

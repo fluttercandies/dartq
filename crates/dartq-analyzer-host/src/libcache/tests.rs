@@ -72,7 +72,7 @@ impl Fixture {
             sdk_version: "3.5.0",
             sdk_home: &sdk,
         };
-        Workspace::load(&inputs, snapshot.stamps(), &mut self.table)
+        Workspace::load(&inputs, &snapshot, &mut self.table)
     }
 
     fn keys(&mut self) -> FxHashMap<String, Hash> {
@@ -341,7 +341,7 @@ fn bench_load() {
         let started = std::time::Instant::now();
         let (snapshot, _) = crate::snapshot::Snapshot::take_with_plan(&roots, None, &sdk_home);
         let walked = started.elapsed();
-        let loaded = Workspace::load(&inputs, snapshot.stamps(), &mut table);
+        let loaded = Workspace::load(&inputs, &snapshot, &mut table);
         let total = started.elapsed();
         match loaded {
             Ok(workspace) => eprintln!(
@@ -352,4 +352,136 @@ fn bench_load() {
             Err(why) => eprintln!("round {round}: uncacheable ({}) after {total:?}", why.0),
         }
     }
+}
+
+/// A remembered load is the load while the tree, the environment and the
+/// missing import targets hold — and nothing once any moves.
+#[test]
+fn a_remembered_load_holds_only_while_its_inputs_do() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "pkg/lib/e.dart",
+        "import '../../outside/x.dart';\nint e = 1;\n",
+    );
+    let store = tempfile::tempdir().expect("store");
+    let base = fixture.base();
+    let roots = vec![base.join("pkg")];
+    let sdk = base.join("no-sdk");
+    let inputs = Inputs {
+        base: &base,
+        roots: &roots,
+        packages: None,
+        sdk_root: &sdk,
+        sdk_version: "3.5.0",
+        sdk_home: &sdk,
+    };
+    let snapshot = || crate::snapshot::Snapshot::take(&roots, None, &sdk);
+    let keys = |workspace: &Workspace| -> Vec<Hash> {
+        let mut keys: Vec<Hash> = workspace.libraries.iter().map(|l| l.key).collect();
+        keys.push(workspace.inputs_key);
+        keys.push(workspace.env);
+        keys
+    };
+    let taken = snapshot();
+    assert!(
+        Workspace::remembered(store.path(), &inputs, &taken).is_none(),
+        "no memo yet"
+    );
+    let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
+    loaded.remember(store.path(), &inputs, &taken);
+    let remembered = Workspace::remembered(store.path(), &inputs, &taken).expect("remembered");
+    assert_eq!(keys(&remembered), keys(&loaded));
+    assert_eq!(
+        remembered
+            .files
+            .iter()
+            .map(|f| (&f.rel, f.hash))
+            .collect::<Vec<_>>(),
+        loaded
+            .files
+            .iter()
+            .map(|f| (&f.rel, f.hash))
+            .collect::<Vec<_>>()
+    );
+    // An edit moves an identity.
+    fixture.write("pkg/lib/c.dart", "int c() { return 3; }\n");
+    assert!(Workspace::remembered(store.path(), &inputs, &snapshot()).is_none());
+    // A pubspec's named path appearing moves the environment.
+    let taken = snapshot();
+    let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
+    loaded.remember(store.path(), &inputs, &taken);
+    fixture.write(
+        "pkg/pubspec.yaml",
+        "name: app\nflutter:\n  assets:\n    - assets/\n",
+    );
+    let taken = snapshot();
+    let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
+    loaded.remember(store.path(), &inputs, &taken);
+    fixture.write("pkg/assets/logo.png", "png");
+    assert!(
+        Workspace::remembered(store.path(), &inputs, &taken).is_none(),
+        "the asset directory's listing is a leg"
+    );
+    // A missing import target appearing outside the walk.
+    let taken = snapshot();
+    let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
+    loaded.remember(store.path(), &inputs, &taken);
+    assert!(Workspace::remembered(store.path(), &inputs, &taken).is_some());
+    fixture.write("outside/x.dart", "int x = 1;\n");
+    assert!(Workspace::remembered(store.path(), &inputs, &taken).is_none());
+    assert!(Workspace::load(&inputs, &taken, &mut Table::default()).is_err());
+}
+
+/// Prints the library keys of the tree under `DARTQ_LIBCACHE_KEYS` (a
+/// root) to the file `DARTQ_LIBCACHE_KEYS_OUT`, one `rel key` line each.
+#[test]
+#[ignore = "a measurement over an external tree"]
+fn dump_keys() {
+    let Some(root) = std::env::var_os("DARTQ_LIBCACHE_KEYS").map(PathBuf::from) else {
+        return;
+    };
+    let sdk_root = PathBuf::from(std::env::var("DART_SDK").expect("DART_SDK"));
+    let roots = vec![root];
+    let base = super::base(&roots).expect("a base");
+    let sdk_home = sdk_root.ancestors().nth(3).expect("flutter").to_path_buf();
+    let inputs = Inputs {
+        base: &base,
+        roots: &roots,
+        packages: None,
+        sdk_root: &sdk_root,
+        sdk_version: "x",
+        sdk_home: &sdk_home,
+    };
+    let snapshot = crate::snapshot::Snapshot::take(&roots, None, &sdk_home);
+    let workspace = Workspace::load(&inputs, &snapshot, &mut Table::default()).expect("loads");
+    let store = tempfile::tempdir().expect("store");
+    workspace.remember(store.path(), &inputs, &snapshot);
+    let remembered = Workspace::remembered(store.path(), &inputs, &snapshot).expect("remembered");
+    assert_eq!(remembered.env, workspace.env);
+    assert_eq!(remembered.inputs_key, workspace.inputs_key);
+    assert!(
+        remembered
+            .libraries
+            .iter()
+            .map(|l| l.key)
+            .eq(workspace.libraries.iter().map(|l| l.key))
+    );
+    let again = crate::snapshot::Snapshot::take(&roots, None, &sdk_home);
+    assert_eq!(again, snapshot, "a second walk");
+    let reloaded = Workspace::load(&inputs, &again, &mut Table::default()).expect("loads");
+    assert_eq!(reloaded.env, workspace.env, "a second load's environment");
+    let mut out = String::new();
+    out.push_str(&format!(
+        "env {}\ninputs {}\n",
+        hex::encode(workspace.env),
+        hex::encode(workspace.inputs_key)
+    ));
+    for library in &workspace.libraries {
+        out.push_str(&format!(
+            "{} {}\n",
+            workspace.files[library.units[0]].rel,
+            hex::encode(library.key)
+        ));
+    }
+    std::fs::write(std::env::var("DARTQ_LIBCACHE_KEYS_OUT").expect("out"), out).expect("write");
 }

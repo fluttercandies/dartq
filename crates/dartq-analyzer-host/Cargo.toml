@@ -13,6 +13,9 @@ categories = ["development-tools"]
 # Process-tree RSS and kill for the server's memory budget.
 dartq-toolchain = { workspace = true }
 blake3 = { workspace = true }
+# The freshness archive and the library cache's facts table: positional
+# binary, read on every daemon-less start.
+bincode-next = { workspace = true }
 hex = { workspace = true }
 # One lock + condvar pair carries the server state between the stdout
 # reader and the request threads.

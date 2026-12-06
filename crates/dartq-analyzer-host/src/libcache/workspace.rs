@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use super::signature::{Edge, Facts};
 use super::{Hash, Uncacheable, hash_of};
-use crate::snapshot::lexical;
+use crate::snapshot::{Snapshot, lexical};
 
 /// The cache format; part of every key.
 pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-1";
@@ -91,6 +91,89 @@ pub(crate) struct Workspace {
     /// The walk the load read under.
     pub stamps: Stamps,
     external: External,
+    /// The import targets the load found missing.
+    missing: Vec<PathBuf>,
+}
+
+/// A load's result, kept for the next load of the same tree
+/// ([`Workspace::remembered`]): per file (in snapshot order) the content
+/// hash and whether it is a Dart file, and the keys.
+#[derive(Serialize, Deserialize)]
+struct Memo {
+    /// [`digest`] of the inputs and the snapshot.
+    digest: Hash,
+    env: Hash,
+    missing: Vec<PathBuf>,
+    files: Vec<(Hash, bool)>,
+    inputs_key: Hash,
+    libraries: Vec<(Hash, Vec<u32>)>,
+}
+
+impl Memo {
+    fn path(root: &Path, base: &Path, shape: &Hash) -> PathBuf {
+        let name = hex::encode(super::hash_of(base.as_os_str().as_encoded_bytes()));
+        root.join("facts")
+            .join(format!("{name}-{}.memo", hex::encode(shape)))
+    }
+}
+
+/// What a memo is valid for: this dartq, the load's inputs, the pinned
+/// locations, and every walked file's path and identity.
+fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    add(&mut hasher, FORMAT);
+    add(&mut hasher, crate::binary_identity().as_bytes());
+    for path in [inputs.base, inputs.sdk_root, inputs.sdk_home] {
+        add(&mut hasher, path.as_os_str().as_encoded_bytes());
+    }
+    add(&mut hasher, inputs.sdk_version.as_bytes());
+    for root in inputs.roots {
+        add(&mut hasher, root.as_os_str().as_encoded_bytes());
+    }
+    add(
+        &mut hasher,
+        inputs.packages.map_or(&b"-"[..], |packages| {
+            packages.as_os_str().as_encoded_bytes()
+        }),
+    );
+    add(
+        &mut hasher,
+        crate::snapshot::pub_cache()
+            .as_deref()
+            .map_or(&b"-"[..], |cache| cache.as_os_str().as_encoded_bytes()),
+    );
+    for (path, stat) in snapshot.entries() {
+        add(&mut hasher, path.as_os_str().as_encoded_bytes());
+        for leg in stat.identity() {
+            hasher.update(&leg.to_le_bytes());
+        }
+    }
+    finish(&hasher)
+}
+
+/// The served shape: the roots and the package override relative to the
+/// base — the pack the entries live in.
+fn shape_of(inputs: &Inputs<'_>, base: &Path) -> Hash {
+    let mut shape = blake3::Hasher::new();
+    add(&mut shape, FORMAT);
+    let mut roots: Vec<String> = inputs
+        .roots
+        .iter()
+        .map(|root| relative(base, root))
+        .collect();
+    roots.sort();
+    for root in &roots {
+        add(&mut shape, root.as_bytes());
+    }
+    add(
+        &mut shape,
+        inputs
+            .packages
+            .map(|packages| relative(base, packages))
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    finish(&shape)
 }
 
 /// What a load last learned of each file, by path: the identity it was
@@ -124,7 +207,11 @@ impl Table {
     pub(crate) fn open(root: &Path, base: &Path) -> Self {
         std::fs::read(Self::path(root, base))
             .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| {
+                bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
+                    .ok()
+            })
+            .map(|(table, _)| table)
             .unwrap_or_default()
     }
 
@@ -133,7 +220,8 @@ impl Table {
         if !self.dirty {
             return;
         }
-        let bytes = serde_json::to_vec(self).expect("the table serializes");
+        let bytes = bincode_next::serde::encode_to_vec(&*self, bincode_next::config::standard())
+            .expect("the table serializes");
         if super::write(&Self::path(root, base), &bytes).is_ok() {
             self.dirty = false;
         }
@@ -141,7 +229,7 @@ impl Table {
 
     fn path(root: &Path, base: &Path) -> PathBuf {
         let name = hex::encode(super::hash_of(base.as_os_str().as_encoded_bytes()));
-        root.join("facts").join(format!("{name}.json"))
+        root.join("facts").join(format!("{name}.bin"))
     }
 }
 
@@ -167,24 +255,23 @@ fn identity(path: &Path) -> Option<[u64; 5]> {
 }
 
 impl Workspace {
-    /// Keys every library of the tree `stamps` walked. A file is read
-    /// only when `table` does not know it under its current identity;
-    /// every identity must be the walked stamp, before and after a read.
+    /// Keys every library of the tree `snapshot` holds. A file is read
+    /// only when `table` does not know it under the identity the
+    /// snapshot recorded (its stat is the proof its bytes are the hashed
+    /// ones); a read file must still carry that identity after the read.
     pub(crate) fn load(
         inputs: &Inputs<'_>,
-        stamps: Stamps,
+        snapshot: &Snapshot,
         table: &mut Table,
     ) -> Result<Self, Uncacheable> {
         let base = inputs.base.to_path_buf();
+        let stamps = snapshot.stamps();
+        let identities = snapshot.identities();
         let configs = Configs::read(&stamps, inputs.packages)?;
         let seen: Vec<(Known, Option<Vec<u8>>)> = stamps
             .par_iter()
-            .map(|(path, size, mtime, dev, ino)| {
-                let walked =
-                    |id: &[u64; 5]| [id[0], id[1], id[3], id[4]] == [*size, *mtime, *dev, *ino];
-                let before = identity(path).filter(walked).ok_or_else(|| {
-                    Uncacheable::new(format!("{} moved since the walk", path.display()))
-                })?;
+            .zip(&identities)
+            .map(|((path, ..), &before)| {
                 let dart = path.extension().is_some_and(|ext| ext == "dart");
                 let version = dart.then(|| configs.version(path)).flatten();
                 if dart
@@ -279,6 +366,7 @@ impl Workspace {
             files: &files,
             configs: &configs,
             external: &external,
+            missing: parking_lot::Mutex::new(Vec::new()),
         };
         let env = environment(inputs, &files, &read, &configs, &resolver)?;
         // Each Dart file's resolved edges.
@@ -343,26 +431,10 @@ impl Workspace {
         let dart: Vec<bool> = files.iter().map(|file| file.dart).collect();
         let cycle = cycle_signatures(&graph, &dart, &files, &own);
         let libraries = libraries(&files, &facts, &edges, &env, &cycle)?;
-        let mut shape = blake3::Hasher::new();
-        add(&mut shape, FORMAT);
-        let mut roots: Vec<String> = inputs
-            .roots
-            .iter()
-            .map(|root| relative(&base, root))
-            .collect();
-        roots.sort();
-        for root in &roots {
-            add(&mut shape, root.as_bytes());
-        }
-        add(
-            &mut shape,
-            inputs
-                .packages
-                .map(|packages| relative(&base, packages))
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-        let shape = finish(&shape);
+        let mut missing = resolver.missing.into_inner();
+        missing.sort();
+        missing.dedup();
+        let shape = shape_of(inputs, &base);
         Ok(Self {
             base,
             shape,
@@ -372,7 +444,130 @@ impl Workspace {
             libraries,
             stamps,
             external,
+            missing,
         })
+    }
+
+    /// The load [`Workspace::remember`] kept under the cache at `root`
+    /// for this tree, while it holds: the same dartq, inputs and every
+    /// walked file's identity (so the same content), the same
+    /// environment key (recomputed — it reads beyond the walk), and every
+    /// import target the load found missing still missing. Anything
+    /// else is `None`, and the caller loads.
+    pub(crate) fn remembered(
+        root: &Path,
+        inputs: &Inputs<'_>,
+        snapshot: &Snapshot,
+    ) -> Option<Self> {
+        let base = inputs.base.to_path_buf();
+        let shape = shape_of(inputs, &base);
+        let bytes = std::fs::read(Memo::path(root, &base, &shape)).ok()?;
+        let (memo, _): (Memo, usize) =
+            bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
+                .ok()?;
+        if memo.digest != digest(inputs, snapshot) || memo.files.len() != snapshot.len() {
+            return None;
+        }
+        let stamps = snapshot.stamps();
+        let files: Vec<File> = stamps
+            .iter()
+            .zip(&memo.files)
+            .map(|((path, ..), &(hash, dart))| File {
+                path: path.clone(),
+                rel: relative(&base, path),
+                hash,
+                dart,
+            })
+            .collect();
+        let configs = Configs::read(&stamps, inputs.packages).ok()?;
+        let read: Vec<Vec<u8>> = files
+            .par_iter()
+            .map(|file| {
+                if file.dart {
+                    return Some(Vec::new());
+                }
+                let bytes = std::fs::read(&file.path).ok()?;
+                (hash_of(&bytes) == file.hash).then_some(bytes)
+            })
+            .collect::<Option<_>>()?;
+        let read: Vec<&[u8]> = read.iter().map(Vec::as_slice).collect();
+        let index: FxHashMap<&Path, usize> = files
+            .iter()
+            .enumerate()
+            .map(|(at, file)| (file.path.as_path(), at))
+            .collect();
+        let external = External::new(inputs.sdk_home);
+        let resolver = Resolver {
+            base: &base,
+            index: &index,
+            files: &files,
+            configs: &configs,
+            external: &external,
+            missing: parking_lot::Mutex::new(Vec::new()),
+        };
+        let env = environment(inputs, &files, &read, &configs, &resolver).ok()?;
+        if env != memo.env
+            || memo
+                .missing
+                .iter()
+                .any(|path| std::fs::symlink_metadata(path).is_ok())
+        {
+            return None;
+        }
+        let libraries = memo
+            .libraries
+            .into_iter()
+            .map(|(key, units)| Library {
+                key,
+                units: units.into_iter().map(|unit| unit as usize).collect(),
+            })
+            .collect();
+        drop(index);
+        Some(Self {
+            base,
+            shape,
+            files,
+            env,
+            inputs_key: memo.inputs_key,
+            libraries,
+            stamps,
+            external,
+            missing: memo.missing,
+        })
+    }
+
+    /// Keeps this load of `snapshot` for [`Workspace::remembered`].
+    pub(crate) fn remember(&self, root: &Path, inputs: &Inputs<'_>, snapshot: &Snapshot) {
+        let memo = Memo {
+            digest: digest(inputs, snapshot),
+            env: self.env,
+            missing: self.missing.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|file| (file.hash, file.dart))
+                .collect(),
+            inputs_key: self.inputs_key,
+            libraries: self
+                .libraries
+                .iter()
+                .map(|library| {
+                    (
+                        library.key,
+                        library
+                            .units
+                            .iter()
+                            .map(|&unit| u32::try_from(unit).expect("under 4G files"))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        };
+        if let Ok(bytes) =
+            bincode_next::serde::encode_to_vec(&memo, bincode_next::config::standard())
+        {
+            let _ = super::write(&Memo::path(root, &self.base, &self.shape), &bytes);
+        }
     }
 
     /// Whether `path` lies in the pub cache or the SDK installation —
@@ -623,6 +818,9 @@ struct Resolver<'a> {
     files: &'a [File],
     configs: &'a Configs,
     external: &'a External,
+    /// The targets found missing — beyond the walk, so a memo of the
+    /// load re-checks each.
+    missing: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
 impl Resolver<'_> {
@@ -667,6 +865,7 @@ impl Resolver<'_> {
                 path.display()
             )));
         }
+        self.missing.lock().push(path.to_path_buf());
         Ok(Target::Leaf(format!(
             "missing:{}",
             relative(self.base, path)

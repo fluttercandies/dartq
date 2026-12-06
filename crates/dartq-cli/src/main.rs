@@ -1940,6 +1940,7 @@ fn official_face(
                     },
                     root: root.clone(),
                 }),
+                renderer: Some(dartq_commands::render::render_official_face),
                 // `--stats` rides the legs too: the plugin sidecar's state
                 // is a leg.
                 metrics: face.metrics_json.is_some() || face.stats,

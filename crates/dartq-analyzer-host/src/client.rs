@@ -94,6 +94,9 @@ pub struct Request {
     /// rendered stdout bytes (the face path); `None` keeps the report
     /// line (the compat arm — the pooled join never carries one).
     pub face: Option<Face>,
+    /// The face writer a daemon-less answer renders through — the one
+    /// the daemon is handed (`None`: every ask goes to the daemon).
+    pub renderer: Option<crate::FaceRenderer>,
     /// Ask the daemon for the per-leg timing breakdown — the
     /// `--metrics-json` surface. The legs arrive on a separate
     /// `Answer::Metrics` line and land in the face's `meta.legs`; a
@@ -211,6 +214,10 @@ pub fn analyze(request: &Request) -> Outcome {
                 // refused again. Once the daemon idles out, the next run
                 // asks the pool first.
                 ask_gated(&own, &aims, face.as_ref(), metrics)
+            } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
+                // No daemon of either kind: the pooled daemon a join would
+                // found would answer from its cold probe — answered here.
+                Ok(answered)
             } else {
                 // The pool-first path: join the live pooled daemon, or
                 // found it. A refused join falls back to this worktree's
@@ -239,6 +246,8 @@ pub fn analyze(request: &Request) -> Outcome {
                     }
                 }
             }
+        } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
+            Ok(answered)
         } else {
             ask_gated(&spec, &aims, face.as_ref(), metrics)
         };
@@ -281,6 +290,29 @@ pub fn analyze(request: &Request) -> Outcome {
             sdk: Some(sdk),
         }
     }
+}
+
+/// The daemon-less answer: with no daemon up, the cold probe a fresh
+/// daemon would run ([`crate::daemon::answer_cold`]) runs here, and a hit
+/// answers without starting one. `None` sends the ask to the daemon —
+/// always under `DARTQ_CLIENT_PROBE=0`.
+#[cfg(unix)]
+fn cold(
+    spec: &Spec,
+    aims: &[crate::Aim],
+    face: Option<&Face>,
+    renderer: Option<crate::FaceRenderer>,
+) -> Option<Answered> {
+    if std::env::var("DARTQ_CLIENT_PROBE").is_ok_and(|value| value.trim() == "0") || up(&spec.dir())
+    {
+        return None;
+    }
+    let wire = crate::daemon::answer_cold(spec, aims, face, renderer?)?;
+    let (head, body) = wire.pieces();
+    read_answer(&mut std::io::BufReader::new(std::io::Read::chain(
+        head, body,
+    )))
+    .ok()
 }
 
 /// The client's `DARTQ_PLUGIN_SIDECAR`: `0` off, `1` on, anything else
@@ -666,10 +698,10 @@ fn ask(
     face: Option<&Face>,
     metrics: bool,
 ) -> Result<Answered, String> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
 
-    use crate::daemon::{Answer, Ask};
+    use crate::daemon::Ask;
 
     let dir = spec.dir();
     let files = Files::of(&dir);
@@ -702,7 +734,15 @@ fn ask(
     (&stream)
         .write_all(&line)
         .map_err(|error| format!("request failed: {error}"))?;
-    let mut reader = BufReader::new(&stream);
+    read_answer(&mut BufReader::new(&stream))
+}
+
+/// Reads one daemon answer off `reader`: notes go to stderr, a metrics
+/// line rides the terminal answer.
+#[cfg(unix)]
+fn read_answer(reader: &mut impl std::io::BufRead) -> Result<Answered, String> {
+    use crate::daemon::Answer;
+
     let mut answer = String::new();
     let mut legs = None;
     loop {
@@ -722,7 +762,7 @@ fn ask(
             Ok(Answer::Face { meta, bytes }) => {
                 let mut meta = *meta;
                 meta.legs = legs.take();
-                let stdout = read_face(&mut reader, bytes)
+                let stdout = read_face(reader, bytes)
                     .map_err(|error| format!("no face payload: {error}"))?
                     .ok_or_else(|| "the daemon announced an oversized face".to_string())?;
                 return Ok(Answered::Face { stdout, meta });

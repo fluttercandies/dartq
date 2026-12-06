@@ -1,7 +1,8 @@
 //! The per-library result cache: a daemon start that finds no live
-//! server answers from the diagnostics the official server pushed for
-//! each library under the same key, and starts no server when every
-//! library of the tree hits.
+//! server — or a client that finds no daemon — answers from the
+//! diagnostics the official server pushed for each library under the
+//! same key, and starts no server (no daemon) when every library of the
+//! tree hits.
 //!
 //! * `signature` computes a Dart file's conservative API signature and
 //!   directive URIs;
@@ -10,10 +11,15 @@
 //!   own reuse key);
 //! * this module stores and replays the entries.
 //!
-//! An entry is written only from a settled server's error map, after a
-//! second load of the tree proved every file still carries the stat it
-//! was keyed under — the bytes the server analyzed are the bytes the key
-//! hashed. A library entry holds the rows of each of its units (main
+//! An entry is written only from a settled server's error map, keyed by
+//! a load taken before the analysis and held to a second load after it:
+//! every file still carries the stat it was keyed under (the event
+//! history since the probe's mark, a sync barrier of the live watcher,
+//! or a fresh walk says so) and every key, the environment's included,
+//! is the same — the bytes the server analyzed are the bytes the key
+//! hashed. A daemon's cold arm writes the entries of its first analysis,
+//! a live daemon those of every settle after its reply. A library entry
+//! holds the rows of each of its units (main
 //! server rows and plugin rows, as the error map holds them) and the
 //! content hashes of the files its rows' locations point into; the
 //! non-Dart files' rows form one more entry under
@@ -90,8 +96,15 @@ struct Entry {
 /// The pack format.
 const PACK_VERSION: u32 = 1;
 
-/// How many persists an entry outlives without being referenced again.
-const KEEP_GENERATIONS: u64 = 8;
+/// How many persists an entry outlives without being referenced again:
+/// a live daemon persists after every settle, so a branch switched away
+/// from and back after a few dozen edits still hits.
+const KEEP_GENERATIONS: u64 = 32;
+
+/// The most entries a pack keeps, as a multiple of one persist's: the
+/// least recently referenced go first past it, so the one read a probe
+/// pays stays a few trees' worth.
+const KEEP_TREES: usize = 4;
 
 /// The entries of one served shape (roots and package override, relative
 /// to the base — every worktree of a repository shares it), each with
@@ -318,8 +331,20 @@ pub(crate) fn persist(
             written += 1;
         }
     }
-    pack.entries
-        .retain(|_, packed| packed.generation + KEEP_GENERATIONS > generation);
+    let mut kept: Vec<u64> = pack
+        .entries
+        .values()
+        .map(|packed| packed.generation)
+        .filter(|&at| at + KEEP_GENERATIONS > generation)
+        .collect();
+    let cap = KEEP_TREES * (workspace.libraries.len() + 1);
+    let oldest = if kept.len() > cap {
+        let (_, &mut nth, _) = kept.select_nth_unstable_by(cap, |a, b| b.cmp(a));
+        nth + 1
+    } else {
+        generation.saturating_sub(KEEP_GENERATIONS - 1)
+    };
+    pack.entries.retain(|_, packed| packed.generation >= oldest);
     let text = serde_json::to_string(&pack).expect("a pack serializes");
     if text.contains(PLACEHOLDER) {
         return Err(Uncacheable::new("a row spells the placeholder"));
@@ -334,7 +359,7 @@ pub(crate) fn persist(
 }
 
 /// An atomic write: a unique sibling temp renamed over the destination.
-fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(path.parent().expect("a shard directory"))?;
     let tmp = path.with_extension(format!(

@@ -330,6 +330,7 @@ dependencies = [
 name = "dartq-analyzer-host"
 version = "0.1.32"
 dependencies = [
+ "bincode-next",
  "blake3",
  "dartq-language",
  "dartq-parser",
