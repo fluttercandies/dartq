@@ -67,6 +67,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::face::{Face, FaceRenderer};
+use crate::pinned::Pinned;
 use crate::report::Report;
 use crate::server::{Fault, Launch, Server};
 use crate::snapshot::Diff;
@@ -541,6 +542,15 @@ struct Host {
     persist_due: bool,
     /// The (tree, mode) digest the live persist last wrote entries for.
     live_saved: Option<[u8; 32]>,
+    /// The pinned inputs' identity digest ([`crate::pinned`]) taken right
+    /// before the live server started: what it reads of the pub cache
+    /// and the SDK, which no watcher reports to it. An ask that finds
+    /// them moved restarts the server; a live capture under any other
+    /// is not written.
+    server_pinned: Option<crate::libcache::Hash>,
+    /// A live capture found the pinned inputs moved since the server
+    /// started: the next ask restarts it.
+    pinned_moved: bool,
     /// The live server's capture, loading beside its analysis
     /// ([`Host::live_capture`]), with the digest it was started for.
     capturing: Option<(
@@ -660,6 +670,8 @@ impl Host {
             tree_saved: true,
             persist_due: false,
             live_saved: None,
+            server_pinned: None,
+            pinned_moved: false,
             capturing: None,
             plugin_tree: None,
             record_saved: None,
@@ -1206,7 +1218,7 @@ impl Host {
                 u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
             return None;
         };
-        let (tree, walked) = restore(&self.spec, &roots, self.libraries);
+        let (tree, pinned, walked) = restore(&self.spec, &roots, self.libraries);
         let probed = Probe {
             spec: &self.spec,
             files: &self.files,
@@ -1218,7 +1230,7 @@ impl Host {
             facts: &mut self.facts,
             echo: true,
         }
-        .run(tree, walked, aims, face);
+        .run(tree, &pinned, walked, aims, face);
         self.record_capture = probed.record_capture;
         self.library_capture = probed.library_capture;
         self.tree = Some(probed.tree);
@@ -1232,13 +1244,15 @@ impl Host {
         probed.wire
     }
 
-    /// Loads the tree `snapshot` holds under the spec's legs.
+    /// Loads the tree `snapshot` holds under the spec's legs, beside the
+    /// pinned inputs as they stand.
     fn load_workspace(
         &mut self,
         roots: &[PathBuf],
         snapshot: &crate::snapshot::Snapshot,
     ) -> Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable> {
-        load_workspace(&self.spec, roots, snapshot, &mut self.facts)
+        let pinned = pinned_of(&self.spec, snapshot);
+        load_workspace(&self.spec, roots, snapshot, &pinned, &mut self.facts)
     }
 
     /// Writes the library entries of the cold arm's capture from the
@@ -1288,7 +1302,7 @@ impl Host {
     }
 
     /// The capture's stamp proof without an event history: a fresh walk
-    /// finds every stamp `captured` was taken under.
+    /// finds every identity `captured` was taken under.
     fn rewalk(
         &mut self,
         captured: &crate::libcache::workspace::Workspace,
@@ -1299,14 +1313,13 @@ impl Host {
             self.spec.packages.as_deref(),
             &self.spec.sdk_home(),
         );
-        if snapshot.stamps() != captured.stamps {
-            return Err("the tree moved during the analysis".into());
-        }
         self.reload(&snapshot, captured)
     }
 
-    /// A second load of `snapshot` (the tree as it stands), held to the
-    /// keys `captured` was taken under before the analysis.
+    /// A second load of `snapshot` (the tree as it stands) and of the
+    /// pinned inputs, held to the identities (ctime included, so an edit
+    /// undone during the analysis still counts) and the keys `captured`
+    /// was taken under before the analysis.
     fn reload(
         &mut self,
         snapshot: &crate::snapshot::Snapshot,
@@ -1314,8 +1327,10 @@ impl Host {
     ) -> Result<crate::libcache::workspace::Workspace, String> {
         let roots = self.roots();
         let reloaded = self.load_workspace(&roots, snapshot).map_err(|why| why.0)?;
-        let same = reloaded.stamps == captured.stamps
-            && reloaded.env == captured.env
+        if reloaded.proof != captured.proof {
+            return Err("the tree moved during the analysis".into());
+        }
+        let same = reloaded.env == captured.env
             && reloaded.inputs_key == captured.inputs_key
             && reloaded
                 .libraries
@@ -1333,7 +1348,7 @@ impl Host {
     /// facts table travels with it) — the keys the entries of this
     /// settle are written under if the tree still holds them after it.
     /// An unchanged (tree, mode) already written starts nothing.
-    fn live_capture(&mut self, roots: &[PathBuf]) {
+    fn live_capture(&mut self, roots: &[PathBuf], pinned: Option<Pinned>) {
         self.capturing = None;
         let Some(server) = self.server.as_ref() else {
             return;
@@ -1351,7 +1366,8 @@ impl Host {
         let spawned = std::thread::Builder::new()
             .name("dartq-analyzer-capture".into())
             .spawn(move || {
-                let loaded = load_workspace(&spec, &roots, &snapshot, &mut facts);
+                let pinned = pinned.unwrap_or_else(|| pinned_of(&spec, &snapshot));
+                let loaded = load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
                 (loaded, facts)
             });
         if let Ok(handle) = spawned {
@@ -1397,6 +1413,12 @@ impl Host {
         };
         let snapshot = self.freshness.snapshot().clone();
         match captured {
+            Some((_, Ok(captured))) if Some(captured.pinned) != self.server_pinned => {
+                self.pinned_moved = true;
+                self.files.event(
+                    "dartq analyze: library cache not saved (a pinned input moved under the server)",
+                );
+            }
             Some((digest, Ok(captured))) => match self.reload(&snapshot, &captured) {
                 Ok(workspace) => {
                     if self.write_entries(&workspace, files) {
@@ -1618,12 +1640,42 @@ impl Host {
         // next ask settles it (and every later check pays the normal
         // freshness pass).
         let checking = Instant::now();
-        let diff = if cold_freshness_skip(self.server.is_some(), self.freshness.primed()) {
-            Diff::default()
-        } else {
-            self.freshness.check_deferred(&roots)
-        };
-        self.live_capture(&roots);
+        // No watcher reports the pinned inputs: a live server's ask
+        // re-stats them — beside the check, under the package configs
+        // the baseline it starts from names (a config that moves
+        // rebuilds anyway), else after the check installed the baseline
+        // — and a server that read other ones restarts.
+        let live = self.server.is_some() && self.server_pinned.is_some();
+        let dirs = (live && self.freshness.primed()).then(|| {
+            crate::pinned::dirs(
+                self.freshness.snapshot(),
+                self.spec.packages.as_deref(),
+                &self.spec.sdk_root,
+                &self.spec.sdk_home(),
+            )
+        });
+        let skip = cold_freshness_skip(self.server.is_some(), self.freshness.primed());
+        let freshness = &mut self.freshness;
+        let (diff, pinned) = rayon::join(
+            || {
+                if skip {
+                    Diff::default()
+                } else {
+                    freshness.check_deferred(&roots)
+                }
+            },
+            || dirs.map(|dirs| Pinned::take(&dirs)),
+        );
+        let pinned = pinned.or_else(|| {
+            (live && self.freshness.primed())
+                .then(|| pinned_of(&self.spec, self.freshness.snapshot()))
+        });
+        if let Some(pinned) = &pinned
+            && Some(crate::libcache::workspace::pinned_digest(pinned)) != self.server_pinned
+        {
+            self.pinned_moved = true;
+        }
+        self.live_capture(&roots, pinned.filter(|_| !diff.inputs));
         self.ask_legs.freshness_ms =
             u64::try_from(checking.elapsed().as_millis()).unwrap_or(u64::MAX);
         // The sizing figure rides the walk the oracle already paid.
@@ -1649,6 +1701,7 @@ impl Host {
             _ => (Vec::new(), Vec::new()),
         };
         let rebuild = diff.inputs
+            || (self.server.is_some() && std::mem::take(&mut self.pinned_moved))
             || (self.server.is_some() && plugin_tree != self.plugin_tree)
             || ((!edits.is_empty() || !moved.is_empty())
                 && !self
@@ -1849,6 +1902,16 @@ impl Host {
         diff: &Diff,
     ) -> Result<(), Fault> {
         let roots = self.roots();
+        // Taken before the server reads anything.
+        self.pinned_moved = false;
+        let snapshot = if self.freshness.primed() {
+            Some(self.freshness.snapshot())
+        } else {
+            self.tree.as_ref().map(|tree| &tree.snapshot)
+        };
+        self.server_pinned = snapshot.map(|snapshot| {
+            crate::libcache::workspace::pinned_digest(&pinned_of(&self.spec, snapshot))
+        });
         let overlay = self.sidecar.begin(&roots, &launch.sdk, diff);
         // A server that runs analyzer plugins itself is never protected
         // (see `crate::server`): only the sidecar's overlay, or no
@@ -2529,13 +2592,13 @@ pub(crate) struct Probed {
     pub(crate) report_ms: u64,
 }
 
-/// The tree of `roots` for a cold probe ([`crate::archive::restore`]),
-/// with the time it took.
+/// The tree of `roots` for a cold probe ([`crate::archive::restore`])
+/// and its pinned inputs, with the time both took.
 pub(crate) fn restore(
     spec: &Spec,
     roots: &[PathBuf],
     history: bool,
-) -> (crate::archive::Restored, Duration) {
+) -> (crate::archive::Restored, Pinned, Duration) {
     let restoring = Instant::now();
     let tree = crate::archive::restore(
         &crate::archive::path(roots, spec.packages.as_deref()),
@@ -2544,7 +2607,19 @@ pub(crate) fn restore(
         &spec.sdk_home(),
         history,
     );
-    (tree, restoring.elapsed())
+    let pinned = pinned_of(spec, &tree.snapshot);
+    (tree, pinned, restoring.elapsed())
+}
+
+/// The pinned inputs ([`crate::pinned`]) of the tree `snapshot` holds,
+/// as they stand: one parallel stat walk.
+fn pinned_of(spec: &Spec, snapshot: &crate::snapshot::Snapshot) -> Pinned {
+    Pinned::take(&crate::pinned::dirs(
+        snapshot,
+        spec.packages.as_deref(),
+        &spec.sdk_root,
+        &spec.sdk_home(),
+    ))
 }
 
 impl Probe<'_> {
@@ -2555,15 +2630,17 @@ impl Probe<'_> {
         self.files.log(line);
     }
 
-    /// Probes `tree` (restored in `walked`) for the ask.
+    /// Probes `tree` and its pinned inputs (restored in `walked`) for
+    /// the ask.
     pub(crate) fn run(
         self,
         tree: crate::archive::Restored,
+        pinned: &Pinned,
         walked: Duration,
         aims: &[crate::Aim],
         face: Option<&Face>,
     ) -> Probed {
-        self.event(&tree_line(&tree, walked));
+        self.event(&tree_line(&tree, pinned, walked));
         let mut probed = Probed {
             wire: None,
             tree,
@@ -2573,7 +2650,8 @@ impl Probe<'_> {
             report_ms: 0,
         };
         if self.records {
-            let stamps = probed.tree.snapshot.stamps();
+            let mut stamps = probed.tree.snapshot.stamps();
+            stamps.extend(pinned.stamps());
             let key = record_key(self.spec, self.roots, aims, face, self.mode);
             let path = record_path(&self.spec.cache_dir(), &key);
             match probe_record(&path, &stamps) {
@@ -2595,7 +2673,7 @@ impl Probe<'_> {
             }
         }
         if self.libraries {
-            self.library_probe(&mut probed, aims, face, walked);
+            self.library_probe(&mut probed, pinned, aims, face, walked);
         }
         probed
     }
@@ -2607,23 +2685,29 @@ impl Probe<'_> {
     fn library_probe(
         self,
         probed: &mut Probed,
+        pinned: &Pinned,
         aims: &[crate::Aim],
         face: Option<&Face>,
         walked: Duration,
     ) {
         use crate::libcache::Probe;
         let loading = Instant::now();
-        let workspace =
-            match load_workspace(self.spec, self.roots, &probed.tree.snapshot, self.facts) {
-                Ok(workspace) => workspace,
-                Err(why) => {
-                    self.event(&format!(
-                        "dartq analyze: library cache off for this tree ({})",
-                        why.0
-                    ));
-                    return;
-                }
-            };
+        let workspace = match load_workspace(
+            self.spec,
+            self.roots,
+            &probed.tree.snapshot,
+            pinned,
+            self.facts,
+        ) {
+            Ok(workspace) => workspace,
+            Err(why) => {
+                self.event(&format!(
+                    "dartq analyze: library cache off for this tree ({})",
+                    why.0
+                ));
+                return;
+            }
+        };
         let loaded = loading.elapsed();
         let looking = Instant::now();
         let found = crate::libcache::probe(&crate::libcache::root(), &workspace, self.mode);
@@ -2684,7 +2768,7 @@ pub(crate) fn answer_cold(
         root: spec.sdk_root.clone(),
         version: parsed,
     };
-    let (tree, walked) = restore(spec, &spec.roots, libraries);
+    let (tree, pinned, walked) = restore(spec, &spec.roots, libraries);
     if let Some(mark) = &tree.mark {
         crate::archive::save(
             &crate::archive::path(&spec.roots, spec.packages.as_deref()),
@@ -2719,7 +2803,7 @@ pub(crate) fn answer_cold(
         facts: &mut facts,
         echo: false,
     }
-    .run(tree, walked, aims, face);
+    .run(tree, &pinned, walked, aims, face);
     if let Some((base, table)) = facts.as_mut() {
         table.save(&crate::libcache::root(), base);
     }
@@ -2732,6 +2816,7 @@ fn load_workspace(
     spec: &Spec,
     roots: &[PathBuf],
     snapshot: &crate::snapshot::Snapshot,
+    pinned: &Pinned,
     facts: &mut Option<(PathBuf, crate::libcache::workspace::Table)>,
 ) -> Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable> {
     let base = crate::libcache::base(roots)
@@ -2744,6 +2829,7 @@ fn load_workspace(
         sdk_root: &spec.sdk_root,
         sdk_version: &spec.sdk_version,
         sdk_home: &sdk_home,
+        pinned,
     };
     if let Some(remembered) = crate::libcache::workspace::Workspace::remembered(
         &crate::libcache::root(),
@@ -2758,7 +2844,7 @@ fn load_workspace(
     }
     let (_, table) = facts.as_mut().expect("opened above");
     let loaded = crate::libcache::workspace::Workspace::load(&inputs, snapshot, table)?;
-    loaded.remember(&crate::libcache::root(), &inputs, snapshot);
+    loaded.remember(&crate::libcache::root());
     Ok(loaded)
 }
 
@@ -2777,15 +2863,17 @@ fn live_digest(snapshot: &crate::snapshot::Snapshot, mode: &[u8]) -> [u8; 32] {
 }
 
 /// The events-log line of a cold probe's tree restore.
-fn tree_line(tree: &crate::archive::Restored, took: Duration) -> String {
+fn tree_line(tree: &crate::archive::Restored, pinned: &Pinned, took: Duration) -> String {
     match &tree.how {
         crate::archive::How::Replayed { paths } => format!(
-            "dartq analyze: tree restored from its event history ({} paths named; {} ms)",
+            "dartq analyze: tree restored from its event history ({} paths named; {} pinned files; {} ms)",
             paths.len(),
+            pinned.len(),
             took.as_millis()
         ),
         crate::archive::How::Walked(why) => format!(
-            "dartq analyze: tree walked ({why}; {} ms)",
+            "dartq analyze: tree walked ({why}; {} pinned files; {} ms)",
+            pinned.len(),
             took.as_millis()
         ),
     }

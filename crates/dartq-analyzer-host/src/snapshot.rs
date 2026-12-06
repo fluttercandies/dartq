@@ -80,7 +80,7 @@ pub(crate) fn stat(path: &Path) -> Option<Stat> {
 }
 
 impl Stat {
-    fn of(metadata: &fs::Metadata) -> Self {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Self {
         let mtime_ns = metadata
             .modified()
             .ok()
@@ -412,7 +412,7 @@ fn plan_of(
 /// The pub-cache/SDK-locality predicate of `take` — a package root
 /// outside the SDK and the pub cache is a local path dependency whose
 /// edits reach the analysis.
-fn local_filter(sdk_home: &Path) -> impl Fn(&Path) -> bool {
+pub(crate) fn local_filter(sdk_home: &Path) -> impl Fn(&Path) -> bool {
     let pub_cache = pub_cache();
     let sdk_home = sdk_home.to_path_buf();
     move |package: &Path| {
@@ -1207,6 +1207,13 @@ pub(crate) fn pub_cache() -> Option<PathBuf> {
 /// The package roots a `package_config.json` names, resolved against the
 /// file's directory. An unreadable file names none.
 fn package_roots(config: &Path) -> Vec<PathBuf> {
+    packages(config).into_iter().map(|(root, _)| root).collect()
+}
+
+/// Each package of a `package_config.json` as `(root, package: dir)`,
+/// resolved against the file's directory. An unreadable file names none,
+/// a package whose URIs carry another scheme is left out.
+pub(crate) fn packages(config: &Path) -> Vec<(PathBuf, PathBuf)> {
     #[derive(serde::Deserialize)]
     struct Config {
         packages: Vec<Package>,
@@ -1215,6 +1222,7 @@ fn package_roots(config: &Path) -> Vec<PathBuf> {
     #[serde(rename_all = "camelCase")]
     struct Package {
         root_uri: String,
+        package_uri: Option<String>,
     }
     let Some(base) = config.parent() else {
         return Vec::new();
@@ -1235,7 +1243,13 @@ fn package_roots(config: &Path) -> Vec<PathBuf> {
                 None if uri.contains(':') => return None,
                 None => base.join(percent_decode(&uri)),
             };
-            Some(lexical(&path))
+            let root = lexical(&path);
+            let lib = package.package_uri.as_deref().unwrap_or("lib/");
+            if lib.contains(':') {
+                return None;
+            }
+            let lib = lexical(&root.join(percent_decode(lib)));
+            Some((root, lib))
         })
         .collect()
 }

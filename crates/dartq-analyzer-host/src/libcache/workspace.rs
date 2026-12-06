@@ -9,7 +9,10 @@
 //!   override, the content of every non-Dart analyzer input the walk
 //!   records (every options file and pubspec, every package config,
 //!   every `AndroidManifest.xml`), the options include chains outside
-//!   the walk, and what the pubspecs' path-like strings name on disk;
+//!   the walk, what the pubspecs' path-like strings name on disk, and
+//!   the content of every pinned input ([`crate::pinned`]: the files of
+//!   the pub-cache and SDK packages the package configs name, and the
+//!   SDK's own libraries);
 //! * the library's path and the full content of each of its units;
 //! * the plugin mode tag of the answer (folded in last, by the store:
 //!   [`super::keyed`]), which pins a plugin host's build and the inputs
@@ -22,11 +25,14 @@
 //! (`AnalysisDriver._getResolvedUnitSignature`) with every leg widened:
 //! it hashes one unit's content where this hashes all of them, the
 //! cycle's API signatures where this hashes stricter ones, one context's
-//! options and pubspec where this hashes all of them. Packages outside
-//! the walk — the pub cache and the SDK installation — are pinned by the
-//! package configs and the SDK legs, as the freshness walk itself
-//! assumes; a pub-cache package that depends on a walked package (a
-//! dependency override) makes the tree uncacheable.
+//! options and pubspec where this hashes all of them, and every pinned
+//! file's content where the analyzer hashes the API signatures of the
+//! ones a library reaches (an in-place edit of a pub-cache package moves
+//! every key; such edits are rare, and parsing the pinned packages costs
+//! more than they would save). An import target in the pub cache or the
+//! SDK installation outside the pinned directories, or a pub-cache
+//! package that depends on a walked package (a dependency override),
+//! makes the tree uncacheable.
 //!
 //! Paths in keys are relative to the base directory (the repository
 //! root), so two worktrees of one repository share entries.
@@ -40,10 +46,11 @@ use serde::{Deserialize, Serialize};
 
 use super::signature::{Edge, Facts};
 use super::{Hash, Uncacheable, hash_of};
+use crate::pinned::Pinned;
 use crate::snapshot::{Snapshot, lexical};
 
 /// The cache format; part of every key.
-pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-1";
+pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-2";
 
 /// One walked stamp: path, size, mtime, dev, ino.
 pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64)>;
@@ -56,6 +63,8 @@ pub(crate) struct Inputs<'a> {
     pub sdk_root: &'a Path,
     pub sdk_version: &'a str,
     pub sdk_home: &'a Path,
+    /// The pinned inputs as the walk beside the snapshot found them.
+    pub pinned: &'a Pinned,
 }
 
 /// One walked file.
@@ -90,6 +99,14 @@ pub(crate) struct Workspace {
     pub libraries: Vec<Library>,
     /// The walk the load read under.
     pub stamps: Stamps,
+    /// Every walked and pinned file's path and identity (ctime
+    /// included), and the load's inputs: two loads with one proof read
+    /// a tree no write touched in between.
+    pub proof: Hash,
+    /// The pinned inputs' identities alone.
+    pub pinned: Hash,
+    /// The pinned inputs' content key.
+    pinned_key: Hash,
     external: External,
     /// The import targets the load found missing.
     missing: Vec<PathBuf>,
@@ -105,6 +122,8 @@ struct Memo {
     /// [`digest`] of the inputs and the snapshot.
     digest: Hash,
     env: Hash,
+    /// The pinned inputs' content key, valid while the digest holds.
+    pinned: Hash,
     missing: Vec<PathBuf>,
     files: Vec<(Hash, bool)>,
     inputs_key: Hash,
@@ -120,7 +139,7 @@ impl Memo {
 }
 
 /// What a memo is valid for: this dartq, the load's inputs, the pinned
-/// locations, and every walked file's path and identity.
+/// locations, and every walked and pinned file's path and identity.
 fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
     let mut hasher = blake3::Hasher::new();
     add(&mut hasher, FORMAT);
@@ -150,6 +169,14 @@ fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
             hasher.update(&leg.to_le_bytes());
         }
     }
+    inputs.pinned.fold(&mut hasher);
+    finish(&hasher)
+}
+
+/// The identity digest of a pinned set.
+pub(crate) fn pinned_digest(pinned: &Pinned) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    pinned.fold(&mut hasher);
     finish(&hasher)
 }
 
@@ -190,6 +217,9 @@ pub(crate) struct Table {
     /// The package-config sets [`Configs::check_overrides`] passed.
     #[serde(default)]
     verified: Vec<Hash>,
+    /// Each pinned file's identity and content hash.
+    #[serde(default)]
+    pinned: FxHashMap<PathBuf, ([u64; 5], Hash)>,
     #[serde(skip)]
     pub dirty: bool,
 }
@@ -232,6 +262,54 @@ impl Table {
     fn path(root: &Path, base: &Path) -> PathBuf {
         let name = hex::encode(super::hash_of(base.as_os_str().as_encoded_bytes()));
         root.join("facts").join(format!("{name}.bin"))
+    }
+
+    /// The content key of `pinned`: every file's path and content hash.
+    /// A file is read only when the table does not know it under the
+    /// identity the walk recorded; a read file must still carry that
+    /// identity after the read.
+    fn pinned_key(&mut self, pinned: &Pinned) -> Result<Hash, Uncacheable> {
+        let entries: Vec<(&Path, [u64; 5])> = pinned
+            .entries()
+            .map(|(path, stat)| (path, stat.identity()))
+            .collect();
+        let hashes: Vec<Hash> = entries
+            .par_iter()
+            .map(|&(path, before)| {
+                if let Some((known, hash)) = self.pinned.get(path)
+                    && *known == before
+                {
+                    return Ok(*hash);
+                }
+                let bytes = std::fs::read(path)
+                    .map_err(|_| Uncacheable::new("an unreadable pinned file"))?;
+                if identity(path) != Some(before) {
+                    return Err(Uncacheable::new(format!(
+                        "{} moved under the read",
+                        path.display()
+                    )));
+                }
+                Ok(hash_of(&bytes))
+            })
+            .collect::<Result<_, _>>()?;
+        let mut hasher = blake3::Hasher::new();
+        for (&(path, identity), hash) in entries.iter().zip(&hashes) {
+            add(&mut hasher, path.as_os_str().as_encoded_bytes());
+            add(&mut hasher, hash);
+            if self.pinned.get(path) != Some(&(identity, *hash)) {
+                self.pinned.insert(path.to_path_buf(), (identity, *hash));
+                self.dirty = true;
+            }
+        }
+        // Versions the configs moved away from leave the table.
+        if self.pinned.len() > 2 * entries.len() + 1024 {
+            let current: rustc_hash::FxHashSet<&Path> =
+                entries.iter().map(|&(path, _)| path).collect();
+            self.pinned
+                .retain(|path, _| current.contains(path.as_path()));
+            self.dirty = true;
+        }
+        Ok(finish(&hasher))
     }
 }
 
@@ -349,6 +427,7 @@ impl Workspace {
             .map(|(at, file)| (file.path.as_path(), at))
             .collect();
         let external = External::new(inputs.sdk_home);
+        let pinned = table.pinned_key(inputs.pinned)?;
         // The verdict is a function of the configs and the pinned
         // packages they name: kept in the table under the configs' bytes.
         let mut verdict = blake3::Hasher::new();
@@ -368,9 +447,10 @@ impl Workspace {
             files: &files,
             configs: &configs,
             external: &external,
+            pinned: inputs.pinned,
             missing: parking_lot::Mutex::new(Vec::new()),
         };
-        let env = environment(inputs, &files, &read, &configs, &resolver)?;
+        let env = environment(inputs, &files, &read, &configs, &resolver, &pinned)?;
         // Each Dart file's resolved edges.
         let edges: Vec<Vec<(Edge, String, Vec<Target>)>> = files
             .par_iter()
@@ -452,6 +532,9 @@ impl Workspace {
             inputs_key,
             libraries,
             stamps,
+            proof: digest(inputs, snapshot),
+            pinned: pinned_digest(inputs.pinned),
+            pinned_key: pinned,
             external,
             missing,
             remembered: false,
@@ -475,7 +558,8 @@ impl Workspace {
         let (memo, _): (Memo, usize) =
             bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
                 .ok()?;
-        if memo.digest != digest(inputs, snapshot) || memo.files.len() != snapshot.len() {
+        let proof = digest(inputs, snapshot);
+        if memo.digest != proof || memo.files.len() != snapshot.len() {
             return None;
         }
         let stamps = snapshot.stamps();
@@ -513,9 +597,10 @@ impl Workspace {
             files: &files,
             configs: &configs,
             external: &external,
+            pinned: inputs.pinned,
             missing: parking_lot::Mutex::new(Vec::new()),
         };
-        let env = environment(inputs, &files, &read, &configs, &resolver).ok()?;
+        let env = environment(inputs, &files, &read, &configs, &resolver, &memo.pinned).ok()?;
         if env != memo.env
             || memo
                 .missing
@@ -541,17 +626,21 @@ impl Workspace {
             inputs_key: memo.inputs_key,
             libraries,
             stamps,
+            proof,
+            pinned: pinned_digest(inputs.pinned),
+            pinned_key: memo.pinned,
             external,
             missing: memo.missing,
             remembered: true,
         })
     }
 
-    /// Keeps this load of `snapshot` for [`Workspace::remembered`].
-    pub(crate) fn remember(&self, root: &Path, inputs: &Inputs<'_>, snapshot: &Snapshot) {
+    /// Keeps this load for [`Workspace::remembered`].
+    pub(crate) fn remember(&self, root: &Path) {
         let memo = Memo {
-            digest: digest(inputs, snapshot),
+            digest: self.proof,
             env: self.env,
+            pinned: self.pinned_key,
             missing: self.missing.clone(),
             files: self
                 .files
@@ -829,6 +918,7 @@ struct Resolver<'a> {
     files: &'a [File],
     configs: &'a Configs,
     external: &'a External,
+    pinned: &'a Pinned,
     /// The targets found missing — beyond the walk, so a memo of the
     /// load re-checks each.
     missing: parking_lot::Mutex<Vec<PathBuf>>,
@@ -868,6 +958,13 @@ impl Resolver<'_> {
             });
         }
         if self.external.pinned(path) {
+            // Its content is the environment's pinned leg.
+            if !self.pinned.covers(path) {
+                return Err(Uncacheable::new(format!(
+                    "a pinned target outside the pinned directories: {}",
+                    path.display()
+                )));
+            }
             return Ok(Target::Leaf(format!("pinned:{}", path.display())));
         }
         if std::fs::symlink_metadata(path).is_ok() {
@@ -898,9 +995,11 @@ fn environment(
     read: &[&[u8]],
     configs: &Configs,
     resolver: &Resolver<'_>,
+    pinned: &Hash,
 ) -> Result<Hash, Uncacheable> {
     let mut hasher = blake3::Hasher::new();
     add(&mut hasher, FORMAT);
+    add(&mut hasher, pinned);
     add(&mut hasher, inputs.sdk_root.as_os_str().as_encoded_bytes());
     add(&mut hasher, inputs.sdk_version.as_bytes());
     add(&mut hasher, inputs.sdk_home.as_os_str().as_encoded_bytes());

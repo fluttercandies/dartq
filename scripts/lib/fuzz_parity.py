@@ -393,6 +393,53 @@ def apply_ops(tree, faces, ops, notes):
             raise SystemExit("fuzz-parity: unknown operation %r" % kind)
 
 
+# -- packages outside the tree ------------------------------------------------
+
+# What the analyzer reads but no edit of the tree announces: a package in a
+# pub cache (a path dependency into `<state>/.pub-cache`, which dartq
+# takes for the pub cache by its name) and one in a directory beside the
+# copy. Paths are relative to the copy's root; `pinned_edit` and
+# `outside_edit` edit them in place.
+EXTERNAL = (("fzdep", "../.pub-cache/hosted/pub.dev/fzdep-1.0.0"), ("fzout", "../outside/fzout"))
+
+
+def add_external(root, target):
+    """Writes the `EXTERNAL` packages beside the copy at `root` and makes
+    the pubspec governing `target` depend on them, with a library that
+    uses what their edits move."""
+    pubspec = os.path.join(target, "pubspec.yaml") if target not in ("", ".") else "pubspec.yaml"
+    if not os.path.isfile(os.path.join(root, pubspec)):
+        pubspec = "pubspec.yaml"
+    text = open(os.path.join(root, pubspec)).read()
+    members = re.search(r"^workspace:\n((?:\s+- .*\n?)+)", text, re.M)
+    if members:
+        pubspec = os.path.join(members.group(1).split("- ", 1)[1].split()[0], "pubspec.yaml")
+        text = open(os.path.join(root, pubspec)).read()
+    sdk = re.search(r"^\s+sdk: (\S+)", text, re.M)
+    package = os.path.dirname(os.path.join(root, pubspec))
+    deps = []
+    for name, rel in EXTERNAL:
+        top = os.path.normpath(os.path.join(root, rel))
+        os.makedirs(os.path.join(top, "lib", "src"), exist_ok=True)
+        with open(os.path.join(top, "pubspec.yaml"), "w") as f:
+            f.write("name: %s\nenvironment:\n  sdk: %s\n" % (name, sdk.group(1) if sdk else "^3.5.0"))
+        with open(os.path.join(top, "lib", name + ".dart"), "w") as f:
+            f.write("export 'src/more.dart';\nint %s() => 1;\nint %sGone = 1;\n" % (name, name))
+        with open(os.path.join(top, "lib", "src", "more.dart"), "w") as f:
+            f.write("int %sMore() => 1;\n" % name)
+        deps.append("  %s:\n    path: %s" % (name, os.path.relpath(top, package)))
+    if re.search(r"^dependencies:\s*$", text, re.M):
+        text = re.sub(r"^dependencies:\s*$", lambda m: m.group(0) + "\n" + "\n".join(deps), text, count=1, flags=re.M)
+    else:
+        text = text.rstrip("\n") + "\ndependencies:\n" + "\n".join(deps) + "\n"
+    with open(os.path.join(root, pubspec), "w") as f:
+        f.write(text)
+    uses = " + ".join("%s() + %sGone + %sMore()" % (name, name, name) for name, _ in EXTERNAL)
+    imports = "".join("import 'package:%s/%s.dart';\n" % (name, name) for name, _ in EXTERNAL)
+    with open(os.path.join(package, "lib", "fz_external.dart"), "w") as f:
+        f.write("%sint useExternal() => %s;\n" % (imports, uses))
+
+
 # -- the generator -----------------------------------------------------------
 
 TOP_FN = re.compile(r"^(?!class |import |export |part |library |typedef |enum |extension |mixin |abstract |final class |sealed |base )([A-Za-z_][\w<>?, ]*?) ([a-z_]\w*)\(([^)]*)\)( async)? (\{|=>)")
@@ -463,10 +510,11 @@ def yaml_children(text, keys):
 class Generator:
     """Seeded generator of concrete steps over the current tree."""
 
-    def __init__(self, rng, tree, args):
+    def __init__(self, rng, tree, args, external=False):
         self.rng = rng
         self.tree = tree
         self.args = args
+        self.external = external
         self.face = args.face
         self.target = args.target
         self.counter = 0
@@ -860,6 +908,34 @@ class Generator:
     def op_pub_get(self):
         return [{"op": "pub_get"}]
 
+    def op_pinned_edit(self):
+        return self.external_edit(EXTERNAL[0])
+
+    def op_outside_edit(self):
+        return self.external_edit(EXTERNAL[1])
+
+    def external_edit(self, package):
+        """Edits a package outside the copy in place (see `EXTERNAL`): its
+        library rewritten — return type, a declaration and an export
+        coming and going — or its helper file rewritten or removed."""
+        if not self.external:
+            return None
+        name, rel = package
+        more = rel + "/lib/src/more.dart"
+        if self.rng.random() < 0.3:
+            if self.tree.exists(more) and self.rng.random() < 0.4:
+                return [{"op": "delete", "path": more}]
+            ret, value = self.pick([("int", "%d" % self.rng.randint(0, 9)), ("String", "'m'"), ("num", "1.5")])
+            return [self.write(more, "%s %sMore() => %s;\n" % (ret, name, value))]
+        ret, value = self.pick([("int", "%d" % self.rng.randint(0, 9)), ("String", "'s'"), ("num", "2"), ("int", "'s'")])
+        lines = []
+        if self.rng.random() < 0.8:
+            lines.append("export 'src/more.dart';")
+        lines.append("%s %s() => %s;" % (ret, name, value))
+        if self.rng.random() < 0.7:
+            lines.append("int %sGone = %d;" % (name, self.rng.randint(0, 9)))
+        return [self.write(rel + "/lib/%s.dart" % name, "\n".join(lines) + "\n")]
+
     def op_plugin_source(self):
         for plugin in self.plugin_dirs():
             files = [f for f in self.tree.files(plugin) if f.endswith(".dart")]
@@ -1003,6 +1079,7 @@ ANALYZE_KINDS = {
     "file_add": 5, "file_delete": 3, "file_rename": 3, "part": 4, "import": 5,
     "options": 6, "pubspec": 3, "pub_get": 1, "plugin_source": 1, "plugin_input": 3,
     "revert_fz": 10, "revert_file": 6, "mixed": 8, "rerun": 2, "kill_residents": 1,
+    "pinned_edit": 4, "outside_edit": 3,
 }
 TEST_KINDS = {
     "test_add": 8, "test_rename": 3, "lib_edit": 6, "fixture": 4, "suite_add": 3,
@@ -1035,6 +1112,11 @@ class Session:
         else:
             root = os.path.join(self.state, "ws")
             shutil.copytree(args.corpus, root, symlinks=True, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        # The packages outside the copy: a scratch copy of an analyze
+        # corpus resolves them (an in-place one is left as it is).
+        self.external = not args.in_place and args.face == "analyze"
+        if self.external:
+            add_external(root, args.target)
         self.tree = Tree(root)
         self.faces = Faces(args, self.state, self.tree)
         if not args.in_place:
@@ -1254,7 +1336,7 @@ def fuzz_seed(args, cache, label, seed, scenario=None):
     started = time.monotonic()
     failure = None
     try:
-        gen = Generator(random.Random(seed), session.tree, args)
+        gen = Generator(random.Random(seed), session.tree, args, session.external)
         total = len(scenario) if scenario is not None else args.steps
         for index in range(total):
             notes = []

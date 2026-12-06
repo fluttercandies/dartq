@@ -401,13 +401,17 @@ pub(crate) fn quiet_since(mark: &Mark, plan: &WalkPlan, snapshot: &Snapshot) -> 
             .iter()
             .filter(|path| !is_canary(path))
             .any(|path| crate::snapshot::moves(plan, &spelled(&next.streams, path)));
-        let configs = crate::watch::unwatched_of(plan)
-            .iter()
-            .all(|config| crate::snapshot::stat(config) == snapshot.stat_of(config));
+        // Identities, ctime included: an edit undone keeps the stamp.
+        let configs = crate::watch::unwatched_of(plan).iter().all(|config| {
+            crate::snapshot::stat(config).map(|stat| stat.identity())
+                == snapshot.stat_of(config).map(|stat| stat.identity())
+        });
         let linked = snapshot
             .entries()
             .filter(|(_, stat)| stat.linked())
-            .all(|(path, stat)| crate::snapshot::stat(path).as_ref() == Some(stat));
+            .all(|(path, stat)| {
+                crate::snapshot::stat(path).map(|now| now.identity()) == Some(stat.identity())
+            });
         (!moved && configs && linked).then_some(next)
     }
     #[cfg(not(target_os = "macos"))]

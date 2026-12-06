@@ -1714,11 +1714,11 @@ impl Freshness {
             return Err("the tree moved after the analysis");
         }
         drop(journal);
-        if !self
-            .unwatched
-            .iter()
-            .all(|file| crate::snapshot::stat(file) == self.snapshot.stat_of(file))
-        {
+        // Identities, ctime included: an edit undone keeps the stamp.
+        if !self.unwatched.iter().all(|file| {
+            crate::snapshot::stat(file).map(|stat| stat.identity())
+                == self.snapshot.stat_of(file).map(|stat| stat.identity())
+        }) {
             return Err("an out-of-tree config moved");
         }
         Ok((since, cookie))

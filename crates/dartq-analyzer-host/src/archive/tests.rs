@@ -310,6 +310,33 @@ fn quiet_since_holds_until_an_input_moves() {
     assert!(quiet_since(&next, &restored.plan, &restored.snapshot).is_none());
 }
 
+/// An edit undone after the mark — the bytes, the size and the mtime
+/// put back — is still an event: the tree is not quiet.
+#[test]
+fn an_edit_undone_is_not_quiet() {
+    let tree = Tree::new();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let restored = tree.restore();
+    let mark = restored.mark.clone().expect("a mark");
+    let path = tree.app.join("lib/src/f1.dart");
+    let mtime = fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    let original = fs::read(&path).expect("read");
+    fs::write(&path, "var f1 = 'edited';\n").expect("edit");
+    fs::write(&path, &original).expect("undo");
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(mtime))
+        .expect("mtime back");
+    assert_eq!(
+        Some(restored.snapshot.stat_of(&path)),
+        Some(crate::snapshot::stat(&path))
+    );
+    assert!(quiet_since(&mark, &restored.plan, &restored.snapshot).is_none());
+}
+
 /// Probe a real tree: `DARTQ_ARCHIVE_PROBE=<root> cargo test -- --ignored probe`.
 #[test]
 #[ignore = "a measurement over a tree named by the environment"]

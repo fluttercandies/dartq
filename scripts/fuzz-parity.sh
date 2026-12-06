@@ -23,7 +23,10 @@
 # levels), pubspec edits (dependencies, resolution) with or without
 # `pub get` (package_config), plugin rule source edits, edits to the file
 # the plugin reads (listed.txt), mixed multi-file rounds, file reverts,
-# plain reruns and resident kills (a successor serving from the caches).
+# plain reruns and resident kills (a successor serving from the caches),
+# and in-place edits of what no edit of the tree announces: a package in
+# a pub cache and a path dependency outside the copy (a scratch copy's
+# governing pubspec depends on both; `--in-place` runs leave them out).
 # --cold P stops the residents after a step's edits with probability P,
 # so the ask finds no daemon: dartq runs with the library cache on and
 # answer records off, and `checkout` steps write the tree back to an

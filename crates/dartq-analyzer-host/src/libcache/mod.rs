@@ -317,6 +317,9 @@ pub(crate) fn persist(
         }
         entry.deps = deps.into_iter().collect();
     }
+    // Concurrent persists (two daemons, worktrees of one repository)
+    // merge into the pack one at a time.
+    let _lock = lock(&root.join("packs")).map_err(|_| Uncacheable::new("the pack lock"))?;
     let mut pack = Pack::read(root, workspace).unwrap_or_default();
     pack.v = PACK_VERSION;
     pack.generation += 1;
@@ -345,17 +348,91 @@ pub(crate) fn persist(
         generation.saturating_sub(KEEP_GENERATIONS - 1)
     };
     pack.entries.retain(|_, packed| packed.generation >= oldest);
-    let text = serde_json::to_string(&pack).expect("a pack serializes");
-    if text.contains(PLACEHOLDER) {
-        return Err(Uncacheable::new("a row spells the placeholder"));
-    }
-    let text = text.replace(&json_text(&base), PLACEHOLDER);
-    if text.contains(&json_text(&workspace.base.display().to_string())) {
-        return Err(Uncacheable::new("a row spells the base directory"));
-    }
+    let mut value = serde_json::to_value(&pack).expect("a pack serializes");
+    unbase(&mut value, &workspace.base.display().to_string())?;
+    let text = serde_json::to_string(&value).expect("a pack serializes");
     write(&Pack::path(root, workspace), text.as_bytes())
         .map_err(|_| Uncacheable::new("the pack write"))?;
     Ok(written)
+}
+
+/// The placeholder as a decoded string.
+const PLACEHOLDER_TEXT: &str = "\u{0}dartq-base\u{0}/";
+
+/// Respells every reference to the base directory in the strings of
+/// `value` — `base/` where it starts a path — as the placeholder. Fails
+/// when a string already holds the placeholder, or names the base
+/// itself.
+fn unbase(value: &mut serde_json::Value, base: &str) -> Result<(), Uncacheable> {
+    match value {
+        serde_json::Value::String(text) => {
+            if text.contains(&PLACEHOLDER_TEXT[..PLACEHOLDER_TEXT.len() - 1]) {
+                return Err(Uncacheable::new("a row spells the placeholder"));
+            }
+            if text.contains(base) {
+                *text = rebased(text, base)
+                    .ok_or_else(|| Uncacheable::new("a row spells the base directory"))?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                unbase(item, base)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for item in map.values_mut() {
+                unbase(item, base)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `text` with each `base/` that starts a path — not preceded by a
+/// character that continues a path segment, as `/private` before
+/// `/tmp/...` does — replaced by the placeholder; `None` when the base
+/// itself is named there (followed by no `/` and no character of a
+/// longer name).
+fn rebased(text: &str, base: &str) -> Option<String> {
+    let segment = |c: char| c.is_alphanumeric() || "._-~+@%".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(base) {
+        let before = rest[..at].chars().next_back().or(out.chars().next_back());
+        let mut after = rest[at + base.len()..].chars();
+        if before.is_none_or(|c| !segment(c)) {
+            match (after.next(), after.next()) {
+                (Some('/'), _) => {
+                    out.push_str(&rest[..at]);
+                    out.push_str(PLACEHOLDER_TEXT);
+                    rest = &rest[at + base.len() + 1..];
+                    continue;
+                }
+                // Another name (`base.bak`), not a sentence's end.
+                (Some('.'), Some(c)) if segment(c) => {}
+                (Some(c), _) if c != '.' && segment(c) => {}
+                _ => return None,
+            }
+        }
+        let step = at + base.chars().next().map_or(1, char::len_utf8);
+        out.push_str(&rest[..step]);
+        rest = &rest[step..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// An exclusive lock on the directory `dir`, held until the file drops.
+fn lock(dir: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd as _;
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::File::open(dir)?;
+    // SAFETY: a valid descriptor, open for the call's duration.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// An atomic write: a unique sibling temp renamed over the destination.

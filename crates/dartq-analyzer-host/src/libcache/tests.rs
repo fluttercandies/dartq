@@ -4,6 +4,7 @@ use rustc_hash::FxHashMap;
 
 use super::workspace::{Inputs, Table, Workspace};
 use super::{Hash, Probe};
+use crate::pinned::Pinned;
 use crate::report::Row;
 use crate::server::CachedFile;
 
@@ -64,6 +65,7 @@ impl Fixture {
         let roots = vec![base.join("pkg")];
         let sdk = base.join("no-sdk");
         let (snapshot, _) = crate::snapshot::Snapshot::take_with_plan(&roots, None, &sdk);
+        let pinned = Pinned::take(&crate::pinned::dirs(&snapshot, None, &sdk, &sdk));
         let inputs = Inputs {
             base: &base,
             roots: &roots,
@@ -71,6 +73,7 @@ impl Fixture {
             sdk_root: &sdk,
             sdk_version: "3.5.0",
             sdk_home: &sdk,
+            pinned: &pinned,
         };
         Workspace::load(&inputs, &snapshot, &mut self.table)
     }
@@ -329,19 +332,21 @@ fn bench_load() {
     let roots = vec![root];
     let base = super::base(&roots).expect("a base");
     let sdk_home = sdk_root.ancestors().nth(3).expect("flutter").to_path_buf();
-    let inputs = Inputs {
-        base: &base,
-        roots: &roots,
-        packages: None,
-        sdk_root: &sdk_root,
-        sdk_version: "x",
-        sdk_home: &sdk_home,
-    };
     let mut table = Table::default();
     for round in 0..3 {
         let started = std::time::Instant::now();
         let (snapshot, _) = crate::snapshot::Snapshot::take_with_plan(&roots, None, &sdk_home);
+        let pinned = Pinned::take(&crate::pinned::dirs(&snapshot, None, &sdk_root, &sdk_home));
         let walked = started.elapsed();
+        let inputs = Inputs {
+            base: &base,
+            roots: &roots,
+            packages: None,
+            sdk_root: &sdk_root,
+            sdk_version: "x",
+            sdk_home: &sdk_home,
+            pinned: &pinned,
+        };
         let loaded = Workspace::load(&inputs, &snapshot, &mut table);
         let total = started.elapsed();
         match loaded {
@@ -368,6 +373,7 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
     let base = fixture.base();
     let roots = vec![base.join("pkg")];
     let sdk = base.join("no-sdk");
+    let pinned = Pinned::default();
     let inputs = Inputs {
         base: &base,
         roots: &roots,
@@ -375,6 +381,7 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
         sdk_root: &sdk,
         sdk_version: "3.5.0",
         sdk_home: &sdk,
+        pinned: &pinned,
     };
     let snapshot = || crate::snapshot::Snapshot::take(&roots, None, &sdk);
     let keys = |workspace: &Workspace| -> Vec<Hash> {
@@ -389,7 +396,7 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
         "no memo yet"
     );
     let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
-    loaded.remember(store.path(), &inputs, &taken);
+    loaded.remember(store.path());
     let remembered = Workspace::remembered(store.path(), &inputs, &taken).expect("remembered");
     assert_eq!(keys(&remembered), keys(&loaded));
     assert_eq!(
@@ -410,14 +417,14 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
     // A pubspec's named path appearing moves the environment.
     let taken = snapshot();
     let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
-    loaded.remember(store.path(), &inputs, &taken);
+    loaded.remember(store.path());
     fixture.write(
         "pkg/pubspec.yaml",
         "name: app\nflutter:\n  assets:\n    - assets/\n",
     );
     let taken = snapshot();
     let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
-    loaded.remember(store.path(), &inputs, &taken);
+    loaded.remember(store.path());
     fixture.write("pkg/assets/logo.png", "png");
     assert!(
         Workspace::remembered(store.path(), &inputs, &taken).is_none(),
@@ -426,7 +433,7 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
     // A missing import target appearing outside the walk.
     let taken = snapshot();
     let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
-    loaded.remember(store.path(), &inputs, &taken);
+    loaded.remember(store.path());
     assert!(Workspace::remembered(store.path(), &inputs, &taken).is_some());
     fixture.write("outside/x.dart", "int x = 1;\n");
     assert!(Workspace::remembered(store.path(), &inputs, &taken).is_none());
@@ -445,6 +452,8 @@ fn dump_keys() {
     let roots = vec![root];
     let base = super::base(&roots).expect("a base");
     let sdk_home = sdk_root.ancestors().nth(3).expect("flutter").to_path_buf();
+    let snapshot = crate::snapshot::Snapshot::take(&roots, None, &sdk_home);
+    let pinned = Pinned::take(&crate::pinned::dirs(&snapshot, None, &sdk_root, &sdk_home));
     let inputs = Inputs {
         base: &base,
         roots: &roots,
@@ -452,11 +461,11 @@ fn dump_keys() {
         sdk_root: &sdk_root,
         sdk_version: "x",
         sdk_home: &sdk_home,
+        pinned: &pinned,
     };
-    let snapshot = crate::snapshot::Snapshot::take(&roots, None, &sdk_home);
     let workspace = Workspace::load(&inputs, &snapshot, &mut Table::default()).expect("loads");
     let store = tempfile::tempdir().expect("store");
-    workspace.remember(store.path(), &inputs, &snapshot);
+    workspace.remember(store.path());
     let remembered = Workspace::remembered(store.path(), &inputs, &snapshot).expect("remembered");
     assert_eq!(remembered.env, workspace.env);
     assert_eq!(remembered.inputs_key, workspace.inputs_key);
@@ -485,4 +494,293 @@ fn dump_keys() {
         ));
     }
     std::fs::write(std::env::var("DARTQ_LIBCACHE_KEYS_OUT").expect("out"), out).expect("write");
+}
+
+/// The fixture's package config naming `extra` packages beside `app`:
+/// `(name, absolute root)`.
+fn configure(fixture: &Fixture, extra: &[(&str, &Path)]) {
+    let mut packages = vec![
+        r#"{"name":"app","rootUri":"../","packageUri":"lib/","languageVersion":"3.5"}"#.to_owned(),
+    ];
+    for (name, root) in extra {
+        packages.push(format!(
+            r#"{{"name":"{name}","rootUri":"file://{}","packageUri":"lib/","languageVersion":"3.5"}}"#,
+            root.display()
+        ));
+    }
+    fixture.write(
+        "pkg/.dart_tool/package_config.json",
+        &format!(
+            r#"{{"configVersion":2,"packages":[{}]}}"#,
+            packages.join(",")
+        ),
+    );
+}
+
+/// An in-place edit of anything the analyzer reads outside the walk — a
+/// hosted or a git package in the pub cache, the SDK's libraries — moves
+/// every key, and a remembered load no longer holds; a path dependency
+/// outside the repository is walked, so its API edit moves its
+/// importers.
+#[test]
+fn pinned_and_outside_inputs_move_the_keys() {
+    let mut fixture = Fixture::new();
+    let base = fixture.base();
+    let outside = tempfile::tempdir().expect("outside");
+    let outside = std::fs::canonicalize(outside.path()).expect("canonical");
+    let hosted = base.join(".pub-cache/hosted/pub.dev/foo-1.0.0");
+    let git = base.join(".pub-cache/git/bar-0123abcd");
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/lib/foo.dart",
+        "int f() => 1;\n",
+    );
+    fixture.write(
+        ".pub-cache/git/bar-0123abcd/lib/bar.dart",
+        "int g() => 1;\n",
+    );
+    fixture.write("no-sdk/lib/core/core.dart", "class Object {}\n");
+    std::fs::create_dir_all(outside.join("lib")).expect("dir");
+    std::fs::write(outside.join("lib/out.dart"), "int o() => 1;\n").expect("write");
+    configure(
+        &fixture,
+        &[("foo", &hosted), ("bar", &git), ("out", &outside)],
+    );
+    fixture.write(
+        "pkg/lib/uses.dart",
+        "import 'package:foo/foo.dart';\nimport 'package:bar/bar.dart';\nimport 'package:out/out.dart';\nint s = f() + g() + o();\n",
+    );
+    let every = |before: &FxHashMap<String, Hash>, after: &FxHashMap<String, Hash>| {
+        moved(before, after).len() == before.len()
+    };
+    let start = fixture.keys();
+    assert_eq!(start, fixture.keys(), "a reload keys the same");
+
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/lib/foo.dart",
+        "String f() => 'x';\n",
+    );
+    let hosted_edit = fixture.keys();
+    assert!(
+        every(&start, &hosted_edit),
+        "a hosted package edited in place"
+    );
+
+    fixture.write(
+        ".pub-cache/git/bar-0123abcd/lib/bar.dart",
+        "int g() => 2;\n",
+    );
+    let git_edit = fixture.keys();
+    assert!(
+        every(&hosted_edit, &git_edit),
+        "a git package edited in place"
+    );
+
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/lib/src/new.dart",
+        "int n = 1;\n",
+    );
+    let added = fixture.keys();
+    assert!(every(&git_edit, &added), "a file added to a pinned package");
+
+    fixture.write(
+        "no-sdk/lib/core/core.dart",
+        "class Object { int get x => 1; }\n",
+    );
+    let sdk_edit = fixture.keys();
+    assert!(every(&added, &sdk_edit), "the SDK edited in place");
+
+    std::fs::write(outside.join("lib/out.dart"), "num o() => 1;\n").expect("write");
+    let out_edit = fixture.keys();
+    let out_moved = moved(&sdk_edit, &out_edit);
+    assert_eq!(out_moved.len(), 2, "a path dependency: {out_moved:?}");
+    assert!(out_moved[0].ends_with("/lib/out.dart") && out_moved[1] == "uses.dart");
+
+    // A content-equal rewrite keeps the keys: the content is the leg.
+    fixture.write(
+        ".pub-cache/git/bar-0123abcd/lib/bar.dart",
+        "int g() => 2;\n",
+    );
+    assert_eq!(fixture.keys(), out_edit, "the same bytes rewritten");
+
+    // A remembered load holds only while the pinned identities do.
+    let store = tempfile::tempdir().expect("store");
+    let roots = vec![base.join("pkg")];
+    let sdk = base.join("no-sdk");
+    let snapshot = crate::snapshot::Snapshot::take(&roots, None, &sdk);
+    let pinned = || Pinned::take(&crate::pinned::dirs(&snapshot, None, &sdk, &sdk));
+    let taken = pinned();
+    let inputs = |pinned| Inputs {
+        base: &base,
+        roots: &roots,
+        packages: None,
+        sdk_root: &sdk,
+        sdk_version: "3.5.0",
+        sdk_home: &sdk,
+        pinned,
+    };
+    let loaded = Workspace::load(&inputs(&taken), &snapshot, &mut Table::default()).expect("loads");
+    loaded.remember(store.path());
+    assert!(Workspace::remembered(store.path(), &inputs(&taken), &snapshot).is_some());
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/lib/foo.dart",
+        "String f() => 'y';\n",
+    );
+    let edited = pinned();
+    assert!(Workspace::remembered(store.path(), &inputs(&edited), &snapshot).is_none());
+    let reloaded =
+        Workspace::load(&inputs(&edited), &snapshot, &mut Table::default()).expect("loads");
+    assert_ne!(reloaded.env, loaded.env);
+    assert_ne!(reloaded.pinned, loaded.pinned);
+}
+
+/// A pub-cache target the pinned directories do not cover (outside a
+/// package's `lib/`) makes the tree uncacheable.
+#[test]
+fn a_pinned_target_outside_the_pinned_dirs_is_uncacheable() {
+    let mut fixture = Fixture::new();
+    let hosted = fixture.base().join(".pub-cache/hosted/pub.dev/foo-1.0.0");
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/lib/foo.dart",
+        "int f() => 1;\n",
+    );
+    fixture.write(
+        ".pub-cache/hosted/pub.dev/foo-1.0.0/tool/t.dart",
+        "int t = 1;\n",
+    );
+    configure(&fixture, &[("foo", &hosted)]);
+    fixture.write(
+        "pkg/lib/uses.dart",
+        "import 'package:foo/foo.dart';\nint s = f();\n",
+    );
+    assert!(fixture.load().is_ok());
+    fixture.write(
+        "pkg/lib/uses.dart",
+        &format!(
+            "import '{}';\nint s = t;\n",
+            hosted.join("tool/t.dart").display()
+        ),
+    );
+    assert!(fixture.load().is_err());
+}
+
+/// An edit undone during an analysis — the bytes, the size and the
+/// mtime put back — leaves every stamp and key as it was, but not the
+/// proof the writes are held to: the ctime moved.
+#[test]
+fn an_edit_undone_moves_the_proof() {
+    let mut fixture = Fixture::new();
+    let before = fixture.load().expect("cacheable");
+    let path = fixture.base().join("pkg/lib/c.dart");
+    let mtime = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .expect("mtime");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let original = std::fs::read(&path).expect("read");
+    std::fs::write(&path, "int c() { return 2; }\n").expect("edit");
+    std::fs::write(&path, &original).expect("undo");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(mtime))
+        .expect("mtime back");
+    let after = fixture.load().expect("cacheable");
+    assert_eq!(after.stamps, before.stamps, "the stamps hold");
+    assert_eq!(after.env, before.env);
+    assert!(
+        after
+            .libraries
+            .iter()
+            .map(|library| library.key)
+            .eq(before.libraries.iter().map(|library| library.key)),
+        "the keys hold"
+    );
+    assert_ne!(after.proof, before.proof, "the proof does not");
+}
+
+#[test]
+fn the_base_is_respelled_only_where_a_path_starts() {
+    let base = "/tmp/pb";
+    let rebased = |text: &str| super::rebased(text, base);
+    let placeholder = super::PLACEHOLDER_TEXT;
+    assert_eq!(
+        rebased("/tmp/pb/lib/a.dart"),
+        Some(format!("{placeholder}lib/a.dart"))
+    );
+    assert_eq!(
+        rebased("see /tmp/pb/a.dart and file:///tmp/pb/b.dart\n/tmp/pb/c"),
+        Some(format!(
+            "see {placeholder}a.dart and file://{placeholder}b.dart\n{placeholder}c"
+        ))
+    );
+    // Another directory whose spelling holds the base's.
+    assert_eq!(
+        rebased("/private/tmp/pb/a.dart"),
+        Some("/private/tmp/pb/a.dart".into())
+    );
+    assert_eq!(rebased("/tmp/pb2/a.dart"), Some("/tmp/pb2/a.dart".into()));
+    assert_eq!(rebased("/tmp/pb.bak/a"), Some("/tmp/pb.bak/a".into()));
+    assert_eq!(
+        rebased("/private/tmp/pb/a /tmp/pb/b"),
+        Some(format!("/private/tmp/pb/a {placeholder}b"))
+    );
+    // The base itself cannot be respelled.
+    assert_eq!(rebased("in /tmp/pb."), None);
+    assert_eq!(rebased("'/tmp/pb'"), None);
+    assert_eq!(rebased("/tmp/pb"), None);
+}
+
+/// A row naming a directory whose spelling holds the base's is stored
+/// and served as it was written.
+#[test]
+fn a_path_holding_the_bases_spelling_round_trips() {
+    let mut fixture = Fixture::new();
+    let store = tempfile::tempdir().expect("store");
+    let workspace = fixture.load().expect("cacheable");
+    let lib = workspace.base.join("pkg/lib");
+    let other = format!("/private{}/elsewhere.dart", workspace.base.display());
+    let map = vec![CachedFile {
+        path: lib.join("a.dart").display().to_string().into(),
+        rows: vec![row(&lib.join("a.dart"), &format!("see {other}"), None)],
+        served: true,
+    }];
+    super::persist(store.path(), &workspace, b"mode", map.clone()).expect("persist");
+    let Probe::Hit(hit) = super::probe(store.path(), &workspace, b"mode") else {
+        panic!("a full hit");
+    };
+    let served: Vec<CachedFile> = hit
+        .into_iter()
+        .filter(|file| !file.rows.is_empty())
+        .collect();
+    assert_eq!(served, map);
+}
+
+/// Persists racing on one pack keep every entry.
+#[test]
+fn concurrent_persists_lose_no_entry() {
+    let store = tempfile::tempdir().expect("store");
+    // Four trees' entries fit the pack's cap.
+    let workspaces: Vec<(Fixture, Workspace)> = (0..4)
+        .map(|at| {
+            let mut fixture = Fixture::new();
+            fixture.write("pkg/lib/c.dart", &format!("int c() {{ return {at}; }}\n"));
+            let workspace = fixture.load().expect("cacheable");
+            (fixture, workspace)
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for (_, workspace) in &workspaces {
+            scope.spawn(|| {
+                super::persist(store.path(), workspace, b"mode", Vec::new()).expect("persist")
+            });
+        }
+    });
+    for (_, workspace) in &workspaces {
+        assert!(
+            matches!(
+                super::probe(store.path(), workspace, b"mode"),
+                Probe::Hit(_)
+            ),
+            "every tree's entries"
+        );
+    }
 }

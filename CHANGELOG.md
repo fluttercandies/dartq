@@ -189,6 +189,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin diagnostics the library's last analysis gave it. Upstream's
   `PluginServer` sends nothing for a part no library includes, so the
   old rows stayed; `dart analyze` reports none for it.
+- analyze (official, resident): an in-place edit outside the walked
+  tree — a hosted or git package in the pub cache, a package of the SDK
+  installation, the SDK's own libraries — no longer leaves daemon-less
+  starts answering the old diagnostics from the library cache or an
+  answered-turn record. The analyzer reads these files by content, and
+  no package config change announces such an edit. Every daemon-less
+  start now stats each Dart and analyzer-input file under the
+  `package:` directory of every package the package configs name
+  outside the walk, and under the SDK's `lib/`: 13.6k files, about
+  40 ms more per daemon-less start on a 22k-library Flutter workspace
+  (0.17 s to 0.20-0.23 s with the event history). The library keys fold
+  the content of those files, read again only when a file's stat
+  changed, and the record's stamp set holds their stats. A live daemon
+  re-stats them beside every freshness check and restarts its server
+  when they moved. An import that reaches the pub cache or the SDK
+  installation outside those directories makes the tree uncacheable.
+- analyze (library cache): an edit made and undone while the server
+  analyzed — the bytes, the size and the mtime put back — no longer lets
+  the entries of that analysis be written when the event history is
+  off. The second load is now held to every file's ctime too, as the
+  event-history replay already was, and the out-of-tree config checks
+  compare ctimes as well.
+- analyze (library cache): a row naming a path that holds the
+  repository root's spelling inside a longer path (`/private/tmp/w`
+  under the root `/tmp/w`) no longer makes the entries unsaveable or
+  respells that path under another worktree. The root is replaced only
+  where a path starts, and the entries are refused only when a row names
+  the root itself.
+- analyze (library cache): concurrent saves of one pack (two daemons,
+  worktrees of one repository) no longer drop each other's entries. The
+  read, merge and write run under a lock on the packs directory.
 
 ## [0.1.32] - 2026-12-05
 
