@@ -542,15 +542,7 @@ const ENV: &str = "DARTQ_LIBRARY_CACHE";
 /// `analyzer.official.library_cache` (project over global), default on.
 pub(crate) fn enabled(roots: &[PathBuf]) -> bool {
     let env = std::env::var(ENV).ok();
-    let global = std::env::home_dir()
-        .map(|home| home.join(".dartq").join("dartq.yaml"))
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    let project = roots.first().and_then(|root| {
-        root.ancestors()
-            .map(|dir| dir.join("dartq.yaml"))
-            .find(|candidate| candidate.is_file())
-            .and_then(|path| std::fs::read_to_string(path).ok())
-    });
+    let (global, project) = crate::official_yaml::tier_texts(roots);
     enabled_with(env.as_deref(), global.as_deref(), project.as_deref())
 }
 
@@ -560,15 +552,8 @@ fn enabled_with(env: Option<&str>, global: Option<&str>, project: Option<&str>) 
         Some("1") => return true,
         _ => {}
     }
-    let yaml = |text: Option<&str>| {
-        let value: serde_yaml::Value = serde_yaml::from_str(text?).ok()?;
-        value
-            .get("analyzer")?
-            .get("official")?
-            .get("library_cache")?
-            .as_bool()
-    };
-    yaml(project).or_else(|| yaml(global)).unwrap_or(true)
+    crate::official_yaml::official_bool(global, project, crate::official_yaml::LIBRARY_CACHE)
+        .unwrap_or(true)
 }
 
 #[cfg(test)]

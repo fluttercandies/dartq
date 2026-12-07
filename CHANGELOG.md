@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `analyzer.official.library_cache`, `answer_records` and
+  `plugin_sidecar` in `dartq.yaml` no longer make the CLI reject the whole
+  file (`dartq.yaml unreadable (... unknown field ...)`, every other
+  setting ignored). The strict `analyzer.official` schema now declares the
+  keys the analyzer host reads directly, and the host's key names live in
+  one place that a schema test pins. Misspelled keys still fail loudly.
+
 ## [0.1.34] - 2026-12-07
 
 ### Changed

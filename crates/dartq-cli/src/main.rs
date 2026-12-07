@@ -7520,6 +7520,25 @@ mod tests {
         );
     }
 
+    /// The daemon-read switches (`library_cache`, `answer_records`,
+    /// `plugin_sidecar`) no longer void the file: the CLI's config loads
+    /// with its other settings intact, and the host reads the explicit
+    /// values from the same file.
+    #[test]
+    fn daemon_read_official_switches_do_not_void_the_config() {
+        use dartq_analyzer_host::official_yaml::{self as keys, official_bool};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "version: 1\nanalyzer:\n  official:\n    library_cache: false\n    answer_records: false\n    plugin_sidecar: false\n    memory_budget_gb: 7\n";
+        fs::write(dir.path().join("dartq.yaml"), text).expect("dartq.yaml");
+        let config = dartq_commands::config::discover(dir.path());
+        assert!(config.is_ok(), "the config must parse: {config:?}");
+        let settings = official_settings(&config);
+        assert_eq!(settings.memory_budget_bytes, 7 << 30);
+        for key in keys::BOOL_KEYS {
+            assert_eq!(official_bool(None, Some(text), key), Some(false), "{key}");
+        }
+    }
+
     /// The `--cache-size-limit` grammar rides the engine's
     /// `parse_size_limit` through the clap value parser: suffixed and bare
     /// sizes parse to bytes; a typo is a clap usage error carrying the

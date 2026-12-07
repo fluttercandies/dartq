@@ -116,6 +116,7 @@ mod disk;
 pub mod face;
 #[cfg(unix)]
 pub mod libcache;
+pub mod official_yaml;
 mod pinned;
 pub mod report;
 pub mod server;

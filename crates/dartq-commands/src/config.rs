@@ -210,6 +210,14 @@ pub struct OfficialConfig {
     pub resident: Option<bool>,
     /// Minutes an unused resident server stays up (default 15).
     pub idle_minutes: Option<u64>,
+    /// Per-library result cache switch (default on). Read daemon-side
+    /// straight from the yaml (`dartq_analyzer_host::official_yaml`); the
+    /// key is declared here so the strict schema accepts it.
+    pub library_cache: Option<bool>,
+    /// Answered-turn record switch (default on); read daemon-side.
+    pub answer_records: Option<bool>,
+    /// Plugin sidecar switch (default on); read daemon-side.
+    pub plugin_sidecar: Option<bool>,
 }
 
 /// [`OfficialConfig`] with its defaults filled in.
@@ -1413,6 +1421,7 @@ mod tests {
 
         for bad in [
             "version: 1\nanalyzer:\n  engine: rust\n",
+            "version: 1\nanalyzer:\n  official:\n    library_cachee: false\n",
             "version: 1\nanalyzer:\n  official:\n    residnet: true\n",
         ] {
             write_config(project.path(), bad);
@@ -1422,6 +1431,39 @@ mod tests {
                     Err(ConfigError::Invalid(_))
                 ),
                 "{bad:?} is a structured error"
+            );
+        }
+    }
+
+    /// Every switch the analyzer host reads straight from the yaml parses
+    /// under the strict schema (a rejected key voids the whole file), as
+    /// a bool and only a bool.
+    #[test]
+    fn host_read_official_switches_are_in_the_schema() {
+        let (home, project) = tiered(None);
+        for key in dartq_analyzer_host::official_yaml::BOOL_KEYS {
+            for value in ["true", "false"] {
+                write_config(
+                    project.path(),
+                    &format!(
+                        "version: 1\nanalyzer:\n  official:\n    {key}: {value}\n    resident: false\n"
+                    ),
+                );
+                let config = discover_with(project.path(), Some(home.path()))
+                    .unwrap_or_else(|error| panic!("{key}: {error}"))
+                    .expect("config");
+                assert!(!config.official().resident, "{key} keeps its siblings");
+            }
+            write_config(
+                project.path(),
+                &format!("version: 1\nanalyzer:\n  official:\n    {key}: 3\n"),
+            );
+            assert!(
+                matches!(
+                    discover_with(project.path(), Some(home.path())),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{key} is a bool"
             );
         }
     }

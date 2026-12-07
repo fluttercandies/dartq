@@ -3249,21 +3249,7 @@ const RECORDS_ENV: &str = "DARTQ_ANSWER_RECORD";
 /// — the posture of every knob here.
 fn records_enabled(roots: &[PathBuf]) -> bool {
     let env = std::env::var(RECORDS_ENV).ok();
-    let global = std::env::home_dir()
-        .map(|home| home.join(".dartq").join("dartq.yaml"))
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    // The project tier: the nearest dartq.yaml up from the founding
-    // root — the same nearest-up-the-chain rule the CLI's discovery
-    // walks from the invocation's cwd. The daemon's cwd is wherever its
-    // client spawned it, so the founding root is this side's own truth;
-    // for the one boolean this reads, the tree's own governing file is
-    // the right universe either way.
-    let project = roots.first().and_then(|root| {
-        root.ancestors()
-            .map(|dir| dir.join("dartq.yaml"))
-            .find(|candidate| candidate.is_file())
-            .and_then(|path| std::fs::read_to_string(path).ok())
-    });
+    let (global, project) = crate::official_yaml::tier_texts(roots);
     records_enabled_with(env.as_deref(), global.as_deref(), project.as_deref())
 }
 
@@ -3275,28 +3261,8 @@ fn records_enabled_with(env: Option<&str>, global: Option<&str>, project: Option
         Some("1") => return true,
         _ => {}
     }
-    let yaml = |text: Option<&str>| {
-        text.and_then(|text| {
-            #[derive(Deserialize, Default)]
-            struct File {
-                analyzer: Option<Analyzer>,
-            }
-            #[derive(Deserialize, Default)]
-            struct Analyzer {
-                official: Option<Official>,
-            }
-            #[derive(Deserialize, Default)]
-            struct Official {
-                answer_records: Option<bool>,
-            }
-            serde_yaml::from_str::<File>(text)
-                .ok()?
-                .analyzer?
-                .official?
-                .answer_records
-        })
-    };
-    yaml(project).or_else(|| yaml(global)).unwrap_or(true)
+    crate::official_yaml::official_bool(global, project, crate::official_yaml::ANSWER_RECORDS)
+        .unwrap_or(true)
 }
 
 #[cfg(test)]

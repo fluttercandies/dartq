@@ -707,15 +707,7 @@ fn tag(key: Option<&str>) -> Vec<u8> {
 /// over `analyzer.official.plugin_sidecar` in the project's dartq.yaml,
 /// then the global one, default on.
 pub(crate) fn allowed(spec: &crate::Spec) -> Result<(), String> {
-    let global = std::env::home_dir()
-        .map(|home| home.join(".dartq").join("dartq.yaml"))
-        .and_then(|path| std::fs::read_to_string(path).ok());
-    let project = spec.roots.first().and_then(|root| {
-        root.ancestors()
-            .map(|dir| dir.join("dartq.yaml"))
-            .find(|candidate| candidate.is_file())
-            .and_then(|path| std::fs::read_to_string(path).ok())
-    });
+    let (global, project) = crate::official_yaml::tier_texts(&spec.roots);
     allowed_with(spec.plugin_sidecar, global.as_deref(), project.as_deref())
 }
 
@@ -727,26 +719,8 @@ fn allowed_with(
     if let Some(on) = env {
         return if on { Ok(()) } else { Err(format!("{ENV}=0")) };
     }
-    let yaml = |text: Option<&str>| {
-        #[derive(Deserialize)]
-        struct File {
-            analyzer: Option<Analyzer>,
-        }
-        #[derive(Deserialize)]
-        struct Analyzer {
-            official: Option<Official>,
-        }
-        #[derive(Deserialize)]
-        struct Official {
-            plugin_sidecar: Option<bool>,
-        }
-        serde_yaml::from_str::<File>(text?)
-            .ok()?
-            .analyzer?
-            .official?
-            .plugin_sidecar
-    };
-    match yaml(project).or_else(|| yaml(global)) {
+    match crate::official_yaml::official_bool(global, project, crate::official_yaml::PLUGIN_SIDECAR)
+    {
         Some(false) => Err("analyzer.official.plugin_sidecar: false".into()),
         _ => Ok(()),
     }
