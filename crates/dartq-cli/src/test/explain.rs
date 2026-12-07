@@ -17,7 +17,7 @@ use rustc_hash::FxHashMap;
 
 use dartq_test::{Refusal, RefusalDetail};
 
-use super::{discover, display_path, file_config, flutter_pin, flutter_route, parse};
+use super::{dart_bin, discover, display_path, file_config, flutter_bin, flutter_route, parse};
 use crate::exit;
 
 /// How many witnesses the summary ranks.
@@ -97,12 +97,7 @@ fn explain(args: &[String], format: Format) -> Result<(), (u8, String)> {
     };
     let suites = discover(&root, &selections, config.filename.as_deref())
         .ok_or_else(|| usage("no test suites discovered".to_owned()))?;
-    let bin = if flutter {
-        dartq_test::host::find_flutter(flutter_pin().as_deref())
-    } else {
-        dartq_test::host::find_dart(None)
-    }
-    .ok_or_else(|| {
+    let bin = if flutter { flutter_bin() } else { dart_bin() }.ok_or_else(|| {
         usage(format!(
             "no {} on PATH",
             if flutter { "flutter" } else { "dart" }

@@ -64,8 +64,9 @@ source legs/13-orphans.sh
 source legs/14-gate.sh
 source legs/15-tree-history.sh
 source legs/16-pinned-inputs.sh
+source legs/17-test-faces.sh
 
-ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16"
+ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17"
 for leg in ${*:-$ALL_LEGS}; do
   case $leg in
     01) legs_01_run ;;
@@ -84,6 +85,7 @@ for leg in ${*:-$ALL_LEGS}; do
     14) legs_14_run ;;
     15) legs_15_run ;;
     16) legs_16_run ;;
+    17) legs_17_run ;;
     *)
       echo "e2e: unknown leg '$leg' (expected one of: $ALL_LEGS)" >&2
       exit 2

@@ -16,6 +16,9 @@
 #          run must REPLAY the cold run from the result cache, and its
 #          rows must still match the oracle's
 #   fail   one red suite — rows and the nonzero exit code must match
+#   faces  the green suite through `dartq flutter test`, `dartq fvm
+#          flutter|dart test` and the `flutter`/`dart` PATH shims — each
+#          must replay the cold run, rows and code as the oracle's
 #   all    the whole test/ directory (several suites share one grouped
 #          program / one compiled chunk) — cold and warm, rows and code
 #
@@ -217,6 +220,42 @@ if [ -z "$count" ] || [ "$count" -lt 1 ]; then
   echo "test-face-parity: FAIL pass-warm — the warm run replayed no suite (--stats: $(tail -n1 "$out/pass-warm.err"))" >&2
   FAILS+=("pass-warm(replay)")
 fi
+
+# -- leg: faces (the forwarding faces' `test` lines, warm) ------------------
+#
+# `dartq flutter test`, `dartq fvm flutter|dart test` and the PATH shims
+# (`flutter test` / `dart test` through a link named after the tool) are
+# the same engine as `dartq test`: each must replay the green suite the
+# cold leg stored, with the oracle's rows and exit code.
+
+shims="$(mktemp -d "${TMPDIR:-/tmp}/dartq-testface-shim.XXXXXX")" || exit 2
+ln -s "$DARTQ" "$shims/$mode" || exit 2
+if [ "$mode" = dart ]; then
+  FACES=(
+    "fvm-dart:$DARTQ fvm dart test -r json --stats"
+    "dart-shim:$shims/dart test -r json --stats"
+  )
+else
+  FACES=(
+    "flutter:$DARTQ flutter test --machine --stats"
+    "fvm-flutter:$DARTQ fvm flutter test --machine --stats"
+    "flutter-shim:$shims/flutter test --machine --stats"
+  )
+fi
+for face in "${FACES[@]}"; do
+  name="${face%%:*}"
+  read -r -a line <<<"${face#*:}"
+  run_leg "face-$name" "${line[@]}" "$PASS_SUITE"
+  leg_rows "face-$name" "$out/pass-oracle.out" "$out/face-$name.out"
+  face_rc="$(rc_of "$out/face-$name.rc")"
+  [ "$face_rc" = 0 ] || rc_fail "face-$name" "dartq=$face_rc (a green leg must be 0)"
+  count="$(replayed "$out/face-$name.err")"
+  if [ -z "$count" ] || [ "$count" -lt 1 ]; then
+    echo "test-face-parity: FAIL face-$name — the face replayed no suite (--stats: $(tail -n1 "$out/face-$name.err"))" >&2
+    FAILS+=("face-$name(replay)")
+  fi
+done
+rm -rf "$shims"
 
 # -- leg: fail (red suite) -------------------------------------------------
 

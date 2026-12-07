@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `test` through every forwarding face now runs the `dartq test` engine
+  (result replay, grouped runs, the job gate): `dartq flutter test`,
+  `dartq fvm flutter test` and the `flutter` PATH shim run as `dartq test
+  --flutter`, `dartq fvm dart test` and the `dart` PATH shim as `dartq
+  test`. Arguments pass verbatim; output, reporters and exit codes are the
+  stock runner's. The engine runs the flutter/dart the face resolves, so
+  `dartq fvm …` stays on the fvm chain and the `build_cache.flutter` pin
+  and `DARTQ_FLUTTER`/`DARTQ_DART` keep their precedence. Lines the engine
+  cannot reproduce (devices, `integration_test` suites, coverage, non-VM
+  platforms, `--help`, unknown options) take the face's previous route —
+  the build cache for the flutter faces — after one `dartq: delegating to
+  … — <reason>` line on stderr.
+
 ### Fixed
 
 - `analyzer.official.library_cache`, `answer_records` and

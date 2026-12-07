@@ -400,6 +400,19 @@ restricted to the fvm chain (`.fvmrc` → the fvm default → `PATH` as the
 last resort), with `dartq fvm dart analyze` routing into dartq's analyze
 face like the `dart` shim does.
 
+Every face's `test` line is `dartq test`: `dartq flutter test …`, `dartq
+fvm flutter test …` and the `flutter` shim's `flutter test …` run as
+`dartq test --flutter …`, and `dartq fvm dart test …` and the `dart`
+shim's `dart test …` run as `dartq test …` — result replay, grouped runs
+and the job gate included, arguments verbatim, the stock runner's output
+and exit code. The engine runs the flutter/dart binary the face itself
+resolves (`dartq fvm …` the fvm chain; the `build_cache.flutter` pin and
+`DARTQ_FLUTTER`/`DARTQ_DART` keep their precedence). A line the engine
+cannot reproduce (devices, `integration_test` suites, coverage, non-VM
+platforms, `--help`, unknown options, …) runs through the face's previous
+route — the build cache for the flutter faces, the stock dart otherwise —
+after one `dartq: delegating to … — <reason>` line on stderr.
+
 Caps live in `dartq.yaml`: `cache.size_limit_gib` bounds both analysis
 stores (snapshots and content store; each defaults to 10 GiB), and
 `build_cache.budget_gb` bounds the build cache (default 16 GiB). The

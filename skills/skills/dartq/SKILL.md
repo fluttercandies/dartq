@@ -43,7 +43,7 @@ resident engine per worktree serves CLI, events, and MCP clients alike.
 | `impact` | What a change to one file would affect |
 | `rename` | Edit-set rename: the declaration's name token plus the reference rows the index resolves; dry run or `--write` |
 | `fix` | Emit or apply anchored fix patches; `--role` picks the candidate kind an apply writes |
-| `test` | `dart test` / `flutter test` with a result cache and `--impacted` |
+| `test` | `dart test` / `flutter test` with a result cache and `--impacted`; `dartq flutter test`, `dartq fvm flutter test`, `dartq fvm dart test` and the PATH shims run the same engine |
 | `session` | Manage the resident engine: start / status / stop |
 | `events` | Newest-first session log or cold-analysis progress |
 | `debug` | Drive debug sessions: launch/attach, breakpoints, stepping, snapshots, evaluation, hot reload/restart |

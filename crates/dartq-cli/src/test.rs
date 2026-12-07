@@ -688,9 +688,10 @@ fn delegate_with(args: &[String], flutter: bool, reason: &str) -> u8 {
 
 /// A delegation the invocation itself asked for (`--help`, coverage, a
 /// platform only the runner hosts): the line prints only when `--stats`
-/// asked where suites ran.
+/// asked where suites ran, or when a forwarding face entered the engine —
+/// a `flutter test` line the engine hands back says why.
 fn delegate_requested(args: &[String], flutter: bool, stats: bool, reason: &str) -> u8 {
-    if stats {
+    if stats || FACE.get().is_some() {
         eprintln!("{}", delegation_line(flutter, reason));
     }
     delegate(args, flutter)
@@ -733,14 +734,64 @@ fn flutter_pin() -> Option<PathBuf> {
     .clone()
 }
 
+/// A forwarding face's `test` line entering the engine: the toolchain the
+/// face itself resolved, so the run uses the SDK the face would have run,
+/// and the face's own route for a `flutter test` line the engine hands
+/// back. The faces are `dartq flutter test`, `dartq fvm flutter|dart
+/// test` and the `flutter`/`dart` PATH shims.
+pub(crate) struct Face {
+    /// The flutter binary; `None` keeps the engine's own lookup.
+    pub(crate) flutter: Option<PathBuf>,
+    /// The dart binary; `None` keeps the engine's own lookup.
+    pub(crate) dart: Option<PathBuf>,
+    /// Runs a delegated `flutter test` line (argv after the program name)
+    /// the way the face runs it, returning its exit code; `None` spawns
+    /// [`Face::flutter`] directly.
+    pub(crate) flutter_fallback: Option<fn(&[OsString]) -> i32>,
+}
+
+/// The face this process entered through, set once before the run.
+static FACE: OnceLock<Face> = OnceLock::new();
+
+/// `dartq test` for a forwarding face: `args` is the line as `dartq test`
+/// takes it (`--flutter` first for a flutter face).
+pub(crate) fn run_face(args: Vec<String>, face: Face) -> u8 {
+    let _ = FACE.set(face);
+    run_entry(&TestArgs { args })
+}
+
+/// The flutter binary this run spawns: the face's, else the
+/// `build_cache.flutter` pin and the shared chain.
+fn flutter_bin() -> Option<PathBuf> {
+    match FACE.get().and_then(|face| face.flutter.clone()) {
+        Some(flutter) => Some(flutter),
+        None => dartq_test::host::find_flutter(flutter_pin().as_deref()),
+    }
+}
+
+/// The dart binary this run spawns: the face's, else the shared chain.
+fn dart_bin() -> Option<PathBuf> {
+    match FACE.get().and_then(|face| face.dart.clone()) {
+        Some(dart) => Some(dart),
+        None => dartq_test::host::find_dart(None),
+    }
+}
+
 /// Run plain `dart test` (or `flutter test`) with `args` and the terminal
-/// attached, returning its exit status.
+/// attached, returning its exit status. A face's flutter fallback takes a
+/// flutter line instead.
 fn delegate(args: &[String], flutter: bool) -> u8 {
+    if flutter && let Some(fallback) = FACE.get().and_then(|face| face.flutter_fallback) {
+        let line: Vec<OsString> = std::iter::once("test".to_owned())
+            .chain(runner_args(args))
+            .map(OsString::from)
+            .collect();
+        return u8::try_from(fallback(&line)).unwrap_or(1);
+    }
     let bin = if flutter {
-        dartq_test::host::find_flutter(flutter_pin().as_deref())
-            .unwrap_or_else(|| PathBuf::from("flutter"))
+        flutter_bin().unwrap_or_else(|| PathBuf::from("flutter"))
     } else {
-        dartq_test::host::find_dart(None).unwrap_or_else(|| PathBuf::from("dart"))
+        dart_bin().unwrap_or_else(|| PathBuf::from("dart"))
     };
     let mut command = std::process::Command::new(&bin);
     command.arg("test").args(runner_args(args));
@@ -1462,7 +1513,7 @@ fn run(args: &[String]) -> u8 {
         || root
             .join(spell(&selections[0]).unwrap_or_default())
             .is_dir();
-    let dart = dartq_test::host::find_dart(None);
+    let dart = dart_bin();
     // Once `--impacted` bounds the run, a delegation hands the runner the
     // suites the changes reach, not the typed selection.
     let mut line = Cow::Borrowed(args);

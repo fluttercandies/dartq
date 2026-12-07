@@ -10,6 +10,19 @@ where each suite actually runs; when it cannot reproduce a run exactly, it
 delegates to the stock runner with the terminal attached — the verdict is
 never invented.
 
+The forwarding faces' `test` lines are the same engine: `dartq flutter
+test …`, `dartq fvm flutter test …` and the `flutter` PATH shim's `flutter
+test …` run as `dartq test --flutter …`; `dartq fvm dart test …` and the
+`dart` PATH shim's `dart test …` run as `dartq test …`. Each runs the
+flutter/dart its face resolves (`dartq fvm …` the fvm chain, a
+`build_cache.flutter` pin and `DARTQ_FLUTTER`/`DARTQ_DART` as before), so
+an agent may keep whichever spelling the project already uses. A line the
+engine hands back goes to the face's own route (the flutter faces' build
+cache, the stock dart) with one `dartq: delegating to … — <reason>` line
+on stderr. Only a line whose first argument is `test` enters the engine;
+`flutter --no-color test` and other lines with a global option first
+stay with the face.
+
 ## The Three dartq Extras
 
 ```bash

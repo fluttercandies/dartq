@@ -267,10 +267,10 @@ pub fn run_flutter_fvm(argv: &[OsString]) -> i32 {
     forward_flutter(argv, true, FlutterResolve::Fvm)
 }
 
-/// Which binary lookup [`forward_flutter`] runs when the config names no
+/// Which binary lookup a flutter face runs when the config names no
 /// flutter: the shared chain (`PATH`-bearing) or the fvm-only chain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FlutterResolve {
+pub enum FlutterResolve {
     /// [`dartq_toolchain::find_flutter`]: env override, `.fvmrc`, then
     /// `PATH`.
     Shared,
@@ -294,22 +294,7 @@ fn forward_flutter(argv: &[OsString], explicit: bool, resolve: FlutterResolve) -
             None
         }
     };
-    let override_bin = config
-        .as_ref()
-        .and_then(|config| config.flutter_bin.as_deref());
-    let found = match resolve {
-        FlutterResolve::Shared => discover_flutter(override_bin),
-        // The pin is the face's own explicit step, ahead of the fvm
-        // chain — `find_tool_fvm` runs only when no pin answers; the
-        // canonicalize matches `discover_flutter`'s contract.
-        FlutterResolve::Fvm => override_bin
-            .and_then(|pin| discover_flutter(Some(pin)))
-            .or_else(|| {
-                dartq_toolchain::find_flutter_fvm()
-                    .map(|found| fs::canonicalize(&found).unwrap_or(found))
-            }),
-    };
-    let Some(flutter) = found else {
+    let Some(flutter) = resolve_flutter(config.as_ref(), resolve) else {
         let hint = if explicit {
             " — install Flutter, or point build_cache's `flutter` key or \
              DARTQ_FLUTTER at its binary"
@@ -332,6 +317,33 @@ fn forward_flutter(argv: &[OsString], explicit: bool, resolve: FlutterResolve) -
     run_shim(argv, &cwd, &config, &mut runner)
         .exit_code
         .unwrap_or(127)
+}
+
+/// The flutter binary a flutter face spawns for `resolve`, exactly as
+/// [`forward_flutter`] resolves it: the governing config's
+/// `build_cache.flutter` pin (none when the config is disabled or
+/// malformed — the face's own note reports a malformed one), then the
+/// face's chain. The `dartq test` engine runs a face's `test` line on
+/// this binary, so the line runs the SDK the face itself would run.
+#[must_use]
+pub fn face_flutter(resolve: FlutterResolve) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_flutter(discover_shim_config(&cwd).ok().flatten().as_ref(), resolve)
+}
+
+/// The pin of `config`, then the chain `resolve` names.
+fn resolve_flutter(config: Option<&ShimConfig>, resolve: FlutterResolve) -> Option<PathBuf> {
+    let pin = config.and_then(|config| config.flutter_bin.as_deref());
+    match resolve {
+        FlutterResolve::Shared => discover_flutter(pin),
+        // The pin is the face's own explicit step, ahead of the fvm
+        // chain — `find_tool_fvm` runs only when no pin answers; the
+        // canonicalize matches `discover_flutter`'s contract.
+        FlutterResolve::Fvm => pin.and_then(|pin| discover_flutter(Some(pin))).or_else(|| {
+            dartq_toolchain::find_flutter_fvm()
+                .map(|found| fs::canonicalize(&found).unwrap_or(found))
+        }),
+    }
 }
 
 /// The version-line attribution for the explicit face: the stderr note

@@ -168,6 +168,9 @@ use clap::{Args, Parser as _, Subcommand, ValueEnum};
 
 use dartq_commands::analyze::Target;
 use dartq_commands::analyze::official::{self, OfficialRun};
+use dartq_commands::bcache::{
+    FlutterResolve, run_flutter_explicit, run_flutter_fvm, run_flutter_shim,
+};
 use dartq_commands::config::{
     ConfigError, ContextConfig, ContextTarget, DartqConfig, load as load_dartq_config,
     resolve_locator,
@@ -308,7 +311,7 @@ fn main() -> ExitCode {
     // copy).
     if dartq_commands::bcache::is_shim_invocation(argv0.as_deref()) {
         let raw: Vec<std::ffi::OsString> = raw_args.collect();
-        let code = dartq_commands::bcache::run_flutter_shim(&raw);
+        let code = flutter_face(&raw, FlutterResolve::Shared, run_flutter_shim);
         return ExitCode::from(u8::try_from(code).unwrap_or(exit::INTERNAL_ERROR));
     }
     // The explicit flutter forwarder: `dartq flutter <args…>` takes every
@@ -319,7 +322,7 @@ fn main() -> ExitCode {
     // flutter's to answer.
     let raw: Vec<std::ffi::OsString> = raw_args.collect();
     if let Some(argv) = flutter_face_argv(&raw) {
-        let code = dartq_commands::bcache::run_flutter_explicit(argv);
+        let code = flutter_face(argv, FlutterResolve::Shared, run_flutter_explicit);
         return ExitCode::from(u8::try_from(code).unwrap_or(exit::INTERNAL_ERROR));
     }
     // The explicit fvm face: `dartq fvm flutter <args…>` and `dartq fvm
@@ -331,7 +334,7 @@ fn main() -> ExitCode {
     // unknown verb are the usage tier.
     if let Some(face) = fvm_face(&raw) {
         let code = match face {
-            FvmFace::Flutter(args) => dartq_commands::bcache::run_flutter_fvm(args),
+            FvmFace::Flutter(args) => flutter_face(args, FlutterResolve::Fvm, run_flutter_fvm),
             FvmFace::Dart(args) => fvm_dart_face(args),
             FvmFace::Usage => {
                 eprintln!("error: `dartq fvm` needs a tool: flutter | dart");
@@ -393,11 +396,51 @@ fn fvm_face(argv: &[std::ffi::OsString]) -> Option<FvmFace<'_>> {
     })
 }
 
+/// The arguments of a `test` line (`test` first), when every one is
+/// UTF-8 — the `dartq test` engine's own argument type. Anything else
+/// stays with the face.
+fn test_line(argv: &[std::ffi::OsString]) -> Option<Vec<String>> {
+    let (verb, args) = argv.split_first()?;
+    if verb != std::ffi::OsStr::new("test") {
+        return None;
+    }
+    args.iter()
+        .map(|arg| arg.to_str().map(str::to_owned))
+        .collect()
+}
+
+/// A flutter face (`dartq flutter`, `dartq fvm flutter`, the `flutter`
+/// PATH shim): `test …` is `dartq test --flutter …` on the binary the face
+/// resolves, with `face` running every line the engine hands back (the
+/// build cache, as before); every other line is `face`'s.
+fn flutter_face(
+    argv: &[std::ffi::OsString],
+    resolve: FlutterResolve,
+    face: fn(&[std::ffi::OsString]) -> i32,
+) -> i32 {
+    if let Some(args) = test_line(argv)
+        && let Some(flutter) = dartq_commands::bcache::face_flutter(resolve)
+    {
+        let line = std::iter::once("--flutter".to_owned())
+            .chain(args)
+            .collect();
+        let face = test::Face {
+            flutter: Some(flutter),
+            dart: None,
+            flutter_fallback: Some(face),
+        };
+        return i32::from(test::run_face(line, face));
+    }
+    face(argv)
+}
+
 /// `dartq fvm dart <args…>`: `analyze` is dartq's analyze command verbatim
 /// (the argv after the `dart` token IS the subcommand line — the same
 /// contract the `dart` PATH shim ships), so it inherits the job gate and
-/// the analyzer RSS budget; every other dart invocation execs the
-/// fvm-resolved `dart`, argv untouched.
+/// the analyzer RSS budget; `test` is `dartq test` on the fvm-resolved
+/// dart (and flutter, for a package the run routes to `flutter test`);
+/// every other dart invocation execs the fvm-resolved `dart`, argv
+/// untouched.
 fn fvm_dart_face(args: &[std::ffi::OsString]) -> i32 {
     let is_analyze = args
         .first()
@@ -413,6 +456,14 @@ fn fvm_dart_face(args: &[std::ffi::OsString]) -> i32 {
         eprintln!("dartq: no dart executable found — install the Dart SDK or an fvm version");
         return 127;
     };
+    if let Some(line) = test_line(args) {
+        let face = test::Face {
+            flutter: dartq_commands::bcache::face_flutter(FlutterResolve::Fvm),
+            dart: Some(dart),
+            flutter_fallback: None,
+        };
+        return i32::from(test::run_face(line, face));
+    }
     dartq_toolchain::shim::dart_passthrough_resolved(&dart, args)
 }
 
@@ -421,7 +472,7 @@ fn fvm_dart_face(args: &[std::ffi::OsString]) -> i32 {
 /// `analyze` plus its flags and targets), so it re-enters the normal CLI
 /// parse and inherits the job gate and the analyzer RSS budget. Every
 /// other dart invocation passes through to the real SDK dart, argv
-/// untouched.
+/// untouched, except `dart test …`, which is `dartq test …`.
 fn dart_shim(raw: &[std::ffi::OsString]) -> i32 {
     let is_analyze = raw
         .first()
@@ -432,6 +483,18 @@ fn dart_shim(raw: &[std::ffi::OsString]) -> i32 {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         return i32::from(run(&args));
+    }
+    // `dart test …` is `dartq test …` on the dart the passthrough would
+    // exec (the same shared lookup, skipping this shim).
+    if let Some(line) = test_line(raw)
+        && let Some(dart) = dartq_toolchain::find_dart(None)
+    {
+        let face = test::Face {
+            flutter: None,
+            dart: Some(dart),
+            flutter_fallback: None,
+        };
+        return i32::from(test::run_face(line, face));
     }
     dartq_toolchain::shim::dart_passthrough(raw)
 }
@@ -7093,6 +7156,38 @@ mod tests {
         assert!(fvm_face(&argv(&["analyze"])).is_none());
         assert!(fvm_face(&argv(&["fvmfoo"])).is_none());
         assert!(fvm_face(&[]).is_none());
+    }
+
+    /// A face's `test` line enters the engine with its arguments verbatim;
+    /// any other verb, `test` behind a global option, and a non-UTF-8
+    /// argument stay with the face.
+    #[test]
+    fn test_line_selects_test_lines_verbatim() {
+        let argv = |args: &[&str]| -> Vec<std::ffi::OsString> {
+            args.iter().map(std::ffi::OsString::from).collect()
+        };
+        assert_eq!(
+            test_line(&argv(&["test", "-r", "compact", "--", "test/a_test.dart"])),
+            Some(vec![
+                "-r".to_owned(),
+                "compact".to_owned(),
+                "--".to_owned(),
+                "test/a_test.dart".to_owned()
+            ])
+        );
+        assert_eq!(test_line(&argv(&["test"])), Some(Vec::new()));
+        assert_eq!(test_line(&argv(&["build", "test"])), None);
+        assert_eq!(test_line(&argv(&["--no-color", "test"])), None);
+        assert_eq!(test_line(&[]), None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let raw = vec![
+                std::ffi::OsString::from("test"),
+                std::ffi::OsString::from_vec(vec![0xff]),
+            ];
+            assert_eq!(test_line(&raw), None);
+        }
     }
 
     /// The routing enum's name, for the panic text — keeps the test's

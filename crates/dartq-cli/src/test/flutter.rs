@@ -57,7 +57,7 @@ use dartq_test::{ExecConfig, Settled, SuiteBlock};
 
 use super::{
     Invocation, NO_TESTS, Outputs, Sink, SuiteVerdict, Tally, complete, delegate_requested,
-    delegate_with, flutter_pin, idle_timeout, impact_sdk, record_impacted_inputs,
+    delegate_with, flutter_bin, idle_timeout, impact_sdk, record_impacted_inputs,
     stats_verbose_text, tally, terminal_width, with_selection,
 };
 use crate::exit;
@@ -80,7 +80,7 @@ pub(super) fn run(args: &[String], inv: Invocation) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    let Some(flutter) = dartq_test::host::find_flutter(flutter_pin().as_deref()) else {
+    let Some(flutter) = flutter_bin() else {
         return delegate_with(args, true, "no flutter on PATH");
     };
     // The tool's own preconditions (and their error text) are its to
