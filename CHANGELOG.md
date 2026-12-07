@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Flutter build cache's default store budget
+  (`build_cache.budget_gb`) drops from 96 GiB to 16 GiB. On a large
+  Flutter monorepo of about 23k Dart files, one cache entry (the output
+  blob of one `flutter assemble` run) weighs roughly 100–250 MB. Entry
+  keys exclude Dart source, so the count follows the target × build mode ×
+  platform × define combinations: about 24 combinations at up to 300 MB
+  is about 7 GB. The 16 GiB default leaves room for old and new entries
+  to coexist across a Flutter SDK upgrade. A `budget_gb` set in
+  `dartq.yaml` (project or global) still takes precedence over the
+  default. Stores already above 16 GiB are trimmed on the first ingest
+  that finds them over budget.
+
 ## [0.1.33] - 2026-12-07
 
 ### Added

@@ -242,7 +242,7 @@ pub struct BuildCacheConfig {
     /// `$XDG_CACHE_HOME/dartq/cas`, falling back to
     /// `~/.cache/dartq/cas`.
     pub root: Option<PathBuf>,
-    /// The store size budget in GiB. Default 96.
+    /// The store size budget in GiB. Default 16.
     pub budget_gb: Option<u64>,
     /// Seconds after a hit during which an entry is unevictable.
     /// Default 3600.

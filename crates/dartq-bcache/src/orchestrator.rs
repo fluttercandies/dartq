@@ -289,7 +289,7 @@ pub struct ShimConfig {
     /// CAS store root (default `$XDG_CACHE_HOME/dartq/cas`, falling
     /// back to `~/.cache/dartq/cas`; assembled by the config glue).
     pub store_root: PathBuf,
-    /// Store size budget (default 96 GiB); gc runs when exceeded, or
+    /// Store size budget (default 16 GiB); gc runs when exceeded, or
     /// sooner when the store's volume runs short of its free-space reserve.
     pub budget_bytes: u64,
     /// Seconds after a hit during which an entry is unevictable.

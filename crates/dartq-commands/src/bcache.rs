@@ -28,7 +28,18 @@ use dartq_bcache::{BcacheError, CasStore, GcReport, StoreStats};
 use crate::config::{BuildCacheConfig, ConfigError};
 
 /// The default store size budget, in GiB.
-const DEFAULT_BUDGET_GB: u64 = 96;
+///
+/// Sized from measurements on a large Flutter monorepo (about 23k Dart
+/// files). One cache entry, the output blob of one `flutter assemble`
+/// run, weighs roughly 100–250 MB. Entry keys exclude Dart source, so the
+/// entry count follows the target × build mode × platform × define
+/// combinations: about 24 combinations at up to 300 MB each is about
+/// 7 GB. The budget keeps one more doubling of headroom so the old and
+/// new generations can coexist across a Flutter SDK upgrade, which lands
+/// near 14–16 GB. The former 96 GiB default took too large a share of
+/// machines with 512 GB disks. A `budget_gb` in `dartq.yaml` overrides
+/// this value.
+const DEFAULT_BUDGET_GB: u64 = 16;
 /// The default grace window, in seconds.
 const DEFAULT_GRACE_SECS: u64 = 3600;
 
@@ -45,7 +56,7 @@ const CONFIG_TEMPLATE: &str = "\
 build_cache:
   # enabled: true             # false passes flutter through uncached
   # root: ~/.cache/dartq/cas  # CAS store root (~ expands; default honors $XDG_CACHE_HOME)
-  # budget_gb: 96             # store size budget in GiB
+  # budget_gb: 16             # store size budget in GiB
   # grace_secs: 3600          # seconds a recently-hit entry is unevictable
   # flutter: /path/to/flutter # explicit flutter binary (~ expands; default: PATH)
 ";
@@ -629,6 +640,7 @@ mod tests {
             defaults.budget_bytes,
             DEFAULT_BUDGET_GB * 1024 * 1024 * 1024
         );
+        assert_eq!(defaults.budget_bytes, 17_179_869_184, "16 GiB");
         assert_eq!(defaults.grace_secs, DEFAULT_GRACE_SECS);
     }
 
