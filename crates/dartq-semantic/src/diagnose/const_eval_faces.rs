@@ -5181,7 +5181,7 @@ impl<'a> Engine<'a> {
         // (the generic close runs the same flushes right after, and both
         // are no-ops once flushed).
         self.flush_unclaimed();
-        self.flush_argument();
+        self.flush_argument(false);
         let labels: Vec<(Option<StringId>, SourceRange)> = self
             .arg_levels
             .last()

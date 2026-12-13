@@ -4194,7 +4194,7 @@ impl<'a> Engine<'a> {
     /// span (the count rows' fallback anchor).
     pub(crate) fn close_arguments(&mut self, positional: u16, close: SourceRange) {
         self.flush_unclaimed();
-        self.flush_argument();
+        self.flush_argument(false);
         let levels = self.arg_levels.pop();
         let enum_const = levels.as_ref().is_some_and(|level| level.enum_const);
         // The send-close upward inference: the argument types close with
@@ -5680,7 +5680,7 @@ impl<'a> Engine<'a> {
     /// argument owns closes at the next [`Engine::flush_argument`]).
     pub(crate) fn open_argument(&mut self, name: Option<StringId>, label: SourceRange) {
         self.flush_unclaimed();
-        self.flush_argument();
+        self.flush_argument(name.is_none());
         if let Some(level) = self.arg_levels.last_mut() {
             level.arg_open = true;
             level.pending_name = name;
@@ -5986,8 +5986,10 @@ impl<'a> Engine<'a> {
     /// whole argument; anything else stays `Unknown` (compound operands must
     /// not lend their type), except the statically-`bool` composite face
     /// ([`Self::composite_bool_arg`]) which answers at the composite's own
-    /// extent. An empty window pushes nothing.
-    pub(crate) fn flush_argument(&mut self) {
+    /// extent. An empty window pushes nothing. `before_positional` marks
+    /// the flush a `handle_positional_argument` event triggers — the only
+    /// one whose window can hold a trailing positional.
+    pub(crate) fn flush_argument(&mut self, before_positional: bool) {
         let Some(level) = self.arg_levels.last() else {
             return;
         };
@@ -6002,19 +6004,22 @@ impl<'a> Engine<'a> {
         // named argument still open absorbs the trailing positional into its
         // own window (`foo(z: v, 1)` stages `[v, 1]` under `z`) — the
         // positional vanishes from `level.args` and the next one shifts onto
-        // its formal. Split the window into expression runs (a run is the
-        // maximal row chain whose starts lie inside the running end extent —
-        // a send's callee/result pair overlaps, sibling arguments never
-        // touch): the named value keeps run 0 and every later run re-enters
-        // as its own positional. A single-run window flushes unchanged.
+        // its formal. Only that event can find a positional inside a named
+        // window, and each such event closes exactly one positional, so the
+        // window splits once: at the first expression-run boundary (a run is
+        // the maximal row chain whose starts lie inside the running end
+        // extent — a send's callee/result pair overlaps, sibling arguments
+        // never touch) the named value keeps the head and the rest re-enters
+        // as the one positional. Every other flush keeps the window whole: a
+        // compound named value (`x: c ? 1 : 2`) lays out disjoint operand
+        // rows that are no sibling arguments.
         // A row starting INSIDE a closed collection/record literal
         // ([`Engine::literal_extents`]) is a part of that one node (a
         // for-element's iterable, a map entry's key/value), never a sibling
         // argument — the extent gate keeps such rows in the run they
         // belong to.
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        if name.is_some() && hi > mark + 1 {
-            let mut start = mark;
+        let mut split = None;
+        if before_positional && name.is_some() && hi > mark + 1 {
             let mut end = self.rows.get(mark).map_or(0, |row| row.range.end());
             for index in mark + 1..hi {
                 let Some(row) = self.rows.get(index) else {
@@ -6027,35 +6032,24 @@ impl<'a> Engine<'a> {
                         .iter()
                         .any(|&(open, close)| open < row.range.offset && row.range.offset < close)
                 {
-                    runs.push((start, index));
-                    start = index;
+                    split = Some(index);
+                    break;
                 }
                 end = end.max(row.range.end());
             }
-            runs.push((start, hi));
         }
-        if runs.len() > 1 {
+        if let Some(split) = split {
             let level = self.arg_levels.last_mut().expect("level just read");
             level.arg_open = false;
             level.pending_name = None;
             level.mark = hi;
-            let mut labels = runs.iter();
-            if let Some(&(run_mark, run_hi)) = labels.next()
-                && let Some((ty, literal, range, sig)) = self.arg_window_face(run_mark, run_hi)
-            {
-                if let Some(sig) = sig {
-                    self.arg_sigs.insert(range.offset, sig);
-                }
-                let level = self.arg_levels.last_mut().expect("level just read");
-                level.args.push((name, ty, literal, range));
-            }
-            for &(run_mark, run_hi) in labels {
+            for (name, run_mark, run_hi) in [(name, mark, split), (None, split, hi)] {
                 if let Some((ty, literal, range, sig)) = self.arg_window_face(run_mark, run_hi) {
                     if let Some(sig) = sig {
                         self.arg_sigs.insert(range.offset, sig);
                     }
                     let level = self.arg_levels.last_mut().expect("level just read");
-                    level.args.push((None, ty, literal, range));
+                    level.args.push((name, ty, literal, range));
                 }
             }
             return;
