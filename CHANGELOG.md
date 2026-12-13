@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   next ask without the flag queues as before. A `--no-queue` run that
   finds the daemon waiting at the gate for another ask runs its own
   one-shot analysis server instead of queuing behind it.
+- Two crash-tier passes on different threads that finished out of order
+  left the internal-error panic hook installed after both returned, so any
+  later panic in the process exited with code 4. The hook is now shared
+  by every armed pass and removed when the last one returns.
 
 ## [0.1.35] - 2026-12-07
 

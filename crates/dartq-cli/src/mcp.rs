@@ -1716,7 +1716,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("dir");
         let layout = Layout::new(&root);
-        std::fs::create_dir_all(&layout.dir).expect("session dir");
+        // Also creates the per-user directory of a relocated socket.
+        layout.create().expect("session dir");
         let listener = std::os::unix::net::UnixListener::bind(&layout.socket).expect("bind");
         // The daemon's own answer for an unknown spelling: the impact
         // face maps the usage error to its InvalidParams tier, message
@@ -2031,7 +2032,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("dir");
         let layout = Layout::new(&root);
-        std::fs::create_dir_all(&layout.dir).expect("session dir");
+        // Also creates the per-user directory of a relocated socket.
+        layout.create().expect("session dir");
         let listener = std::os::unix::net::UnixListener::bind(&layout.socket).expect("bind");
         // The silent engine: accepts the connection, never answers.
         std::thread::spawn(move || {

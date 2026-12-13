@@ -3242,14 +3242,31 @@ fn under_crash_tier<T>(
     }
 }
 
-/// Serializes crash-tier hook arm/disarm: hook install/remove is
-/// process-global, so two passes arming at once could drop a restore. The
-/// guard is held only across the arm and disarm, never across `pass` — a
-/// nested crash tier inside `pass` (the analyze face wraps
+/// A panic hook, shared so the armed hook can chain to it and the last
+/// disarm can reinstall it.
+type PanicHook = dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static;
+
+/// The crash tier's process-global hook state: how many passes are armed
+/// across every thread, and the hook installed before the first of them.
+/// The exiting hook goes in when the count leaves 0 and the saved hook
+/// comes back when it returns to 0, so tiers on different threads may
+/// disarm in any order — each restoring the hook it had taken at arming
+/// would reinstate a still-armed sibling's exiting hook for good. The
+/// lock is held only across the count and the swap, never across `pass` —
+/// a nested crash tier inside `pass` (the analyze face wraps
 /// `analyze_targets`'s own tier) must not deadlock on it; the thread-local
 /// `ARMED` flag collapses the inner tier into a plain `catch_unwind`
 /// (the outer arming's hook already covers every panic in the subtree).
-static CRASH_TIER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CRASH_TIER: std::sync::Mutex<CrashTier> = std::sync::Mutex::new(CrashTier {
+    armed: 0,
+    previous: None,
+});
+
+/// See [`CRASH_TIER`].
+struct CrashTier {
+    armed: usize,
+    previous: Option<std::sync::Arc<PanicHook>>,
+}
 
 thread_local! {
     /// This thread already armed the crash-tier hook around an enclosing
@@ -3269,9 +3286,9 @@ thread_local! {
 /// the previous (default) hook, then `process::exit`s — sibling jobs die
 /// with the process, the crash tier's stdout-stays-empty contract holds
 /// (the writers buffer until success). The hook is chained over whatever
-/// was installed before and restored when `pass` returns; a panic that
-/// fires under it never unwinds, so `catch_unwind` below stays the
-/// belt-and-suspenders tier for a hook bypass (`panic=abort` builds,
+/// was installed before and restored when the last armed pass returns; a
+/// panic that fires under it never unwinds, so `catch_unwind` below stays
+/// the belt-and-suspenders tier for a hook bypass (`panic=abort` builds,
 /// non-hook panic paths), not the mechanism.
 pub(crate) fn crash_tier<T>(pass: impl FnOnce() -> T) -> std::thread::Result<T> {
     if ARMED.get() {
@@ -3280,35 +3297,38 @@ pub(crate) fn crash_tier<T>(pass: impl FnOnce() -> T) -> std::thread::Result<T> 
         // rather than serialize on the lock `pass` itself may still hold).
         return std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass));
     }
-    // Arm under the lock, run unlocked, disarm under the lock — the guard
-    // scope is the swap only, so a nested tier inside `pass` never waits on
-    // it (the `ARMED` flag above is the re-entrancy answer).
-    let previous: std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static> = {
-        let _guard = CRASH_TIER_LOCK
+    let tier = || {
+        CRASH_TIER
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // `take_hook` moves the installed hook out — shared ownership so the
-        // armed hook can chain to it AND the disarm can reinstall the same
-        // hook.
-        let previous: std::sync::Arc<
-            dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static,
-        > = std::panic::take_hook().into();
-        let chained = std::sync::Arc::clone(&previous);
-        std::panic::set_hook(Box::new(move |info| {
-            chained(info);
-            std::process::exit(i32::from(exit::INTERNAL_ERROR));
-        }));
-        previous
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+    {
+        let mut tier = tier();
+        if tier.armed == 0 {
+            let previous: std::sync::Arc<PanicHook> = std::panic::take_hook().into();
+            let chained = std::sync::Arc::clone(&previous);
+            std::panic::set_hook(Box::new(move |info| {
+                chained(info);
+                std::process::exit(i32::from(exit::INTERNAL_ERROR));
+            }));
+            tier.previous = Some(previous);
+        }
+        tier.armed += 1;
+    }
     ARMED.set(true);
     let armed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(pass));
     ARMED.set(false);
     {
-        let _guard = CRASH_TIER_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| previous(info)));
+        let mut tier = tier();
+        tier.armed -= 1;
+        if tier.armed == 0 {
+            let previous = tier
+                .previous
+                .take()
+                .expect("the first arming saved the hook");
+            let _armed_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| previous(info)));
+        }
     }
     armed
 }
@@ -6741,7 +6761,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let at = |yaml: &str| {
             fs::write(dir.path().join("dartq.yaml"), yaml).expect("write");
-            let config = dartq_commands::config::discover(dir.path()).ok().flatten();
+            let config = dartq_commands::config::discover_with(dir.path(), None)
+                .ok()
+                .flatten();
             warm_posture(config.as_ref())
         };
         assert_eq!(
@@ -7282,8 +7304,11 @@ mod tests {
     /// second slot request into a memory-only booking whenever any other
     /// in-process test holds a slot. The child starts with a private
     /// ledger (a fresh directory and room to spare), no inherited job
-    /// token or cap override, and no `DART_SDK`. `true` in the parent (the
-    /// caller returns); `false` in the child (the caller runs its body).
+    /// token or cap override, no `DART_SDK`, and a fresh home with no
+    /// `XDG_CACHE_HOME`: the user's global `~/.dartq/dartq.yaml` (its
+    /// `memory.max_concurrent` is the gate's cap), caches and session
+    /// state never reach it. `true` in the parent (the caller returns);
+    /// `false` in the child (the caller runs its body).
     #[cfg(unix)]
     pub(crate) fn isolated(name: &str) -> bool {
         isolated_stderr(name).is_some()
@@ -7298,12 +7323,20 @@ mod tests {
             return None;
         }
         let ledger_dir = tempfile::tempdir().expect("ledger dir");
+        // Under `/tmp`: a session socket relocated from a long root lands
+        // under the home's cache, and must stay within `SUN_LEN`.
+        let home = tempfile::Builder::new()
+            .prefix("dqh-")
+            .tempdir_in("/tmp")
+            .expect("home dir");
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([name, "--exact", "--test-threads", "1", "--nocapture"])
             .env(ISOLATED_ENV, "1")
             .env(ledger::DIR_ENV, ledger_dir.path())
             .env(ledger::AVAILABLE_ENV, (1u64 << 40).to_string())
             .env(dartq_toolchain::memory::PRESSURE_ENV, "normal")
+            .env("HOME", home.path())
+            .env_remove("XDG_CACHE_HOME")
             .env_remove(ledger::TOKEN_ENV)
             .env_remove(ledger::CAP_ENV)
             .env_remove("DART_SDK")
@@ -7568,7 +7601,9 @@ mod tests {
     fn memory_max_percent_reads_the_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let percent = |dir: &Path| {
-            let config = dartq_commands::config::discover(dir).ok().flatten();
+            let config = dartq_commands::config::discover_with(dir, None)
+                .ok()
+                .flatten();
             memory_max_percent(config.as_ref())
         };
         fs::write(dir.path().join("dartq.yaml"), "version: 1\n").expect("dartq.yaml");
@@ -7594,7 +7629,7 @@ mod tests {
     fn official_settings_read_the_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let at = |dir: &Path| {
-            let config = dartq_commands::config::discover(dir);
+            let config = dartq_commands::config::discover_with(dir, None);
             official_settings(&config)
         };
         let settings = at(dir.path());
@@ -7628,7 +7663,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let text = "version: 1\nanalyzer:\n  official:\n    library_cache: false\n    answer_records: false\n    plugin_sidecar: false\n    memory_budget_gb: 7\n";
         fs::write(dir.path().join("dartq.yaml"), text).expect("dartq.yaml");
-        let config = dartq_commands::config::discover(dir.path());
+        let config = dartq_commands::config::discover_with(dir.path(), None);
         assert!(config.is_ok(), "the config must parse: {config:?}");
         let settings = official_settings(&config);
         assert_eq!(settings.memory_budget_bytes, 7 << 30);
@@ -10008,5 +10043,55 @@ mod tests {
     fn nested_crash_tier_runs_under_the_ancestor_arming() {
         let got = crash_tier(|| crash_tier(|| 7));
         assert!(matches!(got, Ok(Ok(7))));
+    }
+
+    /// Two tiers on different threads that disarm out of arming order
+    /// (the first armed disarms first) leave no armed hook behind: a
+    /// later panic unwinds to its `catch_unwind` instead of exiting the
+    /// process at the internal tier. Each disarm used to reinstall the
+    /// hook it had taken at arming, so the second disarm reinstated the
+    /// first tier's armed hook for good. Runs in a self-spawned child: a
+    /// leaked hook's `process::exit` would kill the test harness.
+    #[test]
+    fn crash_tiers_disarming_out_of_order_leave_no_armed_hook() {
+        if std::env::var_os("DARTQ_CRASH_TIER_SELFTEST").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::crash_tiers_disarming_out_of_order_leave_no_armed_hook",
+                    "--nocapture",
+                ])
+                .env("DARTQ_CRASH_TIER_SELFTEST", "1")
+                .output()
+                .expect("selftest child runs");
+            assert!(
+                output.status.success(),
+                "a panic after both tiers disarmed exited the process ({}); stderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (first_armed, wait_first) = std::sync::mpsc::channel();
+        let (second_armed, wait_second) = std::sync::mpsc::channel();
+        let (release_second, second_released) = std::sync::mpsc::channel::<()>();
+        let first = std::thread::spawn(move || {
+            crash_tier(|| {
+                first_armed.send(()).expect("signal");
+                wait_second.recv().expect("second armed");
+            })
+        });
+        wait_first.recv().expect("first armed");
+        let second = std::thread::spawn(move || {
+            crash_tier(|| {
+                second_armed.send(()).expect("signal");
+                second_released.recv().expect("release");
+            })
+        });
+        first.join().expect("first tier").expect("first pass");
+        release_second.send(()).expect("release");
+        second.join().expect("second tier").expect("second pass");
+        let unwound = std::panic::catch_unwind(|| panic!("after both tiers disarmed"));
+        assert!(unwound.is_err());
     }
 }

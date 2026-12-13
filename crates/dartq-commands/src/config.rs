@@ -417,12 +417,14 @@ pub fn discover(dir: &Path) -> Result<Option<DartqConfig>, ConfigError> {
     discover_with(dir, std::env::home_dir().as_deref())
 }
 
-/// [`discover`] against an explicit home directory, so the global tier is
-/// testable without touching the user's real `~/.dartq`.
-pub(crate) fn discover_with(
-    dir: &Path,
-    home: Option<&Path>,
-) -> Result<Option<DartqConfig>, ConfigError> {
+/// [`discover`] against an explicit home directory (`None`: no global
+/// tier), so callers' tests resolve config without touching the user's
+/// real `~/.dartq`.
+///
+/// # Errors
+///
+/// As [`discover`].
+pub fn discover_with(dir: &Path, home: Option<&Path>) -> Result<Option<DartqConfig>, ConfigError> {
     let project = discover_project(dir)?;
     let global = load_global_at(home)?;
     Ok(overlay(global, project))
