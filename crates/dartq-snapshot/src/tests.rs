@@ -1007,11 +1007,21 @@ fn enforce_never_evicts_the_newest_generation() {
         )
         .expect("save b");
 
-    // Make A strictly older than B's fresh writes.
-    let older = FileTime::from_system_time(SystemTime::now() - Duration::from_hours(1));
-    for file in files_under(&gen_dir(&cache.path, &header_a)) {
-        let _ = set_file_atime(&file, older);
-        let _ = set_file_mtime(&file, older);
+    // Pin the recency order on both sides: A an hour back, B an hour
+    // ahead. Recency reads atime, and a process outside the test (an
+    // indexer or a file scanner opening the fresh files) can bump any
+    // atime to the real now after the backdate — which still sits
+    // between the two pins, so B stays the newest.
+    let now = SystemTime::now();
+    for (header, time) in [
+        (&header_a, now - Duration::from_hours(1)),
+        (&header_b, now + Duration::from_hours(1)),
+    ] {
+        let time = FileTime::from_system_time(time);
+        for file in files_under(&gen_dir(&cache.path, header)) {
+            let _ = set_file_atime(&file, time);
+            let _ = set_file_mtime(&file, time);
+        }
     }
 
     // Capacity smaller than either generation alone: A goes whole, B stays
