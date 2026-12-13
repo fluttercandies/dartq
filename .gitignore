@@ -59,3 +59,6 @@ conformance/mocks/.dart_tool/
 # only if someone resolves the tracked tree itself
 tests/fuzz/workspace/**/.dart_tool/
 tests/fuzz/workspace/**/pubspec.lock
+
+# release.sh bundle output (the tag phase refuses untracked files)
+/dist/
