@@ -1106,8 +1106,11 @@ fn stats_counts_generations_entries_and_bytes() {
 }
 
 /// A stats call changes nothing on disk: the temp residue the capacity
-/// scan would sweep stays in place and uncounted, and no file's times
-/// move — they are the LRU order.
+/// scan would sweep stays in place and uncounted, and no file's content,
+/// size or mtime moves. mtime is the LRU-side probe: the product's touch
+/// sets it together with atime. atime itself is not compared — a process
+/// outside the test (a file scanner opening the fresh files) moves it at
+/// will, and the probe cannot tell that read from one of ours.
 #[test]
 fn stats_is_read_only() {
     let cache = TempCache::new("stats-read-only");
@@ -1116,15 +1119,13 @@ fn stats_is_read_only() {
     let clean = cache.store(DEFAULT_CAPACITY_BYTES).stats();
     fs::write(generation.join("header.json.tmp-7-3"), b"torn").expect("plant temp");
     let listing = || {
-        let mut files: Vec<(PathBuf, u64, SystemTime, SystemTime)> = files_under(&generation)
+        let mut files: Vec<(PathBuf, u64, SystemTime, Vec<u8>)> = files_under(&generation)
             .into_iter()
             .map(|path| {
                 let meta = fs::metadata(&path).expect("metadata");
-                let (mtime, atime) = (
-                    meta.modified().expect("mtime"),
-                    meta.accessed().expect("atime"),
-                );
-                (path, meta.len(), mtime, atime)
+                let mtime = meta.modified().expect("mtime");
+                let content = fs::read(&path).expect("content");
+                (path, meta.len(), mtime, content)
             })
             .collect();
         files.sort();
@@ -1202,15 +1203,14 @@ fn enforce_reports_what_it_evicted() {
 /// the LRU handle the sweep reads — and its entries are never utimed
 /// individually.
 ///
-/// The guard splits along filesystem-portable lines. mtime is the portable
-/// invariant: no read updates mtime on any platform, and a product-side
-/// utimensat touch moves it too — asserted unconditionally. atime is
-/// asserted on macOS only, where APFS's default mount does not update it
-/// on read; on strictatime-class filesystems the load's own read moves it
-/// (Linux CI round 12, run 43132550626: the entry's atime came back
-/// exactly the parked 5 minutes later — kernel read semantics, not a
-/// utime), so the probe cannot distinguish a legitimate read there and is
-/// meaningless on that platform.
+/// mtime is the portable probe: no read updates mtime on any platform, and
+/// a product-side utimensat touch moves it too. atime is not compared: on
+/// strictatime-class filesystems the load's own read moves it (Linux CI
+/// round 12, run 43132550626: the entry's atime came back exactly the
+/// parked 5 minutes later — kernel read semantics, not a utime), and on
+/// any platform a process outside the test (a file scanner opening the
+/// fresh files) can move it, so the probe cannot tell a legitimate read
+/// from a touch.
 #[test]
 fn load_touches_the_generation_recency_marker() {
     let cache = TempCache::new("recency");
@@ -1220,9 +1220,8 @@ fn load_touches_the_generation_recency_marker() {
         entries_dir(&cache.path, &header).join(format!("{}.entry", hex::encode(key(1, 10).id())));
     assert!(!marker.exists(), "saving never touches the marker");
 
-    // Park the entry's times in the past: the load must leave them there.
+    // Park the entry's mtime in the past: the load must leave it there.
     let past = FileTime::from_system_time(SystemTime::now() - Duration::from_mins(5));
-    let _ = set_file_atime(&entry, past);
     let _ = set_file_mtime(&entry, past);
 
     cache
@@ -1237,14 +1236,6 @@ fn load_touches_the_generation_recency_marker() {
         past,
         "entries are not utimed individually"
     );
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(
-            FileTime::from_system_time(meta.accessed().expect("atime")),
-            past,
-            "entries are not utimed individually"
-        );
-    }
 }
 
 fn files_under(dir: &Path) -> Vec<PathBuf> {
