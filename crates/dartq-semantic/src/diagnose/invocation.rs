@@ -5416,11 +5416,88 @@ impl<'a> Engine<'a> {
     /// the host executable's declared return (a function literal's
     /// `ctx_ret` stands in for its function-typed context), and the
     /// conditional a `?`/`:` branch operand sits in (both branches inherit
-    /// the whole conditional's context). Every other position — an
-    /// argument slot, a collection element, a binary operand — answers
-    /// `None` (the no-context posture).
+    /// the whole conditional's context). A direct argument of the
+    /// innermost open call answers its slot's formal first
+    /// ([`Self::creation_arg_slot_ctx`]). Every other position — a
+    /// collection element, a binary operand — answers `None` (the
+    /// no-context posture).
     fn creation_context_ty(&mut self, start: u32) -> Option<Ty> {
+        if let Some(ctx) = self.creation_arg_slot_ctx(start) {
+            return Some(ctx);
+        }
         self.creation_context_ty_at(start, 0)
+    }
+
+    /// The argument-slot context of the creation at `start` (its head
+    /// token, past any `const`/`new` keyword): a creation written directly
+    /// as an argument of the innermost open call resolves under the slot's
+    /// formal type (upstream analyzes each argument under its parameter's
+    /// type), so `isExp(const Expression(null))` over `isExp(Expression<bool>
+    /// other)` infers `Expression<bool>` — never the to-bounds
+    /// `Expression<Object>` an absent context leaves. The slot resolves
+    /// like the collection literal's argument channel
+    /// ([`Engine::arg_slot_ty_ctx`]). `None` when the creation sits in any
+    /// other position (a collection element, a record field, a grouping
+    /// parenthesis, a conditional branch), or when the open named argument
+    /// would misattribute a positional slot (`f(z: v, C(null))`, whose
+    /// named window is still open).
+    fn creation_arg_slot_ctx(&mut self, start: u32) -> Option<Ty> {
+        use dartq_scanner::{Keyword, TokenKind as K};
+        let pending_name = self.arg_levels.last()?.pending_name;
+        let tokens = self.tokens.as_slice();
+        let mut index = tokens
+            .partition_point(|token| token.utf16_offset < start)
+            .checked_sub(1)?;
+        if matches!(
+            tokens[index].kind,
+            K::Keyword(Keyword::Const | Keyword::New)
+        ) {
+            index = index.checked_sub(1)?;
+        }
+        // The slot separator: the list's `(`, a sibling's `,`, or a named
+        // label's `:` (the label's identifier directly after a `(`/`,`).
+        let label = match tokens[index].kind {
+            K::OpenParen | K::Comma => None,
+            K::Colon => {
+                let name = index.checked_sub(1)?;
+                let before = name.checked_sub(1)?;
+                if tokens[name].kind != K::Identifier
+                    || !matches!(tokens[before].kind, K::OpenParen | K::Comma)
+                {
+                    return None;
+                }
+                index = before;
+                Some(&self.source[tokens[name].byte_range()])
+            }
+            _ => return None,
+        };
+        match (label, pending_name) {
+            (None, None) => {}
+            (Some(label), Some(name)) if self.strings.resolve(name) == label => {}
+            _ => return None,
+        }
+        // The separator's nearest unmatched opener must be a call's
+        // argument-list `(` — an operand ends right before it.
+        let mut nest = 0usize;
+        let opener = loop {
+            match tokens[index].kind {
+                K::CloseParen | K::CloseSquare | K::CloseCurly => nest += 1,
+                K::OpenParen | K::OpenSquare | K::OpenCurly => {
+                    if nest == 0 {
+                        break index;
+                    }
+                    nest -= 1;
+                }
+                _ => {}
+            }
+            index = index.checked_sub(1)?;
+        };
+        if tokens[opener].kind != K::OpenParen
+            || !Self::creation_operand_end(tokens[opener.checked_sub(1)?].kind)
+        {
+            return None;
+        }
+        self.arg_slot_ty_ctx()
     }
 
     fn creation_context_ty_at(&mut self, start: u32, depth: u8) -> Option<Ty> {
@@ -16203,7 +16280,18 @@ impl<'a> Engine<'a> {
                 || self.dot_shorthand_context(callee_offset + 1))
             .then(|| self.shorthand_arg_context(callee_offset))
             .flatten();
-            let downward_ctx = shorthand_ctx.or(self.pending_decl_ty);
+            // A creation written as an argument resolves under its slot's
+            // formal ([`Self::creation_arg_slot_ctx`]) — inside an argument
+            // list the enclosing declaration's type is no context of its
+            // own.
+            let downward_ctx = shorthand_ctx
+                .or_else(|| {
+                    creation_container
+                        .is_some()
+                        .then(|| self.creation_arg_slot_ctx(callee_offset))
+                        .flatten()
+                })
+                .or(self.pending_decl_ty);
             // Downward face: the return type is exactly one parameter and
             // the surrounding declaration declared a type.
             if let Some(return_ty) = return_face
