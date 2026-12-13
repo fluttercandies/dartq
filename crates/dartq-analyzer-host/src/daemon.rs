@@ -94,6 +94,11 @@ pub(crate) struct Ask {
     /// `meta.legs`. `false` sends no such line.
     #[serde(default)]
     pub metrics: bool,
+    /// The run's `--no-queue`: the gates this ask needs (a server start,
+    /// an idle server's slot) do not wait. Per ask — the next ask without
+    /// it queues as usual. A client that predates the field sends none.
+    #[serde(default)]
+    pub no_queue: bool,
 }
 
 /// One daemon answer line. [`Answer::Note`] lines (gate waits, released
@@ -319,6 +324,8 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         dartq_toolchain::proc::kill_tree(pid);
     }
     let _ = std::fs::remove_file(&files.server_pid);
+    // A predecessor killed mid-wait left its gate-wait mark behind.
+    let _ = std::fs::remove_file(&files.gate_wait);
 
     let (tx, rx) = mpsc::channel::<UnixStream>();
     std::thread::spawn(move || {
@@ -587,6 +594,10 @@ struct Host {
     /// the `metrics` flag. Timing is always collected (an `Instant` pair
     /// is free); only the send is gated.
     ask_legs: crate::face::Legs,
+    /// Whether the in-flight ask carried `--no-queue`: set per ask in
+    /// [`Host::answer`], read by [`Host::lease_slot`] and
+    /// [`Host::run_slot`].
+    ungated: bool,
 }
 
 impl Host {
@@ -679,6 +690,7 @@ impl Host {
             deferred_persist_ms: None,
             sidecar: crate::sidecar::Sidecar::new(crate::sidecar::allowed(spec)),
             ask_legs: crate::face::Legs::default(),
+            ungated: false,
         }
     }
 
@@ -1051,6 +1063,7 @@ impl Host {
         let reply = match serde_json::from_str::<Ask>(&line) {
             Ok(ask) => {
                 metrics = ask.metrics;
+                self.ungated = ask.no_queue;
                 self.ask_legs = crate::face::Legs::default();
                 self.sidecar.reset();
                 // The deferred record write's figure rides the next
@@ -2089,6 +2102,8 @@ impl Host {
     /// reach the client. The server is a resident the gate may release
     /// while idle (this daemon's busy lock free). A gate that cannot be
     /// used starts ungated; a wait that times out is [`Fault::Memory`].
+    /// A `--no-queue` ask books the memory at once, without a slot: the
+    /// next ask without the flag takes its slot in [`Host::run_slot`].
     fn lease_slot(
         &self,
         client: &UnixStream,
@@ -2115,6 +2130,9 @@ impl Host {
             peak_key: Some(self.peak_key.clone()),
             source_bytes: self.source_bytes,
         };
+        if self.ungated {
+            return Ok(ledger::book_resident(request));
+        }
         let deadline = Instant::now() + MEMORY_WAIT;
         // A park at this gate was stderr-only — invisible in events.log,
         // which is why #4249's gate-band steps looked inexplicable. One
@@ -2128,10 +2146,14 @@ impl Host {
                 && let Some(what) = text.strip_prefix("dartq: waiting ")
             {
                 waited_since = Some(Instant::now());
+                let _ = std::fs::write(&files.gate_wait, "");
                 files.event(&format!("dartq analyze: analyzer gate-wait ({what})"));
             }
             note(client, text.to_owned());
         });
+        if waited_since.is_some() {
+            let _ = std::fs::remove_file(&files.gate_wait);
+        }
         match granted {
             Ok(lease) => {
                 if let Some(at) = waited_since {
@@ -2162,10 +2184,13 @@ impl Host {
     /// Takes the job slot back for a live server's next run: the server sat
     /// idle on memory alone since [`Host::answer`] gave the slot up. The
     /// wait's notes reach the client; the error is a wait that timed out
-    /// or a host that stayed short. A gate that cannot be used runs
-    /// ungated.
+    /// or a host that stayed short. A gate that cannot be used, or an ask
+    /// with `--no-queue`, runs ungated.
     fn run_slot(&mut self, client: &UnixStream) -> Result<(), String> {
         use dartq_toolchain::ledger::Error;
+        if self.ungated {
+            return Ok(());
+        }
         let Some(lease) = self.lease.as_mut() else {
             return Ok(());
         };
@@ -2178,11 +2203,15 @@ impl Host {
             |text| {
                 if !waited && let Some(what) = text.strip_prefix("dartq: waiting ") {
                     waited = true;
+                    let _ = std::fs::write(&files.gate_wait, "");
                     files.event(&format!("dartq analyze: analyzer slot-wait ({what})"));
                 }
                 note(client, text.to_owned());
             },
         );
+        if waited {
+            let _ = std::fs::remove_file(&files.gate_wait);
+        }
         match taken {
             Ok(()) => Ok(()),
             Err(error @ (Error::Timeout { .. } | Error::Host { .. })) => {
@@ -4361,5 +4390,194 @@ mod tests {
         assert!(miss(&stamps()), "an inode swap with restored legs misses");
         #[cfg(not(unix))]
         let _ = mtime;
+    }
+
+    /// An ask line from a client that predates `no_queue` parses as a
+    /// gated ask; the flag round-trips when set.
+    #[test]
+    fn an_ask_without_no_queue_is_gated() {
+        let old = r#"{"roots":["/w/a"],"aims":[],"face":null,"metrics":false}"#;
+        let ask: Ask = serde_json::from_str(old).expect("the old ask parses");
+        assert!(!ask.no_queue);
+        let line = serde_json::to_string(&Ask {
+            no_queue: true,
+            ..ask
+        })
+        .expect("serializes");
+        let back: Ask = serde_json::from_str(&line).expect("round-trips");
+        assert!(back.no_queue);
+    }
+
+    /// Names the report of [`slot_holder_probe`].
+    const HOLDER_ENV: &str = "DARTQ_TEST_DAEMON_HOLDER";
+    /// Names the holder's release file in the checker child of
+    /// [`a_no_queue_ask_skips_the_gate_and_the_next_ask_queues`].
+    const CHECKER_ENV: &str = "DARTQ_TEST_DAEMON_CHECKER";
+
+    /// Another job holding the ledger's only slot, in a process of its
+    /// own (a slot holder's own requests nest): a no-op unless
+    /// [`HOLDER_ENV`] names its report. It holds the slot until the
+    /// report's `.release` sibling appears.
+    #[test]
+    fn slot_holder_probe() {
+        use dartq_toolchain::ledger::{self, Face, Request};
+
+        let Some(report) = std::env::var_os(HOLDER_ENV).map(PathBuf::from) else {
+            return;
+        };
+        let request = Request {
+            face: Face::Test,
+            label: "other job".into(),
+            bytes: 1 << 20,
+            pid: None,
+            release: None,
+            slot: true,
+            cap: 1,
+            sized: true,
+            peak_key: None,
+            source_bytes: None,
+        };
+        let lease = ledger::acquire(
+            request,
+            1 << 20,
+            90,
+            Instant::now() + Duration::from_secs(10),
+            |_| {},
+        )
+        .expect("admitted")
+        .expect("a ledger");
+        std::fs::write(&report, "").expect("report");
+        let release = report.with_extension("release");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !release.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(lease);
+    }
+
+    /// A child test process over the private ledger and cache under
+    /// `scratch`, with room to spare and no inherited job token or cap.
+    fn child_test(name: &str, scratch: &Path) -> std::process::Command {
+        use dartq_toolchain::ledger;
+
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([name, "--exact", "--test-threads", "1", "--nocapture"])
+            .env(ledger::DIR_ENV, scratch.join("ledger"))
+            .env("XDG_CACHE_HOME", scratch.join("cache"))
+            .env(ledger::AVAILABLE_ENV, (1u64 << 40).to_string())
+            .env(dartq_toolchain::memory::PRESSURE_ENV, "normal")
+            .env_remove(ledger::TOKEN_ENV)
+            .env_remove(ledger::CAP_ENV)
+            .env_remove(HOLDER_ENV)
+            .env_remove(CHECKER_ENV);
+        command
+    }
+
+    /// A `--no-queue` ask takes neither the server-start gate nor the idle
+    /// server's slot while another job holds the only slot, and books the
+    /// server's memory so the next ask without the flag queues for its
+    /// slot, its wait marked for `--no-queue` clients: the bypass is the
+    /// ask's, never the daemon's. The checks run in a child over a
+    /// private ledger, bounded: a gate the ask still waits at fails the
+    /// test instead of hanging it.
+    #[test]
+    fn a_no_queue_ask_skips_the_gate_and_the_next_ask_queues() {
+        if let Some(release) = std::env::var_os(CHECKER_ENV) {
+            no_queue_checks(Path::new(&release));
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("scratch dir");
+        let report = scratch.path().join("holder.out");
+        let release = report.with_extension("release");
+        let mut holder = child_test("daemon::tests::slot_holder_probe", scratch.path())
+            .env(HOLDER_ENV, &report)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start the holder");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !report.exists() {
+            assert!(Instant::now() < deadline, "the holder never took the slot");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut checker = child_test(
+            "daemon::tests::a_no_queue_ask_skips_the_gate_and_the_next_ask_queues",
+            scratch.path(),
+        )
+        .env(CHECKER_ENV, &release)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the checks");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while checker.try_wait().expect("poll the checks").is_none() {
+            if Instant::now() >= deadline {
+                let _ = checker.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let output = checker.wait_with_output().expect("the checks' output");
+        let _ = std::fs::write(&release, "");
+        let _ = holder.wait();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "the checks failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// [`a_no_queue_ask_skips_the_gate_and_the_next_ask_queues`]'s body,
+    /// with the holder of the only slot freed through `release`.
+    fn no_queue_checks(release: &Path) {
+        let dir = tempfile::tempdir().expect("daemon dir");
+        let roots = dir.path().join("app");
+        std::fs::create_dir_all(&roots).expect("roots");
+        let spec = Spec {
+            max_concurrent: 1,
+            ..record_spec("3.13.7", &[roots.to_str().expect("utf-8")], None)
+        };
+        let renderer: FaceRenderer = |_, _| unreachable!("nothing renders");
+        let mut host = Host::new(&spec, dir.path(), Inode { dev: 0, ino: 0 }, renderer);
+        let (client, _peer) = UnixStream::pair().expect("socket pair");
+
+        host.ungated = true;
+        let started = Instant::now();
+        host.lease = host.lease_slot(&client).expect("no fault");
+        host.run_slot(&client).expect("no fault");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a no-queue ask never waits for the slot"
+        );
+        let lease = host.lease.as_ref().expect("the server's memory is booked");
+        assert!(!lease.holds_slot(), "a no-queue ask takes no slot");
+        assert!(!host.files.gate_wait.exists());
+
+        // The next ask carries no flag: the same idle server queues for
+        // its slot until the holder leaves.
+        host.ungated = false;
+        let (gate_wait, release) = (host.files.gate_wait.clone(), release.to_path_buf());
+        let releaser = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !gate_wait.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let marked = gate_wait.exists();
+            std::fs::write(release, "").expect("free the slot");
+            marked
+        });
+        host.run_slot(&client)
+            .expect("admitted once the holder left");
+        assert!(
+            releaser.join().expect("releaser"),
+            "the wait is marked for no-queue clients"
+        );
+        assert!(host.lease.as_ref().expect("lease").holds_slot());
+        assert!(
+            !host.files.gate_wait.exists(),
+            "the mark leaves with the wait"
+        );
     }
 }

@@ -2007,6 +2007,9 @@ fn official_face(
                 // `--stats` rides the legs too: the plugin sidecar's state
                 // is a leg.
                 metrics: face.metrics_json.is_some() || face.stats,
+                // The bypass above is this process's: the daemon's gates
+                // learn it from the ask.
+                no_queue,
             };
             match dartq_analyzer_host::analyze(&request) {
                 dartq_analyzer_host::Outcome::Report {

@@ -104,6 +104,10 @@ pub struct Request {
     /// `Answer::Metrics` line and land in the face's `meta.legs`; a
     /// report-arm or per-run answer carries none.
     pub metrics: bool,
+    /// `--no-queue`: the daemon's gates do not wait for this run. The
+    /// caller's process-wide bypass cannot reach the daemon, which is
+    /// another process, so the ask carries it.
+    pub no_queue: bool,
 }
 
 /// The answer of the resident path.
@@ -206,6 +210,7 @@ pub fn analyze(request: &Request) -> Outcome {
             .collect();
         let face = request.face.clone();
         let metrics = request.metrics;
+        let no_queue = request.no_queue;
         let asked = if spec.pool {
             let mut own = spec.clone();
             own.pool = false;
@@ -215,17 +220,22 @@ pub fn analyze(request: &Request) -> Outcome {
                 // every request behind the pool's own work just to be
                 // refused again. Once the daemon idles out, the next run
                 // asks the pool first.
-                ask_gated(&own, &aims, face.as_ref(), metrics)
+                ask_gated(&own, &aims, face.as_ref(), metrics, no_queue)
             } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
                 // No daemon of either kind: the pooled daemon a join would
                 // found would answer from its cold probe — answered here.
                 Ok(answered)
+            } else if no_queue && gate_waiting(&spec.dir()) {
+                // As in `ask`: the run drives its own server rather than
+                // queue behind the pooled daemon's ask, or stand up a
+                // second resident for these roots.
+                Err("the pooled analyzer waits at the job gate".into())
             } else {
                 // The pool-first path: join the live pooled daemon, or
                 // found it. A refused join falls back to this worktree's
                 // own daemon — started on demand, never silently a second
                 // pooled server.
-                match pool_join(&spec, &aims, face.as_ref(), metrics) {
+                match pool_join(&spec, &aims, face.as_ref(), metrics, no_queue) {
                     Some(PoolAnswer::Report { report, legs }) => {
                         return Outcome::Report {
                             report,
@@ -244,14 +254,14 @@ pub fn analyze(request: &Request) -> Outcome {
                     // is the same: the worktree's own daemon re-queues
                     // the job.
                     Some(PoolAnswer::Unavailable) | None => {
-                        ask_gated(&own, &aims, face.as_ref(), metrics)
+                        ask_gated(&own, &aims, face.as_ref(), metrics, no_queue)
                     }
                 }
             }
         } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
             Ok(answered)
         } else {
-            ask_gated(&spec, &aims, face.as_ref(), metrics)
+            ask_gated(&spec, &aims, face.as_ref(), metrics, no_queue)
         };
         match asked {
             Ok(Answered::Report { report, legs }) => Outcome::Report {
@@ -557,11 +567,12 @@ fn ask_gated(
     aims: &[crate::Aim],
     face: Option<&Face>,
     metrics: bool,
+    no_queue: bool,
 ) -> Result<Answered, String> {
     let deadline = std::time::Instant::now() + YIELD_REQUEUE;
     let mut yields = 0u32;
     loop {
-        match ask(spec, aims, face, metrics)? {
+        match ask(spec, aims, face, metrics, no_queue)? {
             Answered::Yielded => {
                 yields += 1;
                 if std::time::Instant::now() + Duration::from_millis(500) >= deadline {
@@ -623,11 +634,12 @@ fn pool_join(
     aims: &[crate::Aim],
     face: Option<&Face>,
     metrics: bool,
+    no_queue: bool,
 ) -> Option<PoolAnswer> {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
 
-    use crate::daemon::{Answer, Ask};
+    use crate::daemon::Answer;
 
     let dir = spec.dir();
     let files = Files::of(&dir);
@@ -647,14 +659,7 @@ fn pool_join(
     // A wedged daemon gets a bounded answer window: the read deadline is
     // the same `ANSWER_TIMEOUT` the unpooled ask uses.
     stream.set_read_timeout(Some(ANSWER_TIMEOUT)).ok();
-    let mut line = serde_json::to_vec(&Ask {
-        roots: spec.roots.clone(),
-        aims: aims.to_vec(),
-        face: face.cloned(),
-        metrics,
-    })
-    .expect("serializes");
-    line.push(b'\n');
+    let line = ask_line(&spec.roots, aims, face, metrics, no_queue);
     (&stream).write_all(&line).ok()?;
     let mut reader = BufReader::new(&stream);
     let mut answer = String::new();
@@ -699,11 +704,10 @@ fn ask(
     aims: &[crate::Aim],
     face: Option<&Face>,
     metrics: bool,
+    no_queue: bool,
 ) -> Result<Answered, String> {
     use std::io::{BufReader, Write};
     use std::os::unix::net::UnixStream;
-
-    use crate::daemon::Ask;
 
     let dir = spec.dir();
     let files = Files::of(&dir);
@@ -716,6 +720,12 @@ fn ask(
     {
         return Ok(Answered::Cooling);
     }
+    // The daemon answers one ask at a time: a `--no-queue` run never
+    // lines up behind an ask it waits at the gate for — it drives its own
+    // server, ungated.
+    if no_queue && gate_waiting(&dir) {
+        return Err("the resident analyzer waits at the job gate".into());
+    }
     let stream = match UnixStream::connect(&files.socket) {
         Ok(stream) => stream,
         Err(_) => start(spec, &dir, &files)?,
@@ -725,18 +735,40 @@ fn ask(
     stream
         .set_read_timeout(Some(ANSWER_TIMEOUT))
         .map_err(|error| format!("socket setup failed: {error}"))?;
-    let mut line = serde_json::to_vec(&Ask {
-        roots: spec.roots.clone(),
-        aims: aims.to_vec(),
-        face: face.cloned(),
-        metrics,
-    })
-    .expect("serializes");
-    line.push(b'\n');
+    let line = ask_line(&spec.roots, aims, face, metrics, no_queue);
     (&stream)
         .write_all(&line)
         .map_err(|error| format!("request failed: {error}"))?;
     read_answer(&mut BufReader::new(&stream))
+}
+
+/// One ask's request line, newline included.
+#[cfg(unix)]
+fn ask_line(
+    roots: &[PathBuf],
+    aims: &[crate::Aim],
+    face: Option<&Face>,
+    metrics: bool,
+    no_queue: bool,
+) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&crate::daemon::Ask {
+        roots: roots.to_vec(),
+        aims: aims.to_vec(),
+        face: face.cloned(),
+        metrics,
+        no_queue,
+    })
+    .expect("serializes");
+    line.push(b'\n');
+    line
+}
+
+/// Whether the daemon of `dir` waits at the job gate for the ask it
+/// serves: its mark is down and its pid lives (a killed daemon's mark
+/// stays behind until its successor starts).
+#[cfg(unix)]
+fn gate_waiting(dir: &Path) -> bool {
+    Files::of(dir).gate_wait.exists() && crate::daemon_pid(dir).is_some()
 }
 
 /// Reads one daemon answer off `reader`: notes go to stderr, a metrics
@@ -852,7 +884,9 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
 
-    use super::{MAX_FACE_BYTES, direct_lease_request, fallback_line, read_face, up};
+    use super::{
+        MAX_FACE_BYTES, ask_line, direct_lease_request, fallback_line, gate_waiting, read_face, up,
+    };
     use crate::Files;
     use crate::Spec;
 
@@ -982,5 +1016,33 @@ mod tests {
             "the server pid lands on the lease only after track"
         );
         assert_eq!(request.source_bytes, None);
+    }
+
+    /// The ask line carries the run's `--no-queue`, so the daemon skips
+    /// the gate for this ask alone.
+    #[test]
+    fn the_ask_line_carries_no_queue() {
+        let roots = vec![PathBuf::from("/w/a")];
+        for no_queue in [false, true] {
+            let line = ask_line(&roots, &[], None, false, no_queue);
+            assert_eq!(line.last(), Some(&b'\n'));
+            let ask: crate::daemon::Ask = serde_json::from_slice(&line).expect("an ask");
+            assert_eq!(ask.no_queue, no_queue);
+            assert_eq!(ask.roots, roots);
+        }
+    }
+
+    /// A daemon waits at the gate while its mark is down and its pid
+    /// lives: a mark a killed daemon left behind never diverts a run.
+    #[test]
+    fn a_daemon_waits_at_the_gate_only_while_it_marks_and_lives() {
+        let dir = tempfile::tempdir().expect("daemon dir");
+        let files = Files::of(dir.path());
+        std::fs::write(&files.state, std::process::id().to_string()).expect("state");
+        assert!(!gate_waiting(dir.path()), "no mark");
+        std::fs::write(&files.gate_wait, b"").expect("mark");
+        assert!(gate_waiting(dir.path()), "a live daemon's mark");
+        std::fs::write(&files.state, "999999999").expect("dead pid");
+        assert!(!gate_waiting(dir.path()), "a dead daemon's mark");
     }
 }

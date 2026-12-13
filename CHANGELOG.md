@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `dartq analyze --no-queue` now skips the job gate when a resident
+  analyzer daemon serves the run. The flag only bypassed the gate inside
+  the client process, so the daemon still queued its server start (and an
+  idle server's slot) behind another job and told the user to rerun with
+  `--no-queue`. The ask now carries the flag: for that ask the daemon
+  books the server's memory without waiting and takes no slot, and the
+  next ask without the flag queues as before. A `--no-queue` run that
+  finds the daemon waiting at the gate for another ask runs its own
+  one-shot analysis server instead of queuing behind it.
+
 ## [0.1.35] - 2026-12-07
 
 ### Changed

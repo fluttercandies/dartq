@@ -320,6 +320,9 @@ pub(crate) struct Files {
     pub server_pid: PathBuf,
     /// The daemon's observability log ([`Files::event`]).
     pub events: PathBuf,
+    /// Present while the daemon's ask waits at the job gate: a
+    /// `--no-queue` run does not queue behind it.
+    pub gate_wait: PathBuf,
 }
 
 impl Files {
@@ -333,6 +336,7 @@ impl Files {
             busy: dir.join("busy.lock"),
             server_pid: dir.join("server.pid"),
             events: dir.join("events.log"),
+            gate_wait: dir.join("gate-wait"),
         }
     }
 

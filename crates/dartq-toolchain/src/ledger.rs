@@ -1340,17 +1340,32 @@ fn joins(request: &mut Request, dir: &Path) -> bool {
 /// gate says, recorded so every other admission sees it. Never released.
 /// `None` when the host has no ledger or the process bypasses it.
 #[must_use]
-pub fn book(mut request: Request) -> Option<Lease> {
+pub fn book(request: Request) -> Option<Lease> {
+    book_resident(Request {
+        release: None,
+        ..request
+    })
+}
+
+/// [`book`] for a resident: the lease keeps `request.release`, so the gate
+/// may release it while idle, and [`Lease::take_slot`] takes a slot for
+/// its later gated runs. A resident serving a `--no-queue` ask books this
+/// way instead of waiting in [`acquire`].
+#[must_use]
+pub fn book_resident(request: Request) -> Option<Lease> {
     if BYPASS.load(Ordering::Relaxed) {
         return None;
     }
-    let dir = ledger_dir()?;
-    fs::create_dir_all(&dir).ok()?;
+    book_in(&ledger_dir()?, request)
+}
+
+/// [`book_resident`] over an explicit directory (the tests' seam).
+fn book_in(dir: &Path, mut request: Request) -> Option<Lease> {
+    fs::create_dir_all(dir).ok()?;
     request.slot = false;
-    request.release = None;
-    let gate = open_gate(&dir).ok()?;
+    let gate = open_gate(dir).ok()?;
     gate.lock().ok()?;
-    hold(&dir, &request, request.bytes).ok()
+    hold(dir, &request, request.bytes).ok()
 }
 
 fn open_gate(dir: &Path) -> io::Result<File> {
@@ -3910,6 +3925,42 @@ mod tests {
         unsafe { std::env::set_var(CAP_ENV, "1") };
         assert_eq!(cap(3), 1);
         unsafe { std::env::remove_var(CAP_ENV) };
+    }
+
+    /// A resident's booking never waits under a full cap, yet stays what a
+    /// resident is: releasable while idle, and able to take a slot (in
+    /// line behind the holder) for a later gated run.
+    #[test]
+    fn a_resident_booking_skips_the_gate_and_keeps_its_release() {
+        let dir = tempfile::tempdir().expect("ledger dir");
+        let _holder = held(dir.path(), slot(Face::Test, "other", 1, true));
+        let release = Releasable {
+            pid: std::process::id(),
+            busy: dir.path().join("busy"),
+        };
+        let started = Instant::now();
+        let mut lease = book_in(
+            dir.path(),
+            Request {
+                release: Some(release.clone()),
+                ..slot(Face::AnalysisServer, "tree", 1, true)
+            },
+        )
+        .expect("booked at once");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!lease.holds_slot(), "a booking holds no slot");
+        assert_eq!(lease.record.release, Some(release));
+        let taken = lease.take_slot_with(
+            Instant::now() + Duration::from_millis(400),
+            &|| false,
+            |_| {},
+            roomy,
+            waits(SIZED_WAIT_DECAY),
+        );
+        assert!(
+            matches!(taken, Err(Error::Timeout { .. })),
+            "a later gated run still queues behind the holder: {taken:?}"
+        );
     }
 
     /// `track` rewrites a record only under the gate lock, so an admission
