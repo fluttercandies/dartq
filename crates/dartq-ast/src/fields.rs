@@ -226,7 +226,7 @@ pub enum PayloadField {
 }
 
 /// The payload fields of every kind, row per discriminant, in payload
-/// order — the single source of [`payload_len`](crate::kind::payload_len)
+/// order — the single source of `payload_len`
 /// and the name→index resolver behind the named accessors. The width
 /// transcript (`tests::COLLAPSE_MAP_WIDTHS`) pins every row's length.
 #[rustfmt::skip]

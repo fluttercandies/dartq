@@ -9,7 +9,7 @@
 //! protocol, the same request sequence, the same filter, order and exit
 //! tiers ([`report`]).
 //!
-//! * [`support`] gates the SDKs the resident path serves;
+//! * [`mod@support`] gates the SDKs the resident path serves;
 //! * [`snapshot`] is the request-time freshness check;
 //! * [`server`] drives one server child;
 //! * [`client`] is the `dartq analyze` side: find or start the daemon,
@@ -235,8 +235,8 @@ impl Spec {
     /// the server's `--cache` — that flag priced an empty dir into a fresh
     /// `EvictingFileByteStore` (~10× cold wall on a 50k-file corpus vs the
     /// shared `~/.dartServer` the stock oracle uses). The dir still carries
-    /// the roots file [`claim_cache`] writes for [`sweep`], the disk-budget
-    /// LRU marker [`crate::disk::used`] refreshes on each answer, and the
+    /// the roots file `claim_cache` writes for `sweep`, the disk-budget
+    /// LRU marker `crate::disk::used` refreshes on each answer, and the
     /// `peak_key` fallback when the worktree's git identity is unreadable.
     #[must_use]
     pub fn cache_dir(&self) -> PathBuf {

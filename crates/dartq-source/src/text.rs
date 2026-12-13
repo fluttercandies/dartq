@@ -42,7 +42,7 @@ use crate::content_id::{ContentId, content_hash};
 
 /// The largest source the engine accepts, in bytes.
 ///
-/// Positions in the engine's universe are 32-bit ([`SourceRange`],
+/// Positions in the engine's universe are 32-bit ([`crate::SourceRange`],
 /// [`crate::LineIndex`] line starts, UTF-16 offsets), and the binding
 /// constraint is not the raw offsets — those stay `<= len` — but the
 /// derived counts: a text of `len` bytes holds at most `len + 1` lines
@@ -50,7 +50,7 @@ use crate::content_id::{ContentId, content_hash};
 /// numbers stay inside [`u32`] exactly while `len + 1 <= u32::MAX`. The
 /// capacity is therefore one byte under the raw 4 GiB word, and a file of
 /// exactly [`u32::MAX`] bytes is rejected too. The intake gates
-/// ([`MappedRange::open`] at load, the engine's apply funnel at
+/// (`MappedRange::open` at load, the engine's apply funnel at
 /// residency) enforce this before any position is derived, so a resident
 /// text never breaches it.
 pub const MAX_SOURCE_BYTES: usize = u32::MAX as usize - 1;
@@ -255,7 +255,7 @@ pub(crate) fn strip_one_bom(bytes: &[u8]) -> &[u8] {
 /// (SIMD via `simdutf8`), content-hashed once. Files whose bytes are not
 /// valid UTF-8 fall back to the owned canonical form (rare); an empty file
 /// cannot be mapped and takes the owned path directly. Registering the
-/// text with a store is a separate [`SourceStore::put_text`] call — the
+/// text with a store is a separate [`crate::SourceStore::put_text`] call — the
 /// split is what lets the workspace walk take mappings in parallel and
 /// insert them serially in load order.
 ///

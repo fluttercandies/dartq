@@ -320,7 +320,7 @@ fn forward_flutter(argv: &[OsString], explicit: bool, resolve: FlutterResolve) -
 }
 
 /// The flutter binary a flutter face spawns for `resolve`, exactly as
-/// [`forward_flutter`] resolves it: the governing config's
+/// `forward_flutter` resolves it: the governing config's
 /// `build_cache.flutter` pin (none when the config is disabled or
 /// malformed — the face's own note reports a malformed one), then the
 /// face's chain. The `dartq test` engine runs a face's `test` line on

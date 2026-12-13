@@ -201,7 +201,7 @@ pub struct FixEvidence {
 
 /// One file's evidence set: the synthesis rows keyed by the engine pass's
 /// diagnostics. Files without rows never enter a set — the mirror of
-/// [`FileFixSet`].
+/// `FileFixSet`.
 #[derive(Debug, Clone)]
 pub struct FileEvidence {
     /// The file's discovery spelling (the fix set's key convention).

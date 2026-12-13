@@ -385,9 +385,9 @@ impl<'a> TypeSystem<'a> {
     /// of fresh variables and compares the results
     /// (`relateTypeFormals`, type.dart:430-492), including its
     /// bounds-compatibility leg (`(t, s) => t == s`, type.dart:271-273;
-    /// mirrored in [`Self::function_structurally_equal`] through
+    /// mirrored in `Self::function_structurally_equal` through
     /// [`Self::is_structurally_equal`], armed by the facts snapshot
-    /// exactly like [`Self::function_subtype`]'s leg).
+    /// exactly like `Self::function_subtype`'s leg).
     #[must_use]
     pub fn is_structurally_equal(&self, a: TypeId, b: TypeId) -> bool {
         if a == b {
@@ -715,7 +715,7 @@ impl<'a> TypeSystem<'a> {
     /// `InterfaceTypeImpl.asInstanceOf`), else the walk over supertype
     /// edges with live substitution — `None` when `target` is not a
     /// supertype of `from`. Iterative with a visited set; claims a pooled
-    /// walk unit like [`TypeSystem::interface_subtype`].
+    /// walk unit like `TypeSystem::interface_subtype`.
     ///
     /// # Panics
     ///

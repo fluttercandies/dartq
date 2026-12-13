@@ -244,7 +244,7 @@ pub struct SuperEdge {
 /// Equal-name runs (duplicate declarations are #120's
 /// `duplicate_definition` business, not a modeling event) stay contiguous
 /// and offset-ascending; [`Self::by_name`] probes them through
-/// [`Self::runs`], the id-ordered directory, not the row order.
+/// `Self::runs`, the id-ordered directory, not the row order.
 #[derive(Clone, Debug, Default)]
 pub struct FileIndex {
     decls: Vec<DeclRow>,
@@ -259,7 +259,7 @@ pub struct FileIndex {
 
 impl FileIndex {
     /// The equal-name run of `name`, if the file declares it: a binary
-    /// search over [`Self::runs`] (the id-ordered directory) lands the
+    /// search over `Self::runs` (the id-ordered directory) lands the
     /// run's start, and the run's extent comes off the rows themselves —
     /// equal ids are contiguous in the byte-canonical order (equal
     /// bytes), so an id-equality probe closes the slice, offset-ascending

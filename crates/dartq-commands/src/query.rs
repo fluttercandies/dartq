@@ -21,7 +21,7 @@
 //! this kind's.
 //!
 //! Every kind accepts the `Container.member` spelling (#2655): the last
-//! `.` splits the name ([`split_qualified`]), the bare join runs over the
+//! `.` splits the name (`split_qualified`), the bare join runs over the
 //! member segment, and the answer scopes to the declarations named
 //! `member` inside `Container` — the declaration rows to the container's
 //! own, the reference rows to the ones targeting them (the engine's

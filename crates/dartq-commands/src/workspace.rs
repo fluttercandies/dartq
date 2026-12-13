@@ -328,7 +328,7 @@ pub enum ResolveSdkError {
 /// 6. the fvm default (`~/.fvm/default`, or the pre-3.0 `~/fvm/default`) —
 ///    a Flutter root, resolved through its embedded SDK.
 ///
-/// A root the first three steps name must hold a usable SDK ([`Named`] on
+/// A root the first three steps name must hold a usable SDK (`Named` on
 /// anything else — a pinned root is honored, never silently swapped); the
 /// discovery steps simply miss. Every accepted root is canonicalized
 /// through [`dartq_sdk::dart_sdk_root`] — the loader's own probe — so the
@@ -1151,7 +1151,7 @@ pub enum WorkspaceFacesError {
     /// `package_config.json` is unreadable or unparseable.
     PackageConfig(String),
     /// `pubspec.yaml` is missing (an unparseable pubspec degrades —
-    /// [`load_pubspec_or_empty`]; a malformed `pubspec.lock` degrades to
+    /// `load_pubspec_or_empty`; a malformed `pubspec.lock` degrades to
     /// the lock-absent posture, never an error here).
     PubFaces(String),
 }
@@ -1180,7 +1180,7 @@ impl std::fmt::Display for WorkspaceFacesError {
 /// (`dartq compat`) owns the config-required posture; the analyze path
 /// matches the [`WorkspaceFacesError::PackageConfig`] variant into its
 /// degrade floor. A malformed `pubspec.yaml` degrades to the empty model
-/// ([`load_pubspec_or_empty`], the oracle's `Pubspec.parse` catch) instead
+/// (`load_pubspec_or_empty`, the oracle's `Pubspec.parse` catch) instead
 /// of refusing.
 ///
 /// # Errors

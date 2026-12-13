@@ -58,7 +58,7 @@
 //! places carries the md5 of each rewritten file's NEW bytes; with the
 //! ingest tree's md5 left in place, `Node.computeChanges` would see the
 //! rewritten dill as changed output and recompile the kernel on every
-//! fresh-tree hit (see [`patch_file_store`]).
+//! fresh-tree hit (see `patch_file_store`).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::fs;
@@ -163,7 +163,7 @@ pub struct MaterializeReport {
     /// makes flutter rerun the target that produces it.
     pub dill_omitted: u64,
     /// `.filecache` md5 records re-aimed at the bytes this run
-    /// rewrote (see [`patch_file_store`]).
+    /// rewrote (see `patch_file_store`).
     pub filecache_patched: u64,
     /// Final on-disk bytes of the materialized entry.
     pub total_bytes: u64,
@@ -259,7 +259,7 @@ pub fn rewrite_bytes(data: &mut Vec<u8>, old: &[u8], new: &[u8]) -> usize {
 /// segments, then `flutter_build/<name>` segments) before the run
 /// reports success; without that rewrite the skip would not survive the
 /// tree move. A `.filecache` the run places lands last, carrying the
-/// md5 of every file the run rewrote (see [`patch_file_store`]).
+/// md5 of every file the run rewrote (see `patch_file_store`).
 pub fn materialize(
     store: &CasStore,
     plan: &MaterializePlan,

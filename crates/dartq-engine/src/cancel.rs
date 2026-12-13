@@ -17,7 +17,7 @@ pub struct Cancelled;
 ///
 /// Checkpoints fire at library granularity — before each library recompute
 /// in `pipeline.rs` — and inside a library's recompute at member-file
-/// cadence through [`Checkpoint`], so a flip mid-library lands within a
+/// cadence through `Checkpoint`, so a flip mid-library lands within a
 /// bounded window instead of waiting out the whole recompute.
 /// No async runtime, no watcher thread: the M1 CLI constructs a
 /// never-cancelled token; the type exists for tests and the future daemon.

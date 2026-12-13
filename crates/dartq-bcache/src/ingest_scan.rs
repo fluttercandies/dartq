@@ -30,7 +30,7 @@
 //! ingest key — is re-referenced without reading a byte (its recorded
 //! class carried verbatim), and a recorded file flutter rewrote byte
 //! for byte is re-referenced after one read, so a warm run stores only
-//! what flutter actually changed (see [`reused_identity`]).
+//! what flutter actually changed (see `reused_identity`).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::ffi::OsStr;
@@ -448,7 +448,7 @@ pub fn dir_touched_since(dir: &Path, since: SystemTime) -> Result<bool> {
 
 /// One scanned ingest dir: every file, manifest-shaped and stamped,
 /// and the re-hashed subset — the ingest sources. A file whose identity
-/// a placed or prior record proves (see [`reused_identity`]) is no
+/// a placed or prior record proves (see `reused_identity`) is no
 /// source: its bytes are never read. `record` is the tree placement
 /// record's view of the same files (see [`crate::placement`]): every
 /// file under its fresh identity, with the hash of its on-disk bytes
@@ -764,7 +764,7 @@ fn vouched_by_content(
 /// materialization placed into the dir, and the tree's record of
 /// earlier ones (a same-tree hit places the dill verbatim, so a run
 /// that left it alone re-references it without reading tens of MB).
-/// Both feed [`reused_identity`] — verbatim placements only: a
+/// Both feed `reused_identity` — verbatim placements only: a
 /// cross-tree dill rewrite is re-read, as `frontend_server` rewrites the
 /// cache dill on every run anyway.
 ///
@@ -801,7 +801,7 @@ pub fn scan_test_cache(
 /// also holds the platform builds' trees, and a cache file this run
 /// did not write belongs to another config, so to another key. Each
 /// file is vouched like [`scan_test_cache`]'s and classified like a
-/// payload dill (see [`scan_kernel_cache`]).
+/// payload dill (see `scan_kernel_cache`).
 ///
 /// `None` when the dir is missing or this run wrote no kernel cache —
 /// a session that failed before its first compile finished, or one
@@ -940,7 +940,7 @@ fn is_kernel_cache(path: &Path) -> bool {
 /// dir's own `flutter_build/<name>` segment (a name that differs in
 /// another tree must be rewritten there, A4). Escaped spellings of the
 /// root are recognized as their own needles: depfiles escape spaces as
-/// `\ `, JSON escapes backslashes (see [`escaped_forms`]). A payload
+/// `\ `, JSON escapes backslashes (see `escaped_forms`). A payload
 /// dill (`app.dill`, `kernel_blob.bin`) is classified through its
 /// embedded `file://` URIs: the worktree-root URI occurring makes it
 /// [`RewriteKind::DillUris`]. Unlike the test face there is no foreign
@@ -972,13 +972,13 @@ fn is_kernel_cache(path: &Path) -> bool {
 /// ingest key whose replay name is this dir; `placed` the files this
 /// invocation's materialization placed into it, overlaid on the tree's
 /// placement record of earlier ones (see [`crate::placement`]). A file
-/// whose identity either record proves (see [`reused_identity`]) rides
+/// whose identity either record proves (see `reused_identity`) rides
 /// along as a manifest reference without being read — flutter's content
 /// validation touches stamp files on every warm run, and re-hashing a
 /// ~100 MB payload that provably was not written is pure overhead. A
 /// recorded file whose stamp moved is read, and still rides along when
 /// its bytes are the placed ones (flutter rewrote it byte for byte, see
-/// [`expected_bytes`]) or, for flutter's `FileStore` record, when it
+/// `expected_bytes`) or, for flutter's `FileStore` record, when it
 /// records exactly what the placement recorded in another order (see
 /// [`PlacedFile::content`]). Everything else is hashed (in parallel) and
 /// becomes an ingest source.

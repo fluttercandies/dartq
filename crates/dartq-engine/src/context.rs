@@ -377,7 +377,7 @@ impl Runtime {
     /// checks liveness and [`Runtime::close_context`] clears the queue — so
     /// the drain-time epoch lookup answers a live epoch. Drift (a miss)
     /// cannot panic: the closed slot answers the stale sentinel (see
-    /// [`drain_epoch`]), every task under it drops as stale at this drain,
+    /// `drain_epoch`), every task under it drops as stale at this drain,
     /// and the report's `stale_dropped` count carries the miss.
     #[must_use]
     pub fn drain(&mut self) -> DrainReport {

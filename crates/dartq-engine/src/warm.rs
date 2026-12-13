@@ -83,7 +83,7 @@ pub(crate) struct WarmPlan {
     skipped: u64,
 }
 
-/// What one [`Engine::warm_step`] did — the caller's re-queue decision.
+/// What one `Engine::warm_step` did — the caller's re-queue decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WarmStep {
     /// The plan is empty (or was never armed): nothing stays queued.
@@ -99,7 +99,7 @@ pub enum WarmStep {
     Cancelled,
 }
 
-/// The cumulative warm counters ([`Engine::warm_stats`]): items the lane
+/// The cumulative warm counters (`Engine::warm_stats`): items the lane
 /// produced (a cached face, the reachability map) and items it visited
 /// without work — no longer resident, already warm, or dropped by a
 /// budget pause.

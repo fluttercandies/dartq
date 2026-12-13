@@ -1198,7 +1198,7 @@ fn load_dep_unit(state: &mut EngineState, file: FileId) -> Vec<FileId> {
 /// the analysis runs: package universes, relative composition, generated
 /// faces). A conditional import/export contributes every branch, so the
 /// graph holds for any `-D` environment. Only files of **transparent**
-/// packages are walked (see [`transparent_packages`]); a target in an
+/// packages are walked (see `transparent_packages`); a target in an
 /// opaque package is an edge sink, never read. The reverse pass then
 /// floods from the seeds over the inverted edges (CSR, `u32` ids), and the
 /// entries it marks are the answer.

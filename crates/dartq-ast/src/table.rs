@@ -149,7 +149,7 @@ impl SyntaxTable {
     /// root.
     ///
     /// O(1): the answer is the parent column backfilled at freeze
-    /// ([`build_parents`]), not a walk.
+    /// (`build_parents`), not a walk.
     #[must_use]
     pub fn parent(&self, id: u32) -> Option<u32> {
         let parent = self.parents[id as usize];

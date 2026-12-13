@@ -11,18 +11,18 @@
 //! file byte store, and stays up across file additions and deletions
 //! (watch events) where the main server restarts.
 //!
-//! Correctness is the admission's ([`admit`]) and the host key's: only
+//! Correctness is the admission's (`admit`) and the host key's: only
 //! the proven options shape runs here, a host only ever serves the
 //! plugin sources it was built from (every request re-stats them,
-//! [`Sidecar::refresh`]), and every refusal, build failure, timeout or
+//! `Sidecar::refresh`), and every refusal, build failure, timeout or
 //! host fault runs the main server with its plugins — `dart analyze`'s
 //! own path — with the reason on the `--stats` line. The host's result
 //! cache reuses a library's plugin diagnostics only under the analyzer's
 //! own fine-grained requirement check and the process's recorded inputs
-//! ([`inputs`]); a live host whose inputs moved is restarted.
+//! (`inputs`); a live host whose inputs moved is restarted.
 //!
-//! Host work runs on its own thread ([`Job`]) under bounds scaled to the
-//! work ([`Limits`]): a request never waits on a build or a host past
+//! Host work runs on its own thread (`Job`) under bounds scaled to the
+//! work (`Limits`): a request never waits on a build or a host past
 //! them — the host's process tree is killed, a build in flight lands in
 //! the background for a later start.
 

@@ -386,7 +386,7 @@ impl<'a> Analysis<'a> {
     /// the declaration-side sibling of [`Analysis::resolve_constructor`]: a
     /// declaration carries no type-reference row to query, so the caller's
     /// own container name resolves through the same scope walk
-    /// ([`resolve_container`]). `selector` names a named constructor,
+    /// (`resolve_container`). `selector` names a named constructor,
     /// `None` the unnamed face (keyed by the container name, mirroring
     /// `resolve_constructor`).
     ///

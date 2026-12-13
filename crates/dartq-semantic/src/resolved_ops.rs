@@ -12,7 +12,7 @@
 //! over a curated `dart:core` face identical to [`crate::bounds`]'s
 //! builtin table.
 //!
-//! The element model's supertype edges are name-level ([`Container`]'s
+//! The element model's supertype edges are name-level (`Container`'s
 //! `superclass`/`with_clause`/`implements_clause` carry no written
 //! arguments), so each edge instantiates its target to bounds (the
 //! official raw-type posture, `instantiateToBounds`,
@@ -636,7 +636,7 @@ impl LibraryTypes {
     /// each file's registration walk precomputed once (parallel, before
     /// the fan-out) and replayed by every library that registers it.
     /// Either table may be `None` independently; a file the plan table
-    /// does not hold keeps the inline [`Registry::register_file`] walk —
+    /// does not hold keeps the inline `Registry::register_file` walk —
     /// outcomes are identical either way.
     pub fn build_with_tables(
         graph: &LibraryGraph,
@@ -1735,7 +1735,7 @@ impl ClosureEdges {
 /// `self.lib`'s scope, so the plan stores only the `len() > 1` census bit
 /// and the lookup stays inline at replay (it runs only for spellings
 /// several libraries declare — rare in practice). Files the table does
-/// not hold keep the inline walk through [`Registry::register`]'s
+/// not hold keep the inline walk through `Registry::register`'s
 /// fallback — correct, just unshared.
 #[derive(Default)]
 pub struct RegisterPlans(FxHashMap<FileId, FilePlan>);
@@ -3841,7 +3841,7 @@ impl<'a> ResolvedTypeOps<'a> {
     }
 
     /// The most work units one armed call spent — the budget-sizing
-    /// telemetry behind [`WORK_BUDGET_PER_CALL`]'s measured peak.
+    /// telemetry behind `WORK_BUDGET_PER_CALL`'s measured peak.
     pub fn ops_peak_work(&self) -> u32 {
         self.work_peak.get()
     }
@@ -5861,7 +5861,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
 
     /// [`TypeOps::head_lossy`] over the resolved lattice: a PREFIXED import
     /// target exports the spelling, so the flow layer's bare head is not
-    /// the class the source named ([`Self::head_overloaded`]).
+    /// the class the source named (`Self::head_overloaded`).
     fn head_lossy(&self, ty: FlowTy, names: &[Box<str>]) -> bool {
         self.head_overloaded(ty, names)
     }
@@ -5869,7 +5869,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
     /// [`TypeOps::head_foreign`] over the resolved lattice: a bare
     /// cross-file claim whose analyzed-library scope names a single
     /// declaration other than the registered slot
-    /// ([`LibraryTypes::head_collisions`]). A real declaration is in
+    /// (`LibraryTypes::head_collisions`). A real declaration is in
     /// scope, but this lattice cannot map it; both folds keep the
     /// name-level optimistic step (the under-report direction, #4294).
     fn head_foreign(&self, ty: FlowTy, names: &[Box<str>]) -> bool {
@@ -5878,7 +5878,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
 
     /// [`TypeOps::head_unattributable`] over the resolved lattice: a bare
     /// cross-file claim whose analyzed-library scope names no single
-    /// declaration ([`LibraryTypes::head_collisions`]) — the oracle's
+    /// declaration (`LibraryTypes::head_collisions`) — the oracle's
     /// `InvalidType` reference face (#4304).
     fn head_unattributable(&self, ty: FlowTy, names: &[Box<str>]) -> bool {
         self.collision_kind(ty, names) == Some(HeadCollision::Unattributable)
@@ -5989,7 +5989,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
 
     /// `TypeSystem.isAlwaysExhaustive` (type_system.dart:812-888) over
     /// the resolved hierarchy — the arm order is
-    /// [`Self::always_exhaustive_ty`]'s: `Null` splits completely,
+    /// `Self::always_exhaustive_ty`'s: `Null` splits completely,
     /// `bool`/enums and sealed classes close by their element faces, an
     /// extension type recurses into its representation ([:862-868]),
     /// `FutureOr<T>` into `T` ([:869-871]), a type parameter into its
@@ -6011,7 +6011,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
 
     /// Whether a pattern's written type resolves to `Invalid` (official
     /// `promoteForPattern`'s invalid arm, `flow_analysis.dart:7720-7723`):
-    /// the spelling maps through [`ResolvedTypeOps::map_scrutinee`], the
+    /// the spelling maps through `ResolvedTypeOps::map_scrutinee`, the
     /// same resolution the typed subtype ops use, so an unresolvable head
     /// and a registered container with a wrong written arity both answer
     /// `true` — the analyzer's `InvalidType` for the pattern's required
@@ -6064,7 +6064,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
     /// non-container declaration (a top-level function, variable or
     /// getter — own unit or import-swept), and no member of any
     /// registered container (the instance/static member face, name-keyed
-    /// over-approximation — [`LibraryTypes::invokable_members`]). A
+    /// over-approximation — `LibraryTypes::invokable_members`). A
     /// dart:core top-level facade name (`print`) refuses the same way:
     /// a call the official types through core is never the invalid face.
     fn call_head_unresolved(&self, name: u32, names: &[Box<str>]) -> bool {
@@ -6112,13 +6112,13 @@ impl TypeOps for ResolvedTypeOps<'_> {
     /// `dead_code` root); a name the registry misses AND the import scopes
     /// cannot resolve IS the oracle's `InvalidType` — a name the scopes
     /// do resolve (`non_containers`) maps opaque instead
-    /// ([`ResolvedTypeOps::opaque_decl`]), keeping the remainder live
+    /// (`ResolvedTypeOps::opaque_decl`), keeping the remainder live
     /// like the oracle's resolved class. The undefined-argument face
     /// folds the same way (#3443): `x is Box<Missing>` is the official's
     /// `Box<InvalidType>` — an interface whose argument positions answer
     /// through the 0c arm, so `Box<int> is Box<Missing>` deads the else
     /// while `Base is Box<Missing>` keeps both arms. The tested side's
-    /// arity veto recovers instead ([`Self::map_tested`]) — the
+    /// arity veto recovers instead (`Self::map_tested`) — the
     /// official's `Response<InvalidType>` keeps the test decidable. A
     /// fuel trip anywhere inside (#2636) keeps `from` whole — a tripped
     /// mapping's vacuous 0c arm must not bottom the remainder and dead a
@@ -6164,7 +6164,7 @@ impl TypeOps for ResolvedTypeOps<'_> {
     /// positions answer through the 0c arm at every depth, so
     /// `Box<int> is Box<Missing>` folds while `Base is Box<Missing>`
     /// stays live. The tested side's arity veto recovers
-    /// ([`Self::map_tested`]) — the official's `Response<InvalidType>`
+    /// (`Self::map_tested`) — the official's `Response<InvalidType>`
     /// keeps the question decidable (#2370).
     fn is_subtype_typed(
         &self,

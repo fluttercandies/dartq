@@ -160,7 +160,7 @@ pub fn parse_unit(source: &str, features: Features) -> ParsedUnit {
 
 /// The scan-less core of [`parse_unit`]: the same parser → arena walk over an
 /// already-scanned table, adopted by value. The semantic fold's context build
-/// scans each linted file with this bridge's production [`SCAN_CONFIG`] over
+/// scans each linted file with this bridge's production `SCAN_CONFIG` over
 /// the job's own bytes — adopting that table seals the unit with the parser's
 /// inserted tokens exactly as a fresh scan would (`TokenTable` is a pure
 /// function of the source bytes and the config), and removes the second scan

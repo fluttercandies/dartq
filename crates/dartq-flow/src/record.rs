@@ -1029,7 +1029,7 @@ impl<'t> Flow<'t> {
     /// The facts published since the previous [`Flow::mark_facts_published`],
     /// in publication order: one finished executable's rows at a time (the
     /// replay of an executable runs inside the parse, at
-    /// [`Flow::exec_end`]), source order within that executable.
+    /// `Flow::exec_end`), source order within that executable.
     ///
     /// # The live read-latch bridge (#3914)
     ///
@@ -1064,7 +1064,7 @@ impl<'t> Flow<'t> {
     /// reads a plain assignment's retraction removed from the fact stream
     /// (the `=`/`??=` target identifier — writing it makes it no read, so
     /// its `ReadType`/`PromotedRead`/`WhyNotPromoted` rows retract). The
-    /// type is the read-time [`Interp::promoted_type_of`] answer (the
+    /// type is the read-time `Interp::promoted_type_of` answer (the
     /// promoted chain head, or the declared face when unpromoted); an
     /// ordinary read needs no query — its rows ride the fact stream.
     ///
@@ -1116,7 +1116,7 @@ impl<'t> Flow<'t> {
     }
 
     /// Executables of this unit whose replay exhausted the step budget and
-    /// bailed (see [`crate::interp::STEP_BUDGET_PER_EVENT`]) — the bounded
+    /// bailed (see `crate::interp::STEP_BUDGET_PER_EVENT`) — the bounded
     /// marker the engine can count and surface. Zero on healthy units.
     #[must_use]
     pub fn bailed_executables(&self) -> u32 {
@@ -1135,7 +1135,7 @@ impl<'t> Flow<'t> {
     /// layer's initializer-derived static type for a `var`/`final`
     /// declarator, keyed on the declarator name token's offset. The fold
     /// adopts it at `InitializerEnd` when the written header left the
-    /// slot unknown ([`crate::interp::VarMeta`] keeps the same anchor);
+    /// slot unknown (`crate::interp::VarMeta` keeps the same anchor);
     /// the staged written-argument tree rides beside the head (#2506 —
     /// the `ArgListId::EMPTY` gate dropped every argument-bearing
     /// inference, and the Unknown read row downstream mis-fires the

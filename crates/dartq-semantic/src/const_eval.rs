@@ -1882,7 +1882,7 @@ const MAX_WRITE_DEPTH: u32 = 128;
 /// faces — numeric/string/bool/null literals (raw and cooked strings,
 /// escape-decoded, adjacent runs concatenated), parenthesized and
 /// conditional expressions, and Dart's binary/unary operator set — with
-/// the operator semantics evaluated by the same [`fold`] the captured
+/// the operator semantics evaluated by the same `fold` the captured
 /// trees take, so the two faces cannot drift. Everything else — any name
 /// the slice spells — answers [`WrittenValue::NotEvaluable`]: the slice
 /// alone cannot resolve it.
@@ -2749,7 +2749,7 @@ impl ConstCapture {
     /// expression even when the parser flagged the pattern — the
     /// never-matches judgment reads that evaluation). The window stays
     /// open: the caller's later close takes the same applied root and the
-    /// second [`Self::apply_unaries`] is a no-op.
+    /// second `Self::apply_unaries` is a no-op.
     pub fn peek_constant_pattern_root(&mut self) -> Option<Node> {
         if !self.top_is_constant_pattern() {
             return None;

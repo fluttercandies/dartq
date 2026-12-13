@@ -13,7 +13,7 @@
 //! reporting face (public, not `@visibleForTesting`, unreachable).
 //!
 //! The propagation graph is declaration-level, so the library-level
-//! import-cycle condensation ([`crate::cycle::Condensation`]) is not its
+//! import-cycle condensation (`crate::cycle::Condensation`) is not its
 //! substrate — a Tarjan pass over the declaration edges would add nothing
 //! a worklist propagation lacks (entry-reachability is plain graph
 //! reachability: one O(V+E) sweep, mark-before-push, every node enqueues
@@ -27,7 +27,7 @@
 //! the analyze only arms the rebuild (the same gate the eager build fired
 //! on — changed or removed residency, or any recomputed library), and the
 //! first [`crate::Engine::reachability`] read after it pays the build,
-//! salvaged per unit ([`build`]); every further read clones the standing
+//! salvaged per unit (`build`); every further read clones the standing
 //! map. An edit whose consumer never mounts the reachability lint pays
 //! zero for the pass. A read that lands after an apply no analyze has
 //! absorbed serves the standing map instead of building over in-flight
@@ -164,7 +164,7 @@ const PREVIEW_LIBRARY: &str = "package:flutter/src/widget_previews/widget_previe
 const VM_ENTRY_POINT: &[u8] = b"vm:entry-point";
 
 /// Per-declaration reachability flags for one analysis generation: one bit
-/// per capture declaration row, keyed by file. Built by [`build`] at the
+/// per capture declaration row, keyed by file. Built by `build` at the
 /// first read after an analyze moved the pass's inputs; read through
 /// [`crate::Engine::reachability`].
 #[derive(Debug, Default)]

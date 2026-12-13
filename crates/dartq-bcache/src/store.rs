@@ -18,9 +18,9 @@
 //!   place, never written in place.
 //! * `meta/` — bookkeeping: `used` (the running usage counter),
 //!   `gc-grace` (gc's walk-stability memo), `reclaim.lock` (the pin
-//!   lock, see [`CasStore::pin`]), and `detached/<hex>` — one marker per
+//!   lock, see `CasStore::pin`), and `detached/<hex>` — one marker per
 //!   blob a published manifest stopped referencing (see
-//!   [`CasStore::reclaim_detached`]).
+//!   `CasStore::reclaim_detached`).
 //!
 //! # Regenerability
 //!
@@ -85,7 +85,7 @@
 //! unreferenced — exactly what gc's in-flight window must spare, so it
 //! would linger for an hour per run. The ingest therefore marks each
 //! blob it detached, recording the blob's [`FileStamp`] once its own
-//! publish has landed, and [`CasStore::reclaim_detached`] takes a marked
+//! publish has landed, and `CasStore::reclaim_detached` takes a marked
 //! blob at once when three facts hold together: no manifest references
 //! it, its stamp still equals the marked one (no reuse touched it, no
 //! write replaced it since), and no pin is live. Pins are shared
@@ -377,7 +377,7 @@ impl CasStore {
     /// previous manifest for the key is replaced whole, and every blob it
     /// referenced that the draft drops is marked detached once the
     /// publish has landed — never deleted here (see
-    /// [`Self::reclaim_detached`]); the ingest holds a pin throughout. The
+    /// `Self::reclaim_detached`); the ingest holds a pin throughout. The
     /// draft is persisted as given, timestamps included.
     pub fn ingest(&self, draft: EntryManifest, sources: &[(PathBuf, BlobId)]) -> Result<()> {
         check_key(&draft.key)?;
@@ -451,7 +451,7 @@ impl CasStore {
     /// `budget_bytes` if it can, then deletes every blob no remaining
     /// manifest references.
     ///
-    /// The reclaim ([`Self::reclaim_detached`]) runs first and always —
+    /// The reclaim (`Self::reclaim_detached`) runs first and always —
     /// whatever the budget, and inside the walk-stability memo's window
     /// too — and its counts join the report's. A reclaim that fails
     /// leaves its blobs to the sweep below and to later passes: detach

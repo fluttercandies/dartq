@@ -4,7 +4,7 @@
 //! [`FileFacts`]. Warm runs are stat-driven: a file whose
 //! `(len, mtime, ctime, ino)` stamp matches the persisted index reuses its
 //! digest and facts without being read. A stamp taken within
-//! [`RACY_WINDOW`] of the file's mtime is never trusted (the "racy git"
+//! `RACY_WINDOW` of the file's mtime is never trusted (the "racy git"
 //! problem: a same-tick rewrite keeps the stamp), so such a file is
 //! re-read on the next run.
 //!

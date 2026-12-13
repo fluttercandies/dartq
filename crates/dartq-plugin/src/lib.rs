@@ -93,7 +93,7 @@
 //!   caller's output merge. No engine crate changes are required.
 //!   Official `analysis_server_plugin`-style plugins — plain pub packages
 //!   with a top-level `plugin` variable, declared in the options file's
-//!   top-level `plugins:` section — bridge through [`bootstrap`]: the
+//!   top-level `plugins:` section — bridge through [`mod@bootstrap`]: the
 //!   synthetic-package counterpart of the official server's generated
 //!   shared plugin entrypoint (see that module's docs), serving each
 //!   declared plugin over wire v1 through the host's import shim.

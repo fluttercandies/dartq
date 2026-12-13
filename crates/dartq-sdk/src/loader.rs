@@ -28,7 +28,7 @@ impl SdkSnapshot {
     /// containing `version`, `lib/libraries.json`, … — not a source
     /// checkout, and not a Flutter checkout: a Flutter root resolves to
     /// its embedded `bin/cache/dart-sdk` first, see
-    /// [`locate`](crate::locate)).
+    /// `locate`).
     ///
     /// The root resolves through [`crate::locate::dart_sdk_root`] before
     /// anything is read, so a symlinked root (an fvm `default` link), a

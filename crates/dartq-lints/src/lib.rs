@@ -91,7 +91,7 @@
 //!   checks dropped here follow the wave-3 `prefer_contains` precedent
 //!   (over-report on user classes with the same method name);
 //!   `no_wildcard_variable_uses` gained a binding table the engine collects
-//!   in the same DFS ([`engine::WildcardScope`], feature-gated).
+//!   in the same DFS (`engine::WildcardScope`, feature-gated).
 //! - alignment wave 3 (4, #315): `type_literal_in_constant_pattern` (core);
 //!   `null_closures`, `prefer_initializing_formals`, `unnecessary_this`
 //!   (recommended). Same documented-approximation discipline: built-in type

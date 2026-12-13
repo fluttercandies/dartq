@@ -307,7 +307,7 @@ pub fn run(
 
 /// [`run`] with an RSS budget on the child's whole process tree: `None` or
 /// `0` leaves it unbounded, a positive budget polls the tree once per
-/// [`RSS_POLL`] and kills it the first time it is over.
+/// `RSS_POLL` and kills it the first time it is over.
 ///
 /// # Errors
 ///

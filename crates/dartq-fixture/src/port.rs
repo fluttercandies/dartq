@@ -23,7 +23,7 @@
 //! content whose lines collide with the fixture header grammar, and a
 //! `code:` override naming anything but the class's lint. A class pinned to
 //! a language version (`with LanguageVersion219Mixin`) contributes the
-//! fixture-level `//- language:` header ([`pinned_version`]). The one
+//! fixture-level `//- language:` header (`pinned_version`). The one
 //! whole-file reject is a missing `lintRule` getter. `@FailingTest`
 //! methods are skipped, not rejected: they assert behavior the upstream
 //! itself knows is broken.

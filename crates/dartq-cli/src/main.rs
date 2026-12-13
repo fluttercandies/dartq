@@ -1350,7 +1350,7 @@ struct ExplainArgs {
     /// run's first hit of the code answers when `--file` is absent.
     #[arg(long, value_name = "CODE")]
     diagnostic: Option<String>,
-    /// The file[:line[:col]] the diagnostic hit sits on — narrows the
+    /// The `file[:line[:col]]` the diagnostic hit sits on — narrows the
     /// diagnostic face's selection.
     #[arg(long, value_name = "PATH[:LINE[:COL]]", requires = "diagnostic")]
     file: Option<String>,

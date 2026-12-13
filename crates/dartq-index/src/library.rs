@@ -306,7 +306,7 @@ impl LibraryIndex {
     /// (`extends`, `with`, `implements`, a mixin's `on`).
     ///
     /// The search lands the run's start off the id-ordered
-    /// [`Self::super_runs`] directory and closes the extent by row
+    /// `Self::super_runs` directory and closes the extent by row
     /// equality — equal `(file, name)` rows are contiguous in the stored
     /// canonical order (equal ids are equal bytes, and the canonical order
     /// groups a file's containers by their names' bytes).

@@ -1,5 +1,5 @@
 //! URI prefix rewriter for Dart kernel dill files (binary formats
-//! 124–138, see [`FORMAT_VERSIONS`]).
+//! 124–138, see `FORMAT_VERSIONS`).
 //!
 //! A `flutter test` kernel-cache dill embeds its tree's absolute URIs
 //! (`file://<project-root>/lib/main.dart`) in exactly two tables per

@@ -328,7 +328,7 @@ impl PackageTable {
     /// json`). The merged config keeps only one entry per name, so a
     /// same-named sibling root never survives as an entry — the walk's list
     /// is the only place every root still exists, and each gets its own
-    /// [`ContextUniverse`] exactly like an entry-discovered one.
+    /// `ContextUniverse` exactly like an entry-discovered one.
     ///
     /// # Errors
     ///
@@ -739,7 +739,7 @@ fn canonical_uri_memo(
     uri
 }
 
-/// The pure spelling computation behind [`canonical_uri_memo`] and
+/// The pure spelling computation behind `canonical_uri_memo` and
 /// [`UriResolver::canonical_uri`]: `package:` inside a package lib dir
 /// (deepest match wins), `file://` otherwise.
 ///

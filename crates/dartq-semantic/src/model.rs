@@ -149,7 +149,7 @@ impl Ty {
     /// projection (the analyzer's `getDisplayName`, type.dart:1425-1467).
     /// Record fields and named formals display in name-byte order — a
     /// deterministic total order over the interned texts, never the pool's
-    /// intern-arrival [`StringId`] order (see [`display_named`]).
+    /// intern-arrival [`StringId`] order (see `display_named`).
     /// [`Ty::Unknown`] renders empty — the diagnoser's message slots for
     /// unknown declared types.
     #[must_use]
@@ -536,7 +536,7 @@ impl RecordShapeId {
 /// (`({int a, int b})` == `({int b, int a})`), so equal shapes intern to
 /// one slot regardless of written order. The stored order is canonical
 /// only *within one pool*: ids follow interning (scheduler) order, so a
-/// run-stable renderer re-sorts by resolved text ([`display_named`]).
+/// run-stable renderer re-sorts by resolved text (`display_named`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordShape {
     /// Positional field types in source order.
@@ -613,7 +613,7 @@ pub struct FnShape {
     pub positional: Box<[Ty]>,
     /// Named formals `(name, type)`, sorted by [`StringId`] at intern —
     /// pool-local canonical, never a cross-run order (see
-    /// [`RecordShape::named`] and [`display_named`]).
+    /// [`RecordShape::named`] and `display_named`).
     pub named: Box<[(StringId, Ty)]>,
 }
 
@@ -1369,7 +1369,7 @@ impl<'a> FnSig<'a> {
 /// (~30-80 MiB); a boxed sorted slice costs exactly the key + value bytes,
 /// and a `u32`-keyed binary search answers the same lookups.
 ///
-/// Construction runs through [`NameMapBuilder`] (capture) or
+/// Construction runs through `NameMapBuilder` (capture) or
 /// `FromIterator` (restore) — both sort ascending and keep the **first**
 /// entry of a duplicate name, the capture-side keep-first rule (duplicates
 /// are the `duplicate_definition` log's business, not a modeling event).
@@ -2413,7 +2413,7 @@ pub struct AnonMethodInvocation {
 /// Built by [`crate::collector::collect`]; queried per library through
 /// [`crate::library`].
 ///
-/// Every column is exact-sized: the maps seal through [`NameMap::finish`]
+/// Every column is exact-sized: the maps seal through `NameMap::finish`
 /// and the order/log columns move into boxed slices at the collector's
 /// finish seam, so a finished model carries no `Vec` growth slack for its
 /// remaining lifetime (`Arc<FileElements>` behind residency — #2246).

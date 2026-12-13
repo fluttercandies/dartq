@@ -151,9 +151,9 @@ pub struct AnalyzeRun<'a> {
     pub libraries_analyzed: usize,
     pub libraries_from_cache: usize,
     /// One rendered warning-tier notice per telemetry event —
-    /// [`degrade_notice`] per
+    /// `degrade_notice` per
     /// [`dartq_engine::EngineEvent::ExperimentDegrade`] (#1311),
-    /// [`rejection_notice`] per span-capacity rejection (#1543: the
+    /// `rejection_notice` per span-capacity rejection (#1543: the
     /// discovery face's oversized rows and
     /// [`dartq_engine::EngineEvent::SourceRejected`] events). Warning-tier
     /// telemetry the faces print on their human streams (stderr). Never a
@@ -597,7 +597,7 @@ pub fn run_targets<'a>(
 /// the multi-target face's union (`dart analyze lib other_pkg`): every
 /// run's diagnostics remap onto one [`FileTable`], the merged set carries
 /// the oracle display order (severity, path bytes, offset, message —
-/// [`oracle_cmp`]'s keys, resolved through each run's own layout), and the
+/// `oracle_cmp`'s keys, resolved through each run's own layout), and the
 /// run facts sum across engines. `runs` stays alive inside: the merged
 /// layout delegates position lookups to the owning run's
 /// [`EngineLayout`].

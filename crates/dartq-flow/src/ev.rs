@@ -377,7 +377,7 @@ pub enum Ev {
     Bool {
         value: bool,
         /// The literal's own token: the header partition anchor
-        /// ([`crate::interp::ForBounds::build`]'s offset scan keys on
+        /// (`crate::interp::ForBounds::build`'s offset scan keys on
         /// spanned events — a bare `for (; false;)` condition has no
         /// other spanned event between the separators, so without this
         /// span the condition region reads empty and the loop folds as
@@ -782,7 +782,7 @@ pub enum Ev {
     ObjectPattern {
         /// The interned head type name.
         name: u32,
-        /// The written type-argument tree (arena index; [`EMPTY_ARGS`]
+        /// The written type-argument tree (arena index; `EMPTY_ARGS`
         /// when the head spells no arguments).
         args: u32,
     },

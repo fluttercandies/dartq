@@ -173,7 +173,7 @@ impl FileTable {
     /// decomposition's view into the path universe. Rows: the dense
     /// `FileId → Option<Arc<Path>>` slot arena at capacity, the
     /// `path → FileId` map's slot arena plus the canonical paths' own
-    /// `Arc<Path>` heap bytes, and the [`PathMemo`] spelling→canonical
+    /// `Arc<Path>` heap bytes, and the `PathMemo` spelling→canonical
     /// cache — its slot arena plus only those `Arc<Path>` keys that carry
     /// their own allocation (a canonical-keyed entry shares the value's
     /// lease, counted once in the `paths` family).

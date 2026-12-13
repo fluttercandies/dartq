@@ -41,7 +41,7 @@ pub(crate) fn narrow_u32(value: usize) -> u32 {
 /// [`dartq_language::FeatureSet`] ([`Features::from_feature_set`]) — one
 /// keyed fold over the generated registry, no hand-listed yaml mirrors —
 /// with the registration polarity carried by the gate table
-/// ([`crate::registry::REGISTRATION_GATES`]) and the in-body exemption
+/// (`crate::registry::REGISTRATION_GATES`) and the in-body exemption
 /// reads below. Features the caller does not know are treated per their
 /// shipped defaults; the caller pins the bits it wants to control (e.g.
 /// from `// @dart=` / experiment config).
@@ -109,7 +109,7 @@ impl Features {
 
     /// Derives the bits from a [`dartq_language::FeatureSet`] — one pass
     /// over the generated registry (`Feature::ALL`), each enabled feature
-    /// applied through [`Features::enable`], the single place a feature's
+    /// applied through `Features::enable`, the single place a feature's
     /// linter-visible stance lives. The stance match is exhaustive over
     /// the generated enum with no wildcard arm, so a re-vendored yaml
     /// entry without a lints stance fails compilation until it gets one.
@@ -185,7 +185,7 @@ impl Features {
     }
 
     /// Whether `feature` is enabled — the keyed lookup the registration
-    /// gates evaluate ([`crate::registry`]'s gate table resolves every
+    /// gates evaluate (`crate::registry`'s gate table resolves every
     /// entry through this face). Exhaustive over the generated enum: a
     /// re-vendored yaml entry without a stance arm fails compilation.
     #[must_use]
@@ -599,7 +599,7 @@ impl Unit<'_> {
 /// :36-48` — a missing or unparseable value never registers), so the spec
 /// stays `kinds: &[]` — no node dispatch — and the mounting layer joins the
 /// enable set with the pubspec fact, then runs this walk. Every `Metadata`
-/// row goes through [`check_annotation`] (which re-checks the version gate
+/// row goes through `check_annotation` (which re-checks the version gate
 /// per row) and a hit reports through the standard emit path, so the
 /// ignore suppression and `cannot-ignore` override ride along. An absent
 /// fact (`""`) is the registration bail.
@@ -1049,7 +1049,7 @@ fn path_is_generated(path: &Path) -> bool {
 /// dependency on it. Plain runs — test harnesses, embedded consumers
 /// without the shell — keep the #1353 silence on these names: the run
 /// epilogue's record never holds analyzer drops, so the verdict belongs
-/// here. Generated files stay silent ([`GENERATED_SUFFIXES`]).
+/// here. Generated files stay silent (`GENERATED_SUFFIXES`).
 #[must_use]
 #[expect(
     clippy::implicit_hasher,
@@ -1094,7 +1094,7 @@ pub fn unnecessary_ignore_analyzer_rows(
 }
 
 /// The late-join half of the `unnecessary_ignore` join (#1904): the
-/// mounting shell re-runs the join over the [`LATE_JOIN_RULES`] names,
+/// mounting shell re-runs the join over the `LATE_JOIN_RULES` names,
 /// fed `late_suppressed` — the drops its own breaking-version walk's
 /// ignore gate recorded ([`run_breaking_version_annotations`]'s second
 /// element). A citation that dropped a late row stays silent, one that
@@ -1540,7 +1540,7 @@ impl<'a> Check<'a> {
 
     /// The node's payload word named by `field` — the named read face over
     /// [`Check::payload`] (see [`SyntaxTable::field`]); the raw word, with
-    /// [`NONE_TOKEN`] filtering left to the caller. `None` only on a
+    /// `NONE_TOKEN` filtering left to the caller. `None` only on a
     /// kind/field mismatch, which the debug assert names.
     #[must_use]
     pub fn field(&self, id: u32, field: PayloadField) -> Option<u32> {

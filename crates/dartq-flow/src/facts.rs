@@ -471,7 +471,7 @@ pub enum PropertyNonPromotability {
 ///
 /// | Variant | Upstream | Payload | Context-row anchor |
 /// | --- | --- | --- | --- |
-/// | [`NonPromotionReason::ExplicitWrite`] | `DemoteViaExplicitWrite` | the write expression's span | the demoting write node — "Variable '<name>' could not be promoted due to an assignment" (`<name>` reads the fact row's own read span) |
+/// | [`NonPromotionReason::ExplicitWrite`] | `DemoteViaExplicitWrite` | the write expression's span | the demoting write node — "Variable '`<name>`' could not be promoted due to an assignment" (`<name>` reads the fact row's own read span) |
 /// | [`NonPromotionReason::Suspension`] | `DemoteViaSuspension` | the suspension node's span | the await/yield node — "…due to an 'await' or 'yield'" |
 /// | [`NonPromotionReason::PropertyInherent`] | `PropertyNotPromotedForInherentReason` | the inherent `why`; the `'<prop>'` spelling and declaration anchor come from the fact row's `name`/`receiver` | the property's declaration `nameOffset`, cross-file |
 /// | [`NonPromotionReason::PropertyConflict`] | `PropertyNotPromotedForNonInherentReason` | the fact row's `name`/`receiver` — the conflicting members are the consumer's element layer's answer | each conflicting element's `nameOffset`, cross-file |

@@ -219,7 +219,7 @@ impl LibraryClassModifiers {
 /// so even SDK use sites do not ignore dart:ffi modifiers), and the
 /// *use-site* library is either the SDK itself or predates class modifiers.
 /// The subtype-requirement family reads a second upstream copy without the
-/// carve-out ([`may_ignore_in_subtype_requirement`]).
+/// carve-out (`may_ignore_in_subtype_requirement`).
 #[must_use]
 pub fn may_ignore_class_modifiers(
     super_library: LibraryFeatureFacts,

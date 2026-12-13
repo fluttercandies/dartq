@@ -128,7 +128,7 @@ pub fn to_json(report: &query::ImpactReport) -> serde_json::Value {
 /// the report for `target`'s owning library as a hypothetical API-level
 /// change, then the environment section — the `dartq.yaml` contexts' ✓/✗
 /// rows over the affected set, or the one honest `default` row when the
-/// workspace declares none ([`environments_section`]).
+/// workspace declares none (`environments_section`).
 ///
 /// # Errors
 ///

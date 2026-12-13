@@ -42,7 +42,7 @@
 #![allow(clippy::semicolon_if_nothing_returned)]
 /// Per-library bundled extension-face source: `(dart: library name, the
 /// declaration excerpt)`. Each entry's library must be addressable — a name
-/// of the generated [`FLAT_LIBRARIES`] surface, so the consumer's synthetic
+/// of the generated `FLAT_LIBRARIES` surface, so the consumer's synthetic
 /// `<dart:{library}>` face file pairs with a library the graph build knows.
 pub static EXTENSION_FACE_SOURCES: &[(&str, &str)] = &[
     (

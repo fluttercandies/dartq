@@ -323,10 +323,10 @@ impl PersistedFacts {
 /// The persisted per-library semantic run (#4199): the cross-session half
 /// of the L3 reuse gate (`g485 W2`). The in-process gate compares the
 /// condensation fingerprint of a library's cycle against the fingerprint
-/// recorded in its [`LibraryResult`]; this payload carries that recorded
+/// recorded in its `LibraryResult`; this payload carries that recorded
 /// pair — the diagnostic rows plus the fingerprint they were computed
 /// under — into the L3 content store, keyed by
-/// [`library_run_key`]. A fresh process rebuilds the condensation from
+/// `library_run_key`. A fresh process rebuilds the condensation from
 /// replayed (or recomputed) facts, derives the same key for every
 /// invalidated library, and adopts the stored run when the embedded
 /// fingerprint equals the current one — the exact equality the
@@ -443,7 +443,7 @@ impl PersistedLibraryRun {
 /// (the CSR run tables `runs`/`name_runs`/`name_refs`, the id-ordered
 /// `super_runs` directory) are pure functions of the row tables, so the
 /// payload carries the rows only and [`LibraryIndex::assemble`]
-/// re-derives them at load — the same derivation [`LibraryBuilder::finish`]
+/// re-derives them at load — the same derivation `LibraryBuilder::finish`
 /// runs, keeping the two constructors column-identical by construction.
 ///
 /// Interned ids are process-local by contract, exactly as in

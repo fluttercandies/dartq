@@ -358,7 +358,7 @@ impl SourceStore for PooledSourceStore {
 /// The mapped-pool companion of [`ContentPool`]: same cross-store dedup
 /// contract (stores wired to one pool hold each distinct content exactly
 /// once between them, one refcounted slot per [`ContentId`]), but the slot
-/// is a [`Slot`] — a [`SourceText`] lease or raw bytes — so a
+/// is a `Slot` — a [`SourceText`] lease or raw bytes — so a
 /// [`PooledMappedSourceStore`]'s [`put_text`](SourceStore::put_text) shares
 /// the incoming mapping lease into the pool by refcount. Canonical file
 /// text stays on evictable page-cache pages instead of being copied onto

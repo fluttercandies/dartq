@@ -123,7 +123,7 @@ pub fn filter_defines(raw: &BTreeMap<String, String>) -> BTreeMap<String, String
         .collect()
 }
 
-/// The cache key of `inputs`: the blake3 of [`preimage`] as 64
+/// The cache key of `inputs`: the blake3 of `preimage` as 64
 /// lowercase hex digits.
 ///
 /// The key covers exactly what a tree carries before any build —

@@ -8,7 +8,7 @@
 //! the same package discovery — pub faces and package graph are built once,
 //! the engine reassembled per axis from its own snapshot. The resolution is
 //! the other faces' canonical assembly under the compat face's
-//! config-required posture ([`crate::workspace::package_assembly_strict`]):
+//! config-required posture (`crate::workspace::package_assembly_strict`):
 //! a pub-workspace member assembles the root's artifacts over the full
 //! member set, and the assembly's one stale-config advisory rides the
 //! notices stream (it is not an engine row, so it cannot enter the matrix);
@@ -71,7 +71,7 @@ pub enum CompatError {
 /// human-stream notices — the resolution's one stale-config advisory
 /// (rendered `note:`, never a matrix input) ahead of the axes'
 /// version-skew degrade notices (#1311), one rendered
-/// [`crate::analyze::degrade_notice`] per
+/// `crate::analyze::degrade_notice` per
 /// [`dartq_engine::EngineEvent::ExperimentDegrade`] event, axis order
 /// concatenated (bounded per axis: one event per unknown name per axis
 /// engine). The notices are the faces' human-stream telemetry; the report

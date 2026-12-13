@@ -2388,7 +2388,7 @@ impl Cache {
 
     /// Persist the stamp index, then prune the shared store's least
     /// recently used entries when it outgrew its bound (at most once per
-    /// [`PRUNE_EVERY`]).
+    /// `PRUNE_EVERY`).
     ///
     /// # Errors
     ///

@@ -1385,7 +1385,7 @@ impl LibraryGraph {
     /// The terminal declaration kind of the names-only SDK face entry
     /// `name` declared in `file` ([`LibraryGraphBuilder::declare_face`]) —
     /// the clause-legality fact for a declaration the element index never
-    /// models. `None` when the entry carries no kind (a plain [`declare`]
+    /// models. `None` when the entry carries no kind (a plain `declare`
     /// rig, or a real source declaration — those answer through the element
     /// index instead). One hash hit.
     #[must_use]

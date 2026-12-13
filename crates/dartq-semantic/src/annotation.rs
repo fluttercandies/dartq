@@ -64,7 +64,7 @@ use crate::model::Annotation;
 /// annotation spelling (as captured on a declaration site) names
 /// package:meta's `getter` for `lib` — the decl-site walk's gate. The
 /// site model keeps bare spellings, not resolved annotations, so the
-/// shadow/import legs of [`meta_face`] run against the raw text.
+/// shadow/import legs of `meta_face` run against the raw text.
 pub fn is_meta_spelling(
     spelling: &str,
     getter: &str,
@@ -329,7 +329,7 @@ pub fn is_core_deprecated(
 }
 
 /// [`is_core_deprecated`] over an already-resolved spelling — the
-/// declaration-site frontier's form (the unit's [`crate::model::DeclSite`]
+/// declaration-site frontier's form (the unit's `crate::model::DeclSite`
 /// annotation names carry no [`Annotation`] face).
 pub fn is_core_deprecated_spelling(
     spelling: &str,

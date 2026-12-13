@@ -11,7 +11,7 @@
 //! directory names the files declaring a name, the ref directory the
 //! libraries holding resolved uses of it.
 //!
-//! The token face ([`declaration_span`]) is the second family: a
+//! The token face (`declaration_span`) is the second family: a
 //! span-keyed read over the retained scan face (the state's token table),
 //! no index rows involved. It shares the same freshness contract — a pure
 //! read of the latest analyze's state — and re-derives the pure scan face

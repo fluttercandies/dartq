@@ -63,10 +63,10 @@ impl StringId {
 ///   allocated once on first use and never moved), so a read is two
 ///   acquire loads.
 /// - intern hits are served first from a per-thread front cache (bounded,
-///   cleared past [`FRONT_CAP`] entries, and tagged with the table's
+///   cleared past `FRONT_CAP` entries, and tagged with the table's
 ///   identity so one thread never serves another table's ids), so the
 ///   skewed hot names (`int`, `String`, `this`, …) never touch a lock.
-/// - front misses go to one of [`SHARDS`] cache-line-padded `RwLock` shards
+/// - front misses go to one of `SHARDS` cache-line-padded `RwLock` shards
 ///   picked by the text's hash; a shard miss mints under that shard's write
 ///   lock and re-checks, so racing workers still mint one id per text.
 ///
@@ -425,7 +425,7 @@ impl StringTable {
     /// length), and the leaked text arena blocks' exact sizes (the live
     /// text inside them is the shard maps' key lengths, so block slack
     /// shows as the difference). The per-thread `FRONT` caches are not
-    /// enumerable — their bound is [`FRONT_CAP`] entries per thread — so
+    /// enumerable — their bound is `FRONT_CAP` entries per thread — so
     /// the answer under-reports by the live threads' caches.
     ///
     /// O(distinct strings). Read-only, lock-taking on each shard's

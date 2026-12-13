@@ -154,7 +154,7 @@
 //! revalidates the whole-library replay (~1.0-1.5 s `analyze_ms` on a
 //! monorepo) to prove the tree quiet, every turn. The answer cache turns
 //! that proof around: the freshness walk has already stat'ed the tree at
-//! the drain seam ([`Session::refresh_workspace_state`]), so a base group
+//! the drain seam (`Session::refresh_workspace_state`), so a base group
 //! whose every request is a rendered analyze the cache holds under the
 //! current epoch answers from the cache and skips the engine turn whole —
 //! lookup strictly before the revalidation, never a partial one. The
@@ -1437,7 +1437,7 @@ impl Session {
     /// advisory push; the `dartq/analyze` pull never carries the row (#2657
     /// — the CLI's own document answers the pull). The verdict is stable
     /// across source edits; the config-input watch sweep is the only
-    /// mid-session re-evaluation ([`Self::refresh_workspace_advisory`]).
+    /// mid-session re-evaluation (`Self::refresh_workspace_advisory`).
     ///
     /// # Errors
     ///
@@ -1512,7 +1512,7 @@ impl Session {
     /// view's row and stays one per session; every `dartq/analyze` pull
     /// leads with the advisory row's current verdict, which only the
     /// config-input watch sweep re-evaluates
-    /// ([`Session::refresh_workspace_advisory`]).
+    /// (`Session::refresh_workspace_advisory`).
     ///
     /// # Errors
     ///
@@ -2295,7 +2295,7 @@ impl Session {
     /// truth.
     ///
     /// The batch is admitted atomically past the session live-path ceiling
-    /// ([`SESSION_MAX_LIVE_PATHS`], #1887) before anything is read or
+    /// (`SESSION_MAX_LIVE_PATHS`, #1887) before anything is read or
     /// staged: a batch that would push the engine's interned-path count
     /// past it stages nothing and answers [`SessionError::InvalidParams`]
     /// (the wire faces map it to `INVALID_PARAMS`; the notification faces
@@ -2306,7 +2306,7 @@ impl Session {
     ///
     /// [`SessionError::InvalidParams`] when the batch would push the
     /// session's distinct interned-path count past
-    /// [`SESSION_MAX_LIVE_PATHS`].
+    /// `SESSION_MAX_LIVE_PATHS`.
     pub fn queue_disk_changes(&mut self, paths: &[PathBuf]) -> Result<(), SessionError> {
         if paths.is_empty() {
             return Ok(());

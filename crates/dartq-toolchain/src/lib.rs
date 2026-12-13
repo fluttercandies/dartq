@@ -44,17 +44,17 @@ pub mod run_queue;
 #[cfg(unix)]
 pub mod proc;
 
-/// The machine-wide memory ledger every heavy face leases from (unix).
+// The machine-wide memory ledger every heavy face leases from (unix).
 #[cfg(unix)]
 pub mod ledger;
 
-/// Host memory: the available figure and the pressure level (unix).
+// Host memory: the available figure and the pressure level (unix).
 #[cfg(unix)]
 pub mod memory;
 
-/// Orphan defense: the per-process guard that takes a dead dartq
-/// process's children down, the startup sweep, and the process registry
-/// `dartq doctor processes` reads (unix).
+// Orphan defense: the per-process guard that takes a dead dartq
+// process's children down, the startup sweep, and the process registry
+// `dartq doctor processes` reads (unix).
 #[cfg(unix)]
 pub mod guard;
 

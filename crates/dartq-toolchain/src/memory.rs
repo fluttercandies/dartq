@@ -20,7 +20,7 @@
 //!   [`SWAP_STORM`]. Linux: PSI of the process's cgroup
 //!   (`memory.pressure`), else of the host (`/proc/pressure/memory`):
 //!   `full avg10 ≥ 10` critical, `full avg10 ≥ 2` or `some avg10 ≥ 50`
-//!   warn ([`psi`]); the same swap-storm raise.
+//!   warn (`psi`); the same swap-storm raise.
 //! * **Swap rate.** The rate needs two readings a second or more apart, so
 //!   every dartq process shares one window file under the ledger
 //!   directory: a short-lived CLI reads the rate the residents' ticks keep

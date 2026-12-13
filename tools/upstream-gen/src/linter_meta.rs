@@ -758,7 +758,7 @@ pub fn render_rule_meta(
     let mut out = String::with_capacity(4096 + rows.len() * 192);
     out.push_str("//! GENERATED lint rule metadata — DO NOT EDIT.\n");
     out.push_str("//! Regenerate with:\n");
-    let _ = writeln!(out, "//!   {REGEN}");
+    let _ = writeln!(out, "//!   `{REGEN}`");
     let _ = writeln!(
         out,
         "//! {pin_line} — conformance/pin.toml (verified by --check)."

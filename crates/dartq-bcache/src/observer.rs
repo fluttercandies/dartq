@@ -7,7 +7,7 @@
 //! through the SDK's absolute path, bypassing PATH, so no shim ever sees
 //! those invocations as commands. The outer shim closes the gap from
 //! above: while the wrapped flutter child runs, a background thread
-//! reads the process table IN PROCESS every [`POLL_INTERVAL`] — no `ps`
+//! reads the process table IN PROCESS every `POLL_INTERVAL` — no `ps`
 //! process is spawned — picks every argv that is a flutter process
 //! carrying an `assemble` command token, and feeds each NEWLY SEEN argv
 //! (deduplicated across polls by its blake3) through
@@ -30,7 +30,7 @@
 //! ONE element — the whitespace ambiguity of a `ps`-sourced line does
 //! not exist at this source, so kernel argv is captured without the
 //! join-variant enumeration (whitespace-split fixtures replayed
-//! through the [`collect`] test seam keep it, and the post-run name
+//! through the `collect` test seam keep it, and the post-run name
 //! check accepts exactly the variant whose dir materialized).
 //!
 //! # Miss-window honesty
@@ -56,7 +56,7 @@
 //! at one poll per 200 ms that was ~15% of a core for a child's whole
 //! lifetime (hours, for an interactive `flutter run`), now under
 //! 0.5%. The observer thread ends with a join capped at
-//! [`JOIN_TIMEOUT`]: a process-table read stuck in the kernel can cost
+//! `JOIN_TIMEOUT`: a process-table read stuck in the kernel can cost
 //! that build's uncollected captures (logged, then dropped), never the
 //! shim's return.
 //!
@@ -203,7 +203,7 @@ impl CaptureObserver {
     }
 
     /// Joins the thread and returns every capture it collected, sorted
-    /// by name. The join is capped at [`JOIN_TIMEOUT`]: on timeout the
+    /// by name. The join is capped at `JOIN_TIMEOUT`: on timeout the
     /// uncollected captures are dropped (with a note) and the shim
     /// returns — a process-table read stuck in the kernel never hangs
     /// the build's epilogue. The watch ends with this call.

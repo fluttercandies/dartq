@@ -13,11 +13,11 @@
 //! (either one is a `changeFile` in every driver, which re-analyzes the
 //! file's importers, plus an `addFile` in the driver whose root analyzes
 //! the path), and the first idle past the request's response completes
-//! it ([`Server::update`]: no idle the scheduler decided before the
+//! it (`Server::update`: no idle the scheduler decided before the
 //! change registered can follow that response).
 //!
 //! Every Dart file under the analysis roots carries an overlay from the
-//! first roots assignment's answer on ([`Server::protect`]; pushed after
+//! first roots assignment's answer on (`Server::protect`; pushed after
 //! it, not before, for the overlay file system's sake). The reason is the
 //! server's own file watcher: a deletion it sees for a file without an
 //! overlay runs `AnalysisDriver.removeFile`, which drops every
@@ -26,7 +26,7 @@
 //! `changeFile`, and the overlay's later removal re-analyzes exactly the
 //! files that referenced the path. The overlays hold the files' bytes as
 //! read under the stat the freshness baseline is checked against
-//! ([`Server::verify_overlays`]), so the server never analyzes content
+//! (`Server::verify_overlays`), so the server never analyzes content
 //! the daemon's diff cannot see change. A vanished file under the roots
 //! that holds no overlay (its read failed, or it lies past the overlay
 //! budget) is beyond this path: the daemon restarts the server. A server
@@ -786,7 +786,7 @@ impl Server {
     }
 
     /// Hands changed, added and vanished Dart files to the server — their
-    /// [`read_overlays`] — and waits for the analysis.
+    /// `read_overlays` — and waits for the analysis.
     ///
     /// # Errors
     ///

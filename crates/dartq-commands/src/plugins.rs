@@ -29,7 +29,7 @@
 //! bootstrap's one `dart pub get` (no sidecar starts there); the first
 //! spawn handshake lands inside
 //! [`PluginSet::cycle`]'s launch pass on the first cycle that has something
-//! to feed, and the cycle spends at most one [`DRAIN_BUDGET`] per plugin
+//! to feed, and the cycle spends at most one `DRAIN_BUDGET` per plugin
 //! waiting for findings.
 //!
 //! # Known-accepted postures (the daemon's rulings, carried over)
@@ -287,7 +287,7 @@ pub struct BootstrapOutcome {
 /// declarations stay the options face's rows and never reach a spawn),
 /// drops every declaration the pub-native discovery already resolved, and
 /// bootstraps the rest through the synthetic package
-/// ([`dartq_plugin::bootstrap`]: materialize, one `dart pub get`, generated
+/// ([`fn@dartq_plugin::bootstrap`]: materialize, one `dart pub get`, generated
 /// `startPlugin` entrypoints). The empty shapes cost nothing: an absent
 /// options file or an all-resolved declaration set returns the empty
 /// outcome without a host lookup or a pub run.
@@ -528,7 +528,7 @@ impl PluginSet {
     /// One analyze cycle against the plugins: pushes the engine's merged
     /// diagnostic set (the lints included by the caller), the cycle's
     /// analyzed file set, and the resolved per-plugin execution config;
-    /// waits [`DRAIN_BUDGET`] per live plugin for findings; and returns both
+    /// waits `DRAIN_BUDGET` per live plugin for findings; and returns both
     /// the findings (resolved onto resident files as engine `Diagnostic`s)
     /// and the crash rows (already engine `Diagnostic`s).
     ///
@@ -739,7 +739,7 @@ pub struct PluginBatch {
     /// The manifest name (the finding's provenance tag).
     pub name: String,
     /// The plugin's census codes to their rule attribution — the
-    /// diagnostic-family lookup ([`intern_code`]) and the per-directory
+    /// diagnostic-family lookup (`intern_code`) and the per-directory
     /// rule-level `diagnostics` gate's key; empty for a rule-less plugin.
     pub codes: FxHashMap<String, CodeMeta>,
     pub rows: Vec<PluginDiagnostic>,
@@ -806,7 +806,7 @@ fn configured_severity(
 /// posture the transport's own feed takes for unknown `FileId`s.
 ///
 /// `governing` is the loaded options set of the workspace's governing
-/// directories (`analyze.rs`'s [`loaded_options`]): the per-directory
+/// directories (`analyze.rs`'s `loaded_options`): the per-directory
 /// `plugins:` semantics apply at this conversion — a plugin serves only
 /// the directories whose own `plugins:` map declares it (a file under no
 /// governing directory falls back to the context root's merged

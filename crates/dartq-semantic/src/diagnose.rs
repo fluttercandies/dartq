@@ -42,7 +42,7 @@
 //! property-access tear-off shape). Only resolvable *functions and methods*
 //! produce `_element` counts — unresolved heads suppress, and the external
 //! (`dart:`) annotation heads answer through the frozen
-//! [`EXTERNAL_CORE_TYPE_PARAMS`] face. Getter- and field-headed
+//! `EXTERNAL_CORE_TYPE_PARAMS` face. Getter- and field-headed
 //! applications route to the `_function` row in the oracle
 //! (`type_instantiation_target.dart`, `InvocationTargetFunctionTypedExpression`:
 //! the head's static type is the getter's return type, and a function type
@@ -52,7 +52,7 @@
 //!
 //! The call-site argument-count family (`extra_positional_arguments[_could_be_named]`
 //! / `not_enough_positional_arguments`) rides the resolved-callee formals in
-//! [`Engine::check_arguments`]: the parser's argument total less the named
+//! `Engine::check_arguments`: the parser's argument total less the named
 //! entries decides the deficit against the required count and the surplus
 //! against the positional capacity, mutually exclusive
 //! (`resolveArgumentsToParameters`, upstream Dart SDK source,

@@ -19,7 +19,7 @@
 //! resolved-state location — writing session artifacts there never
 //! defines the package boundary (the discovery layer's rule), and a
 //! read-only checkout simply degrades: [`ensure`] answers
-//! [`Degrade::Standalone`] and the caller runs in-process, exactly the
+//! `Degrade::Standalone` and the caller runs in-process, exactly the
 //! pre-session behavior.
 //!
 //! Two simultaneous cold starters elect through an exclusive `flock` on
@@ -216,7 +216,7 @@ pub struct SessionTriple {
     /// The running binary's stamp (an upgrade is a different protocol
     /// generation).
     pub binary_stamp: String,
-    /// The environment fingerprint ([`identity`]): a digest over the
+    /// The environment fingerprint (`identity`): a digest over the
     /// facts a live daemon cannot reconcile in place — the dart
     /// executable itself. A `pub get`, an options edit, or a package
     /// config rewrite stays INSIDE the snapshot walk's freshness domain

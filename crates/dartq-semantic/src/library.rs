@@ -34,7 +34,7 @@
 //!
 //! # Interface-membership walk
 //!
-//! [`implements_interface`] answers the transitive supertype question a
+//! `implements_interface` answers the transitive supertype question a
 //! rule asks as `type.implementsInterface(name, library)` (upstream Dart
 //! SDK source, pkg/linter/lib/src/extensions.dart:324-331) over the
 //! declared supertype graph — the same name-level edge discipline the
@@ -73,7 +73,7 @@ use crate::model::{
 ///
 /// The index also carries the augmentation-fragment layer (#3418): the
 /// per-library element faces the container anchor answers with, built from
-/// the collected models on first use (see [`ElementFragments`]).
+/// the collected models on first use (see `ElementFragments`).
 #[derive(Debug, Default)]
 pub struct ElementIndex {
     files: FxHashMap<FileId, Arc<FileElements>>,

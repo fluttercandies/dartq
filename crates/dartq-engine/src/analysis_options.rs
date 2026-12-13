@@ -605,7 +605,7 @@ impl OptionsIssue {
     /// parse_model:1538-1545): an *initial* options file whose directory is
     /// not its context root declaring a top-level `plugins:` map reports at
     /// the section's value node (`plugins.span` — the whole map block;
-    /// [`section_value_anchor`] derives it). `context_root` renders in the
+    /// `section_value_anchor` derives it). `context_root` renders in the
     /// correction verbatim. The non-map section reports
     /// `invalid_section_format` instead and never reaches here.
     #[must_use]
@@ -8811,7 +8811,7 @@ pub fn is_known_diagnostic_code(name: &str) -> bool {
 /// faces' companion to [`is_known_diagnostic_code`]: that one answers the
 /// `analyzer.errors` key universe (the `name` field only), this one answers
 /// the citation match's second leg (see
-/// [`known_error_codes::UNIQUE_NAME_ALIASES`]).
+/// `known_error_codes::UNIQUE_NAME_ALIASES`).
 #[must_use]
 pub fn canonical_diagnostic_name(unique: &str) -> Option<&'static str> {
     known_error_codes::canonical_name(&unique.to_lowercase())

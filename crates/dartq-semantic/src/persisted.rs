@@ -391,7 +391,7 @@ pub struct PersistedContainer {
     #[serde(default)]
     pub type_param_bounds: Vec<PersistedTy>,
     /// Each type parameter's written variance modifier, parallel to
-    /// `type_param_names` ([`variance_code`] wire values; `0` = no modifier
+    /// `type_param_names` (`variance_code` wire values; `0` = no modifier
     /// written). Additive after the format shipped: a pre-field payload
     /// decodes empty, and the restore pads it back to the names' length with
     /// the legacy code — the additive-default posture (#3903).
@@ -751,14 +751,14 @@ pub struct PersistedAugTarget {
     /// The intro fragment's completeness bit (`*FragmentImpl.isComplete`) —
     /// the `declaration_already_complete` chain walk.
     pub is_complete: bool,
-    /// The constructor head's `errorRange` ([`AugTarget::head_range`]).
+    /// The constructor head's `errorRange` (`AugTarget::head_range`).
     pub head_range: Option<PersistedRange>,
     /// Additive after the format shipped: `default` so payloads persisted
     /// before the field existed decode span-less — the intro-side
     /// completeness walks skip a span-less row rather than anchor at a
     /// sentinel (the #539 additive-field discipline;
-    /// [`AugTarget::name_range`], `None` decodes to
-    /// [`AugTarget::MISSING_NAME_RANGE`]).
+    /// `AugTarget::name_range`, `None` decodes to
+    /// `AugTarget::MISSING_NAME_RANGE`).
     #[serde(default)]
     pub name_range: Option<(u32, u32)>,
 }

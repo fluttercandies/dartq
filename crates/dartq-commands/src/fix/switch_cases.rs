@@ -7,8 +7,8 @@
 //! The diagnostic's correction slot carries the first missing pattern
 //! text the witness engine rendered (the `{a2}` placeholder of the
 //! oracle's `correctionMessage` — "Try adding a default case or cases
-//! that match '<pattern>'." / "Try adding a wildcard pattern or cases
-//! that match '<pattern>'."); this family un-renders that text out of
+//! that match '`<pattern>`'." / "Try adding a wildcard pattern or cases
+//! that match '`<pattern>`'."); this family un-renders that text out of
 //! the message and writes one case arm per reported pattern through the
 //! upstream `insertCaseClauseAtEnd` placement (upstream Dart SDK source,
 //! `pkg/analyzer_plugin/lib/src/utilities/change_builder/change_builder_dart.dart`).

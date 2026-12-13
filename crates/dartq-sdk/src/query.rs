@@ -108,7 +108,7 @@ impl SdkSnapshot {
     }
 
     /// The flat existence face: resolves `library` (+ optional `part`)
-    /// against the generated [`FLAT_LIBRARIES`] table — the oracle's own
+    /// against the generated `FLAT_LIBRARIES` table — the oracle's own
     /// `dart:` library map, flat across all target segments (the vendored
     /// analyzer never consults platform flags for URI existence), which is
     /// the posture `dart analyze` answers `uri_does_not_exist` from.
@@ -122,7 +122,7 @@ impl SdkSnapshot {
     /// under the yaml's directory, unmapped names — including every name
     /// only the plain dart SDK tabulates — yield `None`.
     ///
-    /// [`FLAT_LIBRARIES`] is generated from the pinned oracle SDK — see
+    /// `FLAT_LIBRARIES` is generated from the pinned oracle SDK — see
     /// `tools/sdk-faces-gen`; the per-segment tables above stay authoritative
     /// for `dart.library.*` support values.
     #[must_use]
@@ -227,7 +227,7 @@ impl SdkSnapshot {
 ///
 /// The table is snapshot-independent SDK-source metadata — every SDK ships
 /// the same library files — so this face takes no `self`; it is a free
-/// function sibling of the [`FLAT_LIBRARIES`] table.
+/// function sibling of the `FLAT_LIBRARIES` table.
 #[must_use]
 pub fn deprecated_library_message(library: &str) -> Option<&'static str> {
     crate::metadata::DEPRECATED_SDK_LIBRARIES

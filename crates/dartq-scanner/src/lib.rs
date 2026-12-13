@@ -250,7 +250,7 @@ pub use keyword::{Keyword, KeywordStyle, keyword_from_str};
 pub use token::{Token, TokenKind, TokenTable};
 
 /// Scan configuration (isomorphic to the official `ScannerConfiguration`; two
-/// booleans only). Derived from a library's [`FeatureSet`] through
+/// booleans only). Derived from a library's `FeatureSet` through
 /// [`ScanConfig::from_feature_set`] — the lexical-stance fold; the lexer
 /// itself reads only the two plain bools and never touches `FeatureSet`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,9 +270,9 @@ impl ScanConfig {
         enable_augmentations: false,
     };
 
-    /// Folds a [`FeatureSet`] into the lexical gates — one pass over the
+    /// Folds a `FeatureSet` into the lexical gates — one pass over the
     /// generated registry (`Feature::ALL`), each enabled feature applied
-    /// through [`ScanConfig::enable`], the scanner's stance table. The
+    /// through `ScanConfig::enable`, the scanner's stance table. The
     /// match there is exhaustive over the generated enum with no wildcard
     /// arm, so a re-vendored yaml entry without a lexical stance fails
     /// compilation until it gets one. The official analogue: the CFE feeds

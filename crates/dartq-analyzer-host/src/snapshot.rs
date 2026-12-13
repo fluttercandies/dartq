@@ -18,7 +18,7 @@
 //! A snapshot is a sorted `(path, size, mtime)` vector: the diff is one
 //! linear merge, and the vector costs no hash buckets.
 //!
-//! The companion [`WalkPlan`] precomputes the walked root set and the
+//! The companion `WalkPlan` precomputes the walked root set and the
 //! config files the walk re-stats, so the watch substrate's journal
 //! update path (`watch::Freshness`) reuses the exact surface a full take
 //! covers — never a second derivation to drift apart.

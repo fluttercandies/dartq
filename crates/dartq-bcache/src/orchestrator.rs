@@ -104,12 +104,12 @@
 //!    first run did republish the entry under its own root (flutter
 //!    regenerated what it could not validate) moves the frame once,
 //!    and no later run in any tree moves it back while its bytes are
-//!    the ones its record claims ([`frame_only`]); a rerun that
+//!    the ones its record claims (`frame_only`); a rerun that
 //!    changed outputs always
 //!    re-ingests, so a hit can never freeze a stale entry. Then reclaim
 //!    the blobs the re-ingest detached from the entry (the test face's
 //!    kernel changes bytes on every run, so without this the store would
-//!    grow one kernel per run — see [`CasStore::reclaim_detached`]), or
+//!    grow one kernel per run — see `CasStore::reclaim_detached`), or
 //!    run the full gc when the store is over budget.
 //!
 //! Zero-config lives above this module: with no `build_cache` section
@@ -371,7 +371,7 @@ const SHIM_ENV: &str = "DARTQ_SHIM";
 /// The production [`FlutterRunner`]. The child stays in the shim's
 /// (foreground) process group — creating a separate group would sever
 /// Ctrl-C from it — and spawns with no environment tagging beyond
-/// stripping [`SHIM_ENV`]: the nested assemble invocations it triggers
+/// stripping `SHIM_ENV`: the nested assemble invocations it triggers
 /// are captured from the process table, not by the child's cooperation.
 ///
 /// While the child runs, SIGTERM/SIGHUP/SIGINT are forwarded to it

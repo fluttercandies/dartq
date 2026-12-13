@@ -21,7 +21,7 @@
 //! O(import directives), bounded by the input; there are no per-library maps
 //! and no string work on the hot path (rows are interned ids; clause name
 //! sets arrive sorted and setter-expanded from
-//! [`crate::library_graph::Combinators::build`], so filtering is binary
+//! `crate::library_graph::Combinators::build`, so filtering is binary
 //! search over `u32`s).
 //!
 //! The oracle filters during construction (`NamespaceBuilder

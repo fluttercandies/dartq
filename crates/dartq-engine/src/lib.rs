@@ -445,7 +445,7 @@ impl Engine {
     /// Batch probe of persisted lint rows (#4205): one read per
     /// `(content, fingerprint)` pair — the lints layer's row identity, the
     /// same pair its in-process memo keys on — answered from the L3 store
-    /// under [`state::persist::lint_rows_key`] (the fork dimensions the
+    /// under `state::persist::lint_rows_key` (the fork dimensions the
     /// fingerprint cannot see are folded engine-side, once per call). The
     /// payload bytes are the lints layer's own encoding; `None` per
     /// position when the store is disarmed, holds no entry, or the read
@@ -1483,7 +1483,7 @@ impl Engine {
     /// non-excluded subdirectory, the oracle's included-folder walk
     /// (`context_root.dart` `_includedFilesInFolder`). A bare no-pubspec
     /// context carries no package identity, so its single root is the
-    /// analyzed directory itself ([`state::context_roots`]) — the oracle's
+    /// analyzed directory itself (`state::context_roots`) — the oracle's
     /// `BasicWorkspace` context root, walked whole. A nested package root
     /// is walked by its own pass, never by its parent's, so each file is
     /// discovered once under its own package. The only built-in exclusion is the
@@ -1694,7 +1694,7 @@ impl Engine {
 
     /// The workspace's freshness stamp set (#4243): the stat-only walk
     /// over every input the rendered answer reads — every discovered
-    /// `.dart` file (the [`discover_root`] predicate, no bytes read),
+    /// `.dart` file (the `discover_root` predicate, no bytes read),
     /// every options entry's located file (the nested-options gap the
     /// context salt leaves), every package-table pubspec, and the
     /// consumed `package_config.json` — each stamped with the full
@@ -1861,8 +1861,8 @@ fn probe_answer_at(
 /// the probe's every input — the generation header, the feature-grants
 /// fingerprint, and the workspace stamps — straight from an assembled
 /// [`EngineConfig`], through the same derivations the assembled engine
-/// folds ([`generation_header`], [`state::EngineState::new`]'s options
-/// and grants, [`workspace_stamps`]), and probes the record store under
+/// folds (`generation_header`, `state::EngineState::new`'s options
+/// and grants, `workspace_stamps`), and probes the record store under
 /// `cache_root` without opening any store (the sidecar and blob read by
 /// path) and without constructing an engine. A hit lets the caller serve
 /// the recorded stdout before `Engine::new` and the store arms ever run;
@@ -2117,7 +2117,7 @@ impl Engine {
     /// The loaded options entries keyed at their governing directory — the
     /// context roots' own entries plus every nested options directory
     /// inside them ([`analysis_options::AnalysisOptions::for_roots`], the
-    /// same map [`Engine::option_issue_rows`] joins through). The CLI's
+    /// same map `Engine::option_issue_rows` joins through). The CLI's
     /// inner-options face walks it; the map is a hash, so callers order
     /// for themselves.
     pub fn options_entries(
@@ -2279,7 +2279,7 @@ impl Engine {
     }
 
     /// One bounded warm chunk — the `Tier::Background` producer
-    /// (rust-analyzer's `parallel_prime_caches` posture, [`warm`] module
+    /// (rust-analyzer's `parallel_prime_caches` posture, `warm` module
     /// docs for the targets and mechanics). Runs the plan's next slice:
     /// the reachability build if the memo needs one, else up to
     /// `WARM_STEP_FILES` scanned-face fills. `cancel` is the same
@@ -2582,7 +2582,7 @@ impl Engine {
     /// armed budget's 2 GiB tier-3, far above the staging face. Retention
     /// is per generation: this ingest's unclaimed entries stand across
     /// applies until claimed, shed, or replaced by the next ingest, which
-    /// is the documented exit list. [`WARM_START_STAGING_CAP`] bounds a
+    /// is the documented exit list. `WARM_START_STAGING_CAP` bounds a
     /// single pathological snapshot the same way; identities past the cap
     /// skip staging (an accelerator miss, never an output change).
     ///

@@ -21,7 +21,7 @@
 //!
 //! ## What stays stock
 //!
-//! The generated entry point registers one [`PlatformPlugin`] for the VM
+//! The generated entry point registers one `PlatformPlugin` for the VM
 //! runtime and then calls the stock runner's own `main`: configuration,
 //! `dart_test.yaml`, tag and platform selection, suite metadata, the
 //! engine, timeouts, retries and the JSON reporter are all `package:test`'s

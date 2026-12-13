@@ -41,7 +41,7 @@
 //! (keyword positions are quote-safe only there); the parse is paid once
 //! per `from_lints` call and only when one of their hits is present.
 //!
-//! The rows reach [`from_lints`] through the lints layer's diagnostic
+//! The rows reach `from_lints` through the lints layer's diagnostic
 //! face: [`collect_set`] parses each discovered file once through the
 //! layer's production entry ([`dartq_lints::parse_unit`] — the #355
 //! bridge) and runs the file's governing-options lint set — the same
@@ -58,7 +58,7 @@
 //! family (`unused_import`, `unused_local_variable`, `unused_shown_name`,
 //! `unused_catch_clause`, `unused_catch_stack`, `unused_label`) maps to
 //! span-exact mechanical rewrites through the same verify-then-anchor
-//! pipeline — [`from_semantic`] reads the code-keyed table
+//! pipeline — `from_semantic` reads the code-keyed table
 //! ([`crate::fix_table`]), and a hit whose slice does not verify drops
 //! rather than patches. The null-check family
 //! (`unchecked_use_of_nullable_value`, `invalid_assignment`,
@@ -93,7 +93,7 @@
 //!
 //! The same engine pass carries the syntax diagnostics, and the
 //! [`crate::fix_table`]'s [`FixSource::Parser`] rows serve them through
-//! [`from_parser`]: every parser code the official non-lint registry
+//! `from_parser`: every parser code the official non-lint registry
 //! serves with a mechanical producer (upstream Dart SDK source,
 //! `pkg/analysis_server/lib/src/services/correction/fix_internal.dart` —
 //! the `RemoveLexeme` modifier family, the keyword and comma deletions,
@@ -161,8 +161,8 @@
 //! # Provenance
 //!
 //! Every emitted row is tagged with its source: [`BUILTIN_SOURCE`] for
-//! [`from_lints`] rows, [`BUILTIN_SEMANTIC_SOURCE`] for [`from_semantic`]
-//! rows, and [`BUILTIN_PARSER_SOURCE`] for [`from_parser`] rows (all by
+//! `from_lints` rows, [`BUILTIN_SEMANTIC_SOURCE`] for `from_semantic`
+//! rows, and [`BUILTIN_PARSER_SOURCE`] for `from_parser` rows (all by
 //! construction, carried on the [`RuleFix`]), the plugin's
 //! manifest name for [`PluginFix`] rows. [`assists`] is the
 //! location-directed face over the plugin source alone (the built-in
@@ -205,17 +205,17 @@ use crate::lints::features_for;
 /// The patch document version.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// The provenance tag of every [`RuleFix`] row born of [`from_lints`]:
+/// The provenance tag of every [`RuleFix`] row born of `from_lints`:
 /// the dartq-lints layer's wired rules (the semantic rows carry
 /// [`BUILTIN_SEMANTIC_SOURCE`]; the plugin rows carry the plugin's
 /// manifest name instead).
 pub const BUILTIN_SOURCE: &str = "builtin-lint";
 
-/// The provenance tag of every [`RuleFix`] row born of [`from_semantic`]:
+/// The provenance tag of every [`RuleFix`] row born of `from_semantic`:
 /// the engine's semantic diagnostics — the mirror of [`BUILTIN_SOURCE`].
 pub const BUILTIN_SEMANTIC_SOURCE: &str = "builtin-semantic";
 
-/// The provenance tag of every [`RuleFix`] row born of [`from_parser`]:
+/// The provenance tag of every [`RuleFix`] row born of `from_parser`:
 /// the engine's syntax diagnostics, served against the official parser
 /// fix producers.
 pub const BUILTIN_PARSER_SOURCE: &str = "builtin-parser";

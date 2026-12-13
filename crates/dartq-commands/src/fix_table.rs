@@ -2680,8 +2680,8 @@ pub fn all_specs() -> &'static [FixSpec] {
     FIX_TABLE
 }
 
-/// Whether `code` is one of the engine-sourced codes [`crate::fix::from_semantic`]
-/// or [`crate::fix::from_parser`] materializes — the engine pass's early
+/// Whether `code` is one of the engine-sourced codes `crate::fix::from_semantic`
+/// or `crate::fix::from_parser` materializes — the engine pass's early
 /// filter (the table's semantic and parser rows are the set).
 #[must_use]
 pub fn is_engine_fix_code(code: &str) -> bool {

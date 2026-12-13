@@ -123,13 +123,15 @@ pub fn family(name: &str) -> Option<CodeFamily> {
 }
 
 // Per-code doc comments embed verbatim oracle message text — data, not
-// prose we may reformat, so doc-text lints are exempt.
+// prose we may reformat, so doc-text lints are exempt (rustdoc's too:
+// the messages carry bare URLs and `<T>`-style text).
 #[expect(clippy::doc_markdown)]
 mod generated_syntax {
     include!(concat!(env!("OUT_DIR"), "/syntax_codes_generated.rs"));
 }
 
 #[expect(clippy::doc_markdown)]
+#[allow(rustdoc::bare_urls, rustdoc::invalid_html_tags)]
 mod generated_analyzer {
     include!(concat!(env!("OUT_DIR"), "/analyzer_codes_generated.rs"));
 }

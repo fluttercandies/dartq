@@ -191,7 +191,7 @@ impl TypeTable {
     }
 
     /// Re-interns an interned type with the given projection — the table
-    /// primitive behind [`crate::TypeSystem::with_nullability`]. A nullability
+    /// primitive behind `crate::TypeSystem::with_nullability`. A nullability
     /// flip is one bit on the stored structure: the payload pools are already
     /// interned, so a dedup hit returns the existing id allocation-free and a
     /// miss shares them instead of copying. The fixed-projection unit kinds

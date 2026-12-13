@@ -913,7 +913,7 @@ impl EnableSet {
     /// Resolves machine names into the set. Unknown names are reported back
     /// verbatim (the caller decides whether that is an error — the oracle
     /// reports an undefined lint as a warning and keeps analyzing). An
-    /// umbrella name fans out to its member codes ([`UMBRELLA_RULES`]): the
+    /// umbrella name fans out to its member codes (`UMBRELLA_RULES`): the
     /// upstream `MultiAnalysisRule` registers once under the umbrella, so
     /// `linter.rules: {analyzer_public_api: true}` mounts every code the
     /// rule emits — here, every member spec.
@@ -1183,7 +1183,7 @@ pub(crate) use REGISTRATION_GATES as VERSION_GATES;
 /// refutation faces) — plus `use_build_context_synchronously`, which reads
 /// the fold's `AsyncContextUse` facts through
 /// [`crate::engine::Unit::async_context_uses`] instead of the query face.
-/// Enumerated like [`INCOMPATIBLE_RULES`]; membership is what mounts the
+/// Enumerated like `INCOMPATIBLE_RULES`; membership is what mounts the
 /// driver-side fold ([`mounts_semantics`]), and the pin test
 /// (`tests/registry_pin.rs`) holds the list against the accessor's readers.
 pub static SEMANTIC_RULES: &[&str] = &[

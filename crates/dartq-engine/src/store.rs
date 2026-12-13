@@ -21,7 +21,7 @@
 //! carries the moves — one absolute-value row per changed id per dirty
 //! flush (`set` with the full row, or `del`), appended O(changed) where
 //! the pre-journal flush rewrote O(residency) manifest bytes per flush.
-//! Every [`FLUSHES_PER_COMPACTION`] dirty flushes (and unconditionally at
+//! Every `FLUSHES_PER_COMPACTION` dirty flushes (and unconditionally at
 //! open, which has always paid one full manifest write) the books compact:
 //! the manifest rewrites from the in-memory truth and the journal is
 //! removed — manifest rename *first*, so any crash point recovers
@@ -38,7 +38,7 @@
 //!
 //! The store enforces a hard byte cap (`DEFAULT_SIZE_LIMIT`, the
 //! `--cache-size-limit` flag value in the CLI; [`parse_size_limit`] is the
-//! flag's grammar) and a books entry cap ([`MAX_BOOK_ENTRIES`], the RAM
+//! flag's grammar) and a books entry cap (`MAX_BOOK_ENTRIES`, the RAM
 //! bound the byte cap cannot provide): on [`ContentStore::open`] and after
 //! each write batch, unreferenced entries evict oldest-touch first
 //! (digest-ascending tie-break) until the total is at or under the byte cap
@@ -71,10 +71,10 @@
 //! Two crash classes leave files eviction can never see back: a blob whose
 //! rename landed but whose journal row never did (the writer died between
 //! the flush's blob write and its append — the manifest loads healthy, so
-//! the mtime rebuild never runs, and [`ContentStore::evict`] walks only
+//! the mtime rebuild never runs, and `ContentStore::evict` walks only
 //! booked rows), and `<id>.tmp` debris from a write torn before its
 //! rename. [`ContentStore::sweep_debris`] reclaims both, each file only
-//! past [`SWEEP_GRACE`] of mtime age — the timestamp class the books
+//! past `SWEEP_GRACE` of mtime age — the timestamp class the books
 //! already use (the rebuild reads the same field as `last_touch`). The
 //! grace covers the write-completion horizon: a blob renamed but not yet
 //! journaled becomes booked within one apply batch (the daemon's flush
@@ -277,7 +277,7 @@ pub fn answer_record_path(root: &Path, key: &[u8; 16]) -> PathBuf {
 
 /// A content blob's on-disk path under a store root: the two-hex shard
 /// directory, then the full hex name (#4260's unassembled probe reads
-/// blobs by path without opening the books; [`ContentStore::blob_path`]
+/// blobs by path without opening the books; `ContentStore::blob_path`
 /// delegates here, one spelling for both).
 #[must_use]
 pub fn answer_blob_path(root: &Path, id: &ContentId) -> PathBuf {
@@ -396,7 +396,7 @@ pub enum StoreError {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepReport {
     /// Off-books blobs removed: present on disk, absent from the books,
-    /// older than [`SWEEP_GRACE`].
+    /// older than `SWEEP_GRACE`.
     pub blobs_swept: u64,
     /// Bytes those blobs occupied.
     pub blob_bytes_freed: u64,
@@ -613,7 +613,7 @@ impl ContentStore {
     /// every caller runs after its puts (the engine flushes once per apply
     /// batch). No-op when nothing moved. The move set lands as journal
     /// rows — O(changed) bytes where the pre-journal flush rewrote the
-    /// whole manifest — and every [`FLUSHES_PER_COMPACTION`] dirty flushes
+    /// whole manifest — and every `FLUSHES_PER_COMPACTION` dirty flushes
     /// the journal compacts back into a full manifest rewrite.
     pub fn flush(&mut self) {
         if self.delta.is_empty() {
@@ -664,7 +664,7 @@ impl ContentStore {
     /// The gc-only integrity pass: reclaims what eviction can never see
     /// back — blobs on disk the books do not carry (a writer that died
     /// between its blob's rename and the journal append) and stale
-    /// `<id>.tmp` write debris. Both classes go only past [`SWEEP_GRACE`]
+    /// `<id>.tmp` write debris. Both classes go only past `SWEEP_GRACE`
     /// of mtime age, so a concurrent writer's in-flight files are never
     /// touched; booked blobs are not candidates at any age (eviction owns
     /// those, pin-gated). The books are neither read from nor written to

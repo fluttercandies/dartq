@@ -199,7 +199,7 @@ fn parent_dir(canonical: &Path) -> io::Result<&Path> {
 /// Runs the M0 pipeline over a discovered file set (see
 /// [`crate::discover::discover`]) — the bare-list face: no discovery
 /// targets are known, so the analysis root falls back to
-/// [`crate::pkg_label::common_root`] over the canonical set (the deepest
+/// `crate::pkg_label::common_root` over the canonical set (the deepest
 /// covering directory). Callers that still hold the targets the set was
 /// discovered from route through [`analyze_targets`] instead, whose root
 /// is the target directory itself.
@@ -218,7 +218,7 @@ fn parent_dir(canonical: &Path) -> io::Result<&Path> {
 /// # Errors
 ///
 /// Source read or UTF-8 decode failure, or a canonical path without a
-/// parent directory (defensive — see [`parent_dir`]).
+/// parent directory (defensive — see `parent_dir`).
 pub fn analyze_files(files: &BTreeSet<PathBuf>) -> Result<CheckRun, io::Error> {
     analyze_targets(&[], files)
 }
@@ -234,7 +234,7 @@ pub fn analyze_files(files: &BTreeSet<PathBuf>) -> Result<CheckRun, io::Error> {
 /// # Errors
 ///
 /// Source read or UTF-8 decode failure, or a canonical path without a
-/// parent directory (defensive — see [`parent_dir`]).
+/// parent directory (defensive — see `parent_dir`).
 pub fn analyze_targets(
     targets: &[PathBuf],
     files: &BTreeSet<PathBuf>,

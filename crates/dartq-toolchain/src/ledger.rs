@@ -59,7 +59,7 @@
 //!   anyone ([`crate::memory::sample`]). A job with no other job running
 //!   needs only its least in that figure (the reserve is the cushion for
 //!   a crowd); short even of that, it waits for the host
-//!   ([`Shortfall::Host`]).
+//!   (`Shortfall::Host`).
 //! * **Pressure.** The OS's level ([`crate::memory::sample`]): at warn a
 //!   slot job starts only while no other job runs, at critical nothing
 //!   starts; residents shed their idle state ([`Pressure::tick`]).
@@ -1874,23 +1874,23 @@ impl Pressure {
         self.pressed_since = None;
     }
 
-    /// The monitor's one tick. On cadence ([`PRESSURE_SAMPLE`]) it takes
+    /// The monitor's one tick. On cadence (`PRESSURE_SAMPLE`) it takes
     /// one host sample ([`crate::memory::sample`]) and acts by severity:
     ///
     /// * **Warn** (the kernel's level, a swap storm, PSI) is the steady
     ///   state of a busy Mac — it reads warn with gigabytes clean, and
     ///   shedding there only trades warm answers for cold starts (#4266,
     ///   #4269). It releases no resident: admission serializes heavy jobs
-    ///   ([`decide`]), the standby goes ([`Pressure::sheds_standby`]), and
+    ///   (`decide`), the standby goes ([`Pressure::sheds_standby`]), and
     ///   the idle window shortens ([`Pressure::idle_window`]).
     /// * **Short** — the available figure under the reserve
-    ///   ([`short_of`], the one real shortfall) — for [`PRESSURE_SUSTAIN`]
+    ///   (`short_of`, the one real shortfall) — for `PRESSURE_SUSTAIN`
     ///   releases every idle resident.
     /// * **Critical** — the kernel's or PSI's, or available under
     ///   [`critical_floor`] — releases every idle resident on its first
     ///   sample (#4274).
     ///
-    /// Every idle releasable resident quiet for [`PRESSURE_UNUSED`] goes
+    /// Every idle releasable resident quiet for `PRESSURE_UNUSED` goes
     /// (SIGTERM — each holder's own shutdown ladder), the caller last when
     /// `self_evictable` (an analyzer daemon in its idle loop, a session
     /// daemon hosting no client and not busy). Returns the released
@@ -1981,7 +1981,7 @@ impl Pressure {
     }
 
     /// Whether a warm standby (a spare server no request uses yet) goes:
-    /// the host read warn or worse, or short, for [`STANDBY_SUSTAIN`].
+    /// the host read warn or worse, or short, for `STANDBY_SUSTAIN`.
     #[must_use]
     pub fn sheds_standby(&self) -> bool {
         match (self.pressed_since, self.sampled) {
@@ -2056,9 +2056,9 @@ impl GrowthBrake {
 
     /// The one-second sample: `true` when the brake fires — the host sat
     /// under [`critical_floor`] or at critical pressure
-    /// ([`crate::memory::sample`]) for [`BRAKE_LOW_SAMPLES`] consecutive
+    /// ([`crate::memory::sample`]) for `BRAKE_LOW_SAMPLES` consecutive
     /// samples, `own_pid` owns the youngest active heavy holder in the
-    /// ledger, and no brake fired inside [`BRAKE_COOLDOWN`]. A sample the
+    /// ledger, and no brake fired inside `BRAKE_COOLDOWN`. A sample the
     /// OS cannot read is never low (fail-open: the budget path still
     /// bounds the tree's own RSS).
     pub fn check(&mut self, own_pid: u32) -> bool {

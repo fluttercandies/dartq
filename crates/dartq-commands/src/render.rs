@@ -65,12 +65,12 @@ pub fn write_lon(out: &mut impl Write, value: &Value) -> io::Result<()> {
 /// at every size.
 ///
 /// The row grammar is the encoder's own record-table form (the shape
-/// [`write_lon_face`] already pins for the analyzer-host `Row` face): the
+/// `write_lon_face` already pins for the analyzer-host `Row` face): the
 /// `diags` array is `[code sev file line col len msg;cell …]` at ≥2 rows and
 /// the single object at 1, because every row shares one schema — the codec's
 /// `should_use_table` gate always factors a ≥2-row uniform schema (seven
 /// fields ≥ 3). The scalar spellings reuse the ported codec rules below
-/// ([`lon_string`]/[`lon_number`]); each row renders into a reused scratch
+/// (`lon_string`/`lon_number`); each row renders into a reused scratch
 /// buffer flushed to `out`, so peak memory is one row, not the document.
 pub fn write_diags_lon(out: &mut impl Write, output: &AnalysisOutput<'_>) -> io::Result<()> {
     let root = output.files.analysis_root();

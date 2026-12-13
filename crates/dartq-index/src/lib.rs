@@ -20,7 +20,7 @@
 //!   workspace and references of a declaration — the `query symbol` CLI
 //!   pair (#123), answered through the name-keyed postings directories
 //!   (the `postings` module) instead of workspace scans — plus the fuzzy
-//!   discovery face ([`SymbolIndex::search_fuzzy`], the [`fuzzy`] module)
+//!   discovery face ([`SymbolIndex::search_fuzzy`], the `fuzzy` module)
 //!   over the same declaration directory, opt-in and exact-path neutral.
 //! * **Test graph** ([`TestGraph`]): the inverted `test_of` edges from test
 //!   files to the libraries they test — the `AffectedTests` join
@@ -213,7 +213,7 @@ impl SymbolIndex {
     }
 
     /// The fuzzy discovery face: every indexed declaration whose name
-    /// fuzzy-matches `query`, best-first (the [`fuzzy`] module's ranking
+    /// fuzzy-matches `query`, best-first (the `fuzzy` module's ranking
     /// spec — exact prefix, then word-boundary humps, then contiguous
     /// substring, then sparse subsequence; ties by name length, then name
     /// bytes), capped at [`fuzzy::RESULT_CAP`] rows.

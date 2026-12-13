@@ -18,7 +18,7 @@
 //!   SIGKILL. A child that exits on stdin EOF by itself (the plugin host)
 //!   is the first line; the guard is the line that holds for the ones that
 //!   do not (the analysis server ignores EOF). A guard that dies before
-//!   its owner is started again ([`supervise`]).
+//!   its owner is started again (`supervise`).
 //! * **Groups.** A process group is signaled whole only when dartq made it
 //!   ([`own_group`]: a watched child that leads its group, or an owner
 //!   whose dartq parent started it as a group leader) and every member is
@@ -345,13 +345,13 @@ pub fn sweep() {
 
 /// Takes down what `record` owns: each watched child still alive (the
 /// same start time) with its process tree. SIGTERM, then SIGKILL to
-/// whatever outlives [`GRACE`]; each pid is re-checked against the start
+/// whatever outlives `GRACE`; each pid is re-checked against the start
 /// time it had when it was picked right before each signal, so a pid
 /// recycled meanwhile is never hit. A group dartq made — a watched child
 /// that leads its own, or the owner's when [`Record::group`] holds and its
 /// pid was not reused — is signaled whole only while every member is a
-/// picked target ([`plan`]). Build daemons meant to outlive any one build
-/// ([`SPARED`]) are left alone, with their own trees.
+/// picked target (`plan`). Build daemons meant to outlive any one build
+/// (`SPARED`) are left alone, with their own trees.
 pub fn reap(record: &Record) {
     let roots: Vec<u32> = record
         .children

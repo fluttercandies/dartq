@@ -195,7 +195,7 @@ impl ParserFeatures {
     /// Folds a [`FeatureSet`] into the parser's plain flags.
     ///
     /// One pass over the generated registry (`Feature::ALL`), each
-    /// enabled feature applied through [`ParserFeatures::enable`] — the
+    /// enabled feature applied through `ParserFeatures::enable` — the
     /// single place a feature's parser stance lives. Version-derived
     /// enablement comes from the registry's `enabledIn`
     /// (`FeatureSet::for_language_version`); the caller can additionally
