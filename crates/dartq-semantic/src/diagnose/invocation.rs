@@ -15447,11 +15447,17 @@ impl<'a> Engine<'a> {
         // face's executable facts ride along for the parameter
         // substitution and the result-type write below (the call method's
         // own type parameters stand in for the element model's, and the
-        // call's declared return becomes the send's return face).
+        // call's declared return becomes the send's return face). A member
+        // send's callee is still the unmerged placeholder here, so its
+        // getter/field type reads through the classified receiver
+        // (`ctx.expression(ctx)` over `XPathExpression get expression`).
         let mut implicit_call: Option<(Ty, Box<[(StringId, Option<Ty>)]>)> = None;
         let formals = formals.or_else(|| {
             let row = self.rows.get(callee)?;
-            let ty = self.receiver_static_ty(row);
+            let ty = match (self.receiver_static_ty(row), send_recv) {
+                (Ty::UNKNOWN, Some(recv)) => self.accessor_face_for(&recv, row.name),
+                (ty, _) => ty,
+            };
             let (formals, ret, params) = self.implicit_call_face(ty)?;
             implicit_call = Some((ret, params));
             Some(formals)
