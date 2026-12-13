@@ -29,23 +29,28 @@ fn element_model_row_structs_stay_at_their_pinned_sizes() {
         "TopDecl budget: 16 + 32 + 12 + 12 + 8 + 16"
     );
 
-    // `MemberEntry`: payload = two boxed columns(32) + `Option<Box<Formals>>`
-    // (8) + two `Ty`(24) + `SourceRange`(8) + kind(1) + four modifier bools
-    // + type_params u16(2) = 79 bytes — 80 is the alignment floor, so flag
-    // packing has nothing to win.
+    // `MemberEntry`: payload = three boxed columns (`type_param_names`,
+    // the closure-solver `type_param_bounds`, the metadata star
+    // `annotations`: 48) + `Option<Box<Formals>>`(8) + two `Ty`(24) +
+    // the `name_range` anchor `SourceRange`(8) + kind(1) + seven modifier
+    // bools (augment, static, abstract, external, final, const,
+    // covariant) + type_params u16(2) = 98 bytes — 104 is the alignment
+    // floor, so flag packing has nothing to win.
     assert_eq!(
         size_of::<MemberEntry>(),
-        80,
-        "MemberEntry budget: 32 + 8 + 24 + 8 + 8"
+        104,
+        "MemberEntry budget: 48 + 8 + 24 + 8 + 16"
     );
 
     // `ExtensionFace`: payload = two `Option<StringId>`(16) + `Ty`(12) +
-    // boxed type-param names(16) + member `NameMap`(16) + nullability bool
-    // = 57 bytes — 64 is the alignment floor.
+    // three boxed columns (type-param names, the applicability gate's
+    // type-param bounds, the metadata star `annotations`: 48) + member
+    // `NameMap`(16) + nullability bool = 93 bytes — 96 is the alignment
+    // floor.
     assert_eq!(
         size_of::<ExtensionFace>(),
-        64,
-        "ExtensionFace budget: 16 + 8 + 12 + 16 + 16"
+        96,
+        "ExtensionFace budget: 16 + 12 + 48 + 16 + 4"
     );
 
     // `Annotation`: name(4) + `SourceRange`(8) + optional argument text(8) =
@@ -61,12 +66,13 @@ fn element_model_row_structs_stay_at_their_pinned_sizes() {
     // type-parameter name/bound columns, and the 0.1.21 wave's variance
     // and clause-argument columns `type_param_variances` /
     // `with/implements/on_clause_args`) + superclass(8) +
-    // superclass_args u32(4) + the scalar tail (kind, eleven modifier
-    // flags, type_params u16). A clause column reverting to an inline
-    // `Vec` re-adds 8 bytes per field and pushes this past the pin.
+    // superclass_args u32(4) + the scalar tail (kind, ten modifier
+    // flags, type_params u16: 13) = 297 bytes — 304 is the alignment
+    // floor. A clause column reverting to an inline `Vec` re-adds 8 bytes
+    // per field and pushes this past the pin.
     assert_eq!(
         size_of::<Container>(),
-        320,
-        "Container budget: 17*16 + 8 + 4 + 18 rounded to 8"
+        304,
+        "Container budget: 17*16 + 8 + 4 + 13 rounded to 8"
     );
 }
