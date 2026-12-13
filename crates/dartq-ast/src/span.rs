@@ -14,7 +14,7 @@
 //! (valid parses never read it; oracle face unchanged).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
-use dartq_scanner::{Token, TokenKind, TokenTable};
+use dartq_scanner::{Token, TokenTable};
 use dartq_source::utf16_len_of;
 
 use crate::kind::NodeKind;
@@ -50,7 +50,7 @@ fn assert_read_boundary(tokens: &TokenTable, ast: &SyntaxTable, id: u32) {
         && let Some(last) = token_at(tokens, range.end - 1)
     {
         debug_assert!(
-            last.kind != TokenKind::Eof,
+            last.kind != dartq_scanner::TokenKind::Eof,
             "node {id} spans the Eof sentinel (only a CompilationUnit may)"
         );
     }
