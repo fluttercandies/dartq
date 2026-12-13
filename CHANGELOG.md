@@ -22,6 +22,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left the internal-error panic hook installed after both returned, so any
   later panic in the process exited with code 4. The hook is now shared
   by every armed pass and removed when the last one returns.
+- The in-process engine (`--engine`) no longer reports
+  `argument_type_not_assignable` for a generic creation passed straight to
+  a parameter whose type fixes its type arguments: `f(const
+  Expression(null))` against `f(Expression<bool> e)` now infers
+  `Expression<bool>` from the parameter instead of the to-bounds
+  `Expression<Object>`.
+- The in-process engine no longer splits a named argument with a compound
+  value (`super(x: c ? 1 : 2)`) into extra positional arguments, which
+  reported a phantom `extra_positional_arguments` against an empty
+  parameter list.
+- The in-process engine now checks the arguments of an implicit `call`
+  through a getter or field (`ctx.expression(ctx)` over a getter whose
+  type declares `call`) against `call`'s parameters; the mismatch was
+  missed.
+- The in-process engine no longer reports `dead_code` for a `case null:`
+  that follows `case final v?:` in a switch over a nullable member read
+  (`switch (b.next)`).
 
 ## [0.1.35] - 2026-12-07
 
