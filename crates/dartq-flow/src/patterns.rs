@@ -437,7 +437,7 @@ impl Interp<'_> {
                     return;
                 }
                 let scrutinee_var = self.pattern_scrutinee();
-                let scrutinee_expr = self.pattern.as_ref().and_then(|p| p.scrutinee_ty);
+                let scrutinee_expr = self.matched_value_ty();
                 let (non_null, non_null_args) = match scrutinee_var {
                     Some(var) => {
                         let model = self.current.model(var);
@@ -487,7 +487,10 @@ impl Interp<'_> {
                     // it stands (official `_handleNullTestPattern`'s failure
                     // arm over an unpromotable value) and the matched state
                     // keeps itself — only the declared binder cares about
-                    // the face, which the expression's own type supplies.
+                    // the face, which the expression's own type supplies. A
+                    // switch over a member read (`switch (b.next)`) reads
+                    // the type its frame latched, a standalone context its
+                    // peeked expression's ([`Self::matched_value_ty`]).
                     None => {
                         let Some((ty, args)) = scrutinee_expr else {
                             return;
