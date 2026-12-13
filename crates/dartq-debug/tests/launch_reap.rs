@@ -79,6 +79,8 @@ fn failed_launches_reap_the_child() {
     // variant, not the timing.
     config.launch_timeout = Duration::from_secs(5);
 
+    // The stand-in dart books no memory in the user's own ledger.
+    dartq_toolchain::ledger::bypass();
     // SAFETY: this test binary holds exactly one test, so nothing else
     // reads or writes the environment concurrently.
     unsafe { std::env::set_var("DARTQ_DART", &silent) };

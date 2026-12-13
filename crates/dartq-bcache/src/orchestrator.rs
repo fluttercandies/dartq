@@ -2410,6 +2410,13 @@ fn gate(
     config: &ShimConfig,
 ) -> std::result::Result<Option<Gate>, String> {
     use dartq_toolchain::ledger::{self, Face, Request};
+    // In-process tests run ungated: the default ledger is the user's
+    // own, shared with the jobs they are running. Only an
+    // [`tests::isolated`] child, with a private ledger, takes the gate.
+    #[cfg(test)]
+    if std::env::var_os(tests::ISOLATED_ENV).is_none() {
+        return Ok(None);
+    }
     let Some((command, batch)) = shim_command(argv) else {
         return Ok(None);
     };
@@ -2642,7 +2649,7 @@ mod tests {
     const DIR_ALT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     /// Set in the child [`isolated`] starts: the test runs its body there.
-    const ISOLATED_ENV: &str = "DARTQ_TEST_ISOLATED";
+    pub(super) const ISOLATED_ENV: &str = "DARTQ_TEST_ISOLATED";
 
     /// Runs test `name` of this binary alone in a fresh child process with
     /// a private ledger (a fresh directory, room to spare, no inherited

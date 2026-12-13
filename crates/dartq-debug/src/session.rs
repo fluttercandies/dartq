@@ -2390,6 +2390,12 @@ impl DebugSession {
 #[cfg(unix)]
 fn book_app(config: &LaunchConfig) -> Option<dartq_toolchain::ledger::Lease> {
     use dartq_toolchain::ledger::{self, Face, Request};
+    // In-process tests book nothing in the user's own ledger: only the
+    // booking test's isolated child, with a private ledger, does.
+    #[cfg(test)]
+    if std::env::var_os("DARTQ_TEST_ISOLATED").is_none() {
+        return None;
+    }
     let cwd = config
         .cwd
         .clone()

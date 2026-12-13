@@ -650,6 +650,12 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
     let max_percent = crate::memory_max_percent(yaml.as_ref());
     let mut busy = Busy::open(&layout.dir.join("busy.lock"));
     let mut pressure = dartq_toolchain::ledger::Pressure::default();
+    // In-process tests sample no pressure outside an isolated child: the
+    // monitor would release holders of the user's own ledger.
+    #[cfg(test)]
+    let monitored = crate::tests::gate_under_test();
+    #[cfg(not(test))]
+    let monitored = true;
     // The daemon leads its own process group (`spawn_server`): when it
     // dies — SIGKILL included — the guard takes the group down.
     dartq_toolchain::guard::lead("session-daemon", &root.display().to_string());
@@ -797,7 +803,7 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
         // complements the job gate: the gate releases idle residents only
         // when an admission needs the memory; the monitor gives it back
         // before anyone has to ask.
-        if hosting(&session) == 0 && !busy.held {
+        if monitored && hosting(&session) == 0 && !busy.held {
             for victim in pressure.tick(std::process::id(), max_percent, true) {
                 let _ = events.append(
                     "session",
@@ -903,6 +909,10 @@ struct PeakOnExit(String);
 #[cfg(unix)]
 impl Drop for PeakOnExit {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if !crate::tests::gate_under_test() {
+            return;
+        }
         dartq_toolchain::ledger::record_peak(
             &self.0,
             dartq_toolchain::ledger::Face::Session,

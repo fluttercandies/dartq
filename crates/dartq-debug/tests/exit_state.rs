@@ -141,6 +141,8 @@ fn failed_calls_name_their_exit_in_order() {
         pause_timeout: Duration::from_secs(5),
         ..SessionConfig::default()
     };
+    // The stand-in dart books no memory in the user's own ledger.
+    dartq_toolchain::ledger::bypass();
     // SAFETY: this test binary holds exactly one test, so nothing else
     // reads or writes the environment concurrently.
     unsafe { std::env::set_var("DARTQ_DART", &dart) };

@@ -348,7 +348,7 @@ pub fn resolve_sdk_root(dir: &Path, explicit: Option<&Path>) -> Result<PathBuf, 
     if let Some(named) = named {
         return named_sdk_root(&named);
     }
-    if let Some(named) = config_sdk_root(dir)? {
+    if let Some(named) = config_sdk_root(dir, env::home_dir().as_deref())? {
         return named_sdk_root(&named);
     }
     if let Some(root) = fvmrc_sdk_root(dir, env::home_dir().as_deref()) {
@@ -400,9 +400,10 @@ fn named_sdk_root(named: &Path) -> Result<PathBuf, ResolveSdkError> {
 }
 
 /// The `dartq.yaml` step: the governing config's `sdk:` locator, resolved
-/// to a candidate root (`None` when no config or no declaration).
-fn config_sdk_root(dir: &Path) -> Result<Option<PathBuf>, ResolveSdkError> {
-    let Some(config) = crate::config::discover(dir)
+/// to a candidate root (`None` when no config or no declaration). `home`
+/// holds the global tier (`None`: none).
+fn config_sdk_root(dir: &Path, home: Option<&Path>) -> Result<Option<PathBuf>, ResolveSdkError> {
+    let Some(config) = crate::config::discover_with(dir, home)
         .map_err(|error| ResolveSdkError::Config(format!("dartq.yaml unreadable: {error}")))?
     else {
         return Ok(None);
@@ -3135,19 +3136,20 @@ mod tests {
     }
 
     /// The `dartq.yaml` step: the governing config's `sdk:` locator names
-    /// the root (project-declared, so the machine's global tier cannot
-    /// interfere), and an unusable locator is the config tier's own error.
+    /// the root (project-declared, resolved with no global tier, so the
+    /// machine's `~/.dartq/dartq.yaml` cannot interfere), and an unusable
+    /// locator is the config tier's own error.
     #[test]
     fn the_config_sdk_step_resolves_the_declared_locator() {
         let root = workspace("ws_sdk_config", &[]);
         fs::write(root.join("dartq.yaml"), "version: 1\nsdk: path:sdk\n").expect("config");
         assert_eq!(
-            config_sdk_root(&root).expect("the config step"),
+            config_sdk_root(&root, None).expect("the config step"),
             Some(root.join("sdk"))
         );
 
         fs::write(root.join("dartq.yaml"), "version: 1\nsdk: \"fvm:\"\n").expect("bad locator");
-        match config_sdk_root(&root) {
+        match config_sdk_root(&root, None) {
             Err(ResolveSdkError::Config(message)) => {
                 assert!(message.contains("empty fvm version"), "{message}");
             }
