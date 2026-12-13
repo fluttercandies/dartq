@@ -34,6 +34,10 @@ E2E_WORK="$(mktemp -d /tmp/dqe.XXXXXX)"
 E2E_WORK="$(cd "$E2E_WORK" && pwd -P)"
 export XDG_CACHE_HOME="$E2E_WORK/cache"
 mkdir -p "$XDG_CACHE_HOME"
+# The job-gate ledger follows XDG_CACHE_HOME unless these name another
+# one: an inherited directory, slot token or cap would put the suite's
+# jobs back in the user's ledger, or under the user's cap.
+unset DARTQ_LEDGER_DIR DARTQ_LEDGER_TOKEN DARTQ_MAX_CONCURRENT
 
 FAILS=()
 SKIPS=()

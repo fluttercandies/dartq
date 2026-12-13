@@ -161,8 +161,19 @@ fi
 # lint set is options-governed (no options file = no lints enabled), so the
 # options file below enables exactly the rule fixme.dart trips.
 work="$(mktemp -d "${TMPDIR:-/tmp}/dartq-schema-sweep.XXXXXX")"
+# The dartq processes below run against a home of their own: a private
+# job-gate ledger, no global dartq.yaml, empty caches. The sweep checks
+# output shapes, so its verdict must not depend on the user's config or
+# wait behind the user's jobs in the shared ledger. The cost: those
+# processes no longer coordinate memory with the user's jobs (the host
+# memory checks still apply), acceptable for this tiny fixture. Under
+# /tmp: a session socket relocated under the home's cache must fit
+# SUN_LEN, and the per-user TMPDIR is too deep.
+dq_home="$(mktemp -d /tmp/dqs.XXXXXX)"
+dq_env=(env -u XDG_CACHE_HOME -u DARTQ_LEDGER_TOKEN -u DARTQ_MAX_CONCURRENT
+  HOME="$dq_home" DARTQ_LEDGER_DIR="$dq_home/ledger")
 cleanup() {
-  rm -rf "$work"
+  rm -rf "$work" "$dq_home"
 }
 trap cleanup EXIT
 
@@ -307,7 +318,7 @@ for diag in doc.get("diagnostics", []):
 PYEOF
 face cli-check-machine-parity
 rc=0
-"$DARTQ_BIN" check --engine --format json "$probe_file" >"$work/probe.json" 2>"$work/probe.err" || rc=$?
+"${dq_env[@]}" "$DARTQ_BIN" check --engine --format json "$probe_file" >"$work/probe.json" 2>"$work/probe.err" || rc=$?
 chk "error fixture exits 3 (ERRORS)" [ "$rc" -eq 3 ]
 chk "envelope carries three diagnostic rows (one per directive)" \
   jq_eq "$work/probe.json" '.diagnostics | length' 3
@@ -331,17 +342,17 @@ chk "reconstructed rows are byte-identical to the oracle machine output" \
 # The retired faces: the machine value and the verbosity flag are usage
 # errors on the CLI now (the freeze that #2606 cast).
 rc=0
-"$DARTQ_BIN" check --engine --format machine "$fx" >/dev/null 2>"$work/retired-machine.err" || rc=$?
+"${dq_env[@]}" "$DARTQ_BIN" check --engine --format machine "$fx" >/dev/null 2>"$work/retired-machine.err" || rc=$?
 chk "--format machine is retired: usage error 64" [ "$rc" -eq 64 ]
 rc=0
-"$DARTQ_BIN" check --engine --format json --verbosity concise "$fx" >/dev/null 2>&1 || rc=$?
+"${dq_env[@]}" "$DARTQ_BIN" check --engine --format json --verbosity concise "$fx" >/dev/null 2>&1 || rc=$?
 chk "--verbosity is retired: usage error 64" [ "$rc" -eq 64 ]
 
 clean_dir="$work/clean"
 mkdir -p "$clean_dir"
 printf 'void main() {}\n' >"$clean_dir/main.dart"
 rc=0
-"$DARTQ_BIN" check --engine --format json "$clean_dir" >"$work/clean.txt" 2>/dev/null || rc=$?
+"${dq_env[@]}" "$DARTQ_BIN" check --engine --format json "$clean_dir" >"$work/clean.txt" 2>/dev/null || rc=$?
 chk "clean fixture exits 0" [ "$rc" -eq 0 ]
 chk "clean json face prints exactly the empty-diagnostics envelope" \
   [ "$(cat "$work/clean.txt")" = '{"version":1,"diagnostics":[]}' ]
@@ -351,7 +362,7 @@ end_face
 json_out="$work/check.json"
 face cli-check-json
 rc=0
-"$DARTQ_BIN" check --engine --format json "$fx" >"$json_out" 2>/dev/null || rc=$?
+"${dq_env[@]}" "$DARTQ_BIN" check --engine --format json "$fx" >"$json_out" 2>/dev/null || rc=$?
 chk "error fixture exits 3 (ERRORS)" [ "$rc" -eq 3 ]
 chk "single-line envelope" [ "$(wc -l <"$json_out" | tr -d ' ')" -eq 1 ]
 chk "version is the frozen 1 (the envelope's version alias)" jq_eq "$json_out" '.version' 1
@@ -524,7 +535,7 @@ PYEOF
 rpc_jsonl="$work/rpc.jsonl"
 echo
 echo "== [$label] driving the daemon session (budget ${TIMEOUT_SECS}s)"
-if ! DARTQ_SWEEP_TIMEOUT="$TIMEOUT_SECS" python3 "$work/rpc_drive.py" \
+if ! "${dq_env[@]}" DARTQ_SWEEP_TIMEOUT="$TIMEOUT_SECS" python3 "$work/rpc_drive.py" \
   "$DARTQ_BIN" "$fx" "$SDK" "$work/steps.json" "$rpc_jsonl" \
   2>"$work/transport.err"; then
   echo "schema-freeze-sweep: daemon transport failed (environment error); stderr:" >&2
