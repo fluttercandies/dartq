@@ -34,6 +34,7 @@ members = [
     "crates/dartq-toolchain",
     "crates/dartq-bcache",
     "tools/conformance",
+    "tools/ide-upstream",
     "tools/sdk-faces-gen",
     "tools/upstream-gen",
 ]

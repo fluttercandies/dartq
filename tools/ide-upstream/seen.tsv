@@ -1,0 +1,194 @@
+# fact	anchor	value	verdict	versions	note — maintained by `ide-upstream record`;
+# verdicts: verified | same | changed | pending (see tools/ide-upstream/src/main.rs)
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_createContextRoots	ea7de5b32a824e31	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_createContextRootsIn	5937375af074b9af	verified	3.13.7,3.14.0-296.0.dev,3.14.5	3.13 proof (D): IDE exclusions no longer reach contexts (glob.rs module docs)
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_createContextRootsIn	f98adfac84a998c0	verified	3.12.2	
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_getExcludedGlobs	525a422903f99476	verified	3.13.7	3.13 proof (D): exclusions from options.excludePatterns
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_getExcludedGlobs	631268fcab9662d8	same	3.14.5	as 3.13 (verified): exclude patterns as AnalysisOptionsExcludePattern objects (excludePatterns2), same pattern strings
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_getExcludedGlobs	7a125a242e836ec2	pending	3.14.0-296.0.dev	
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_getExcludedGlobs	84a9610d5177a3ad	verified	3.12.2	
+analyzer.context-root-excluded	sdk:pkg/analyzer/lib/src/dart/analysis/context_root.dart#ContextRootImpl/_isExcluded	68a3ccb7e60ce511	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+analyzer.context-root-excluded	sdk:pkg/analyzer/lib/src/dart/analysis/context_root.dart#LocatedGlob	b1ade497bd9a23cf	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+analyzer.line-info	sdk:pkg/analyzer/lib/source/line_info.dart#LineInfo	682116fd9670ee44	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+analyzer.line-info	sdk:pkg/analyzer/lib/source/line_info.dart#LineInfo	6e65b87c5e465a37	same	3.10.9,3.9.4	as 3.11: helpers absent, fromContent/getLocation unchanged
+analyzer.line-info	sdk:pkg/analyzer/lib/source/line_info.dart#LineInfo	c3a9144eab41af2f	same	3.11.6	3.12 added helper methods (lineNumberDifference, onSameLine, getOffsetForLine); fromContent/getLocation unchanged
+analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	003a8e4830c18da9	same	3.10.9	reporter API differs; same diagnostics on the same forms
+analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	1108472d458052e7	verified	3.11.6,3.12.2	
+analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	absent	pending	3.13.7	
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	9c412cdd03a3d30b	same	3.11.6	_FileChange renamed
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	a367daa3bbce7b82	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	d15d4c00a78ff1b1	same	3.10.9,3.9.4	_FileChange renamed; signature bookkeeping absent (fine-deps only)
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriverScheduler/_run	573550e04c6e5caa	same	3.13.7,3.14.0-296.0.dev,3.14.5	adds _hasDiscardedMemoryExpensiveData reset only
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriverScheduler/_run	5b0edc824da14436	verified	3.12.2	
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriverScheduler/_run	738308f863857004	same	3.10.9	as 3.11.6
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriverScheduler/_run	915d9e2dad1dca48	same	3.11.6	event-queue pump cadence (timer vs work duration) and idle memory discard differ; apply-changes/decide-status step after _hasWork.signal unchanged
+analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriverScheduler/_run	b10a6ac6f790655e	same	3.9.4	as 3.11.6; _statusSupport.transitionToWorking inline
+glob.semantics	dep:glob:lib/glob.dart#Glob/matches	e932e65ba488cb80	verified	2.1.3@6866f9b1,2.1.3@7f986eaa,2.1.3@7fec8be9,2.1.3@87270e60,2.1.3@fd7cc89a,2.2.0@3614ce06,2.2.0@d87eaf79	
+glob.semantics	dep:glob:lib/src/ast.dart	20afe538a5e86191	verified	2.1.3@6866f9b1,2.1.3@7f986eaa,2.1.3@7fec8be9,2.1.3@87270e60,2.1.3@fd7cc89a	
+glob.semantics	dep:glob:lib/src/ast.dart	6a5e7aced0d01998	changed	2.2.0@3614ce06,2.2.0@d87eaf79	glob 2.2.0 (Dart 3.14): `**/` may match zero directories and option expansion is bounded; glob.rs implements 2.1.3, which matches a subset, so on 3.14 holds_analyzed over-refuses (safe); exact parity needs the 2.2.0 rule (handoff)
+glob.semantics	dep:glob:lib/src/parser.dart	e09e1867691dd491	verified	2.1.3@6866f9b1,2.1.3@7f986eaa,2.1.3@7fec8be9,2.1.3@87270e60,2.1.3@fd7cc89a,2.2.0@3614ce06,2.2.0@d87eaf79	
+legacy.analysis-errors	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#NotificationManager/sendAnalysisErrors	aa61eb590688ea69	changed	3.14.0-296.0.dev,3.14.5	with editorClientCapabilities.publishDiagnostics the legacy server sends lsp.notification(publishDiagnostics) instead of analysis.errors (legacy.rs SDK gate)
+legacy.analysis-errors	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#NotificationManager/sendAnalysisErrors	eb91e3994673c7ed	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+legacy.edit-get-assists	sdk:pkg/analysis_server/lib/src/handler/legacy/edit_get_assists.dart#EditGetAssistsHandler/handle	fae4228901a5c015	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.edit-get-assists	sdk:pkg/analysis_server/lib/src/plugin/result_merger.dart#ResultMerger/mergePrioritizedSourceChanges	c2e9ffd52c2557f1	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.edit-get-fixes	sdk:pkg/analysis_server/lib/src/handler/legacy/edit_get_fixes.dart#EditGetFixesHandler/handle	6c0192b54c29d8d2	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.edit-get-fixes	sdk:pkg/analysis_server/lib/src/plugin/result_converter.dart#ResultConverter/convertAnalysisErrorFixes	d2265477270ea0fd	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.server-error	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/sendServerErrorNotification	1abc647176d2a0e4	same	3.10.9,3.9.4	stack trace message composition only; still sends server.error
+legacy.server-error	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/sendServerErrorNotification	f84a788223b124c6	verified	3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+legacy.set-roots	sdk:pkg/analysis_server/lib/src/handler/legacy/analysis_set_analysis_roots.dart#AnalysisSetAnalysisRootsHandler/handle	274643a97ddd46ae	verified	3.13.7,3.14.0-296.0.dev,3.14.5	3.13 proof: forwards roots to plugin isolates (setAnalysisSetAnalysisRootsParams)
+legacy.set-roots	sdk:pkg/analysis_server/lib/src/handler/legacy/analysis_set_analysis_roots.dart#AnalysisSetAnalysisRootsHandler/handle	4029206eab5af4e1	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+legacy.set-roots	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/setAnalysisRoots	5b3b092f1268af69	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.status	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/_performOnIdleActions	3a13c43bd67c7154	same	3.13.7,3.14.0-296.0.dev,3.14.5	formatting
+legacy.status	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/_performOnIdleActions	f5c602dd112970da	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+legacy.status	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/sendStatusNotificationNew	8ed46503b177d204	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+legacy.update-content	sdk:pkg/analysis_server/lib/src/handler/legacy/analysis_update_content.dart#AnalysisUpdateContentHandler/handle	93a376bc66200c9d	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+legacy.update-content	sdk:pkg/analysis_server/lib/src/handler/legacy/analysis_update_content.dart#AnalysisUpdateContentHandler/handle	e44b669a731b84f8	same	3.13.7,3.14.0-296.0.dev,3.14.5	params converted via asPluginProtocol; no await before response
+legacy.update-content	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/updateContent	0110c459a0bdec0b	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+legacy.update-content	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dart#LegacyAnalysisServer/updateContent	e2c8281207f33c98	same	3.13.7,3.14.0-296.0.dev,3.14.5	notifyDeclarationsTracker removed
+lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	44076656c158f089	verified	3.11.6,3.12.2	
+lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	5a79399b5ceafcfd	same	3.13.7,3.14.0-296.0.dev,3.14.5	notifyDeclarationsTracker removed
+lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	6f758e2cf75b814b	same	3.10.9,3.9.4	no precomputedNewContentForChange; still changeFile + plugin notify only
+lsp.code-action-literal	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/abstract_code_actions_producer.dart#AbstractCodeActionsProducer/createCodeActionLiteral	absent	pending	3.13.7	
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/_computeActions	7c6774d1ba4b3877	same	3.10.9,3.11.6,3.9.4	performance child operations only
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/_computeActions	a169431fa34ac8dd	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/shouldIncludeAnyOfKind	f3f8f4f2da69a28e	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/shouldIncludeKind	e3c0bad7b8ab0e26	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#_CodeActionSorter	1680e0ba133f5bfd	same	3.13.7,3.14.0-296.0.dev,3.14.5	constructor syntax
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#_CodeActionSorter	a44645497a40b5b1	same	3.9.4	formatting; equivalent command comparison
+lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#_CodeActionSorter	b7cab281d51cd47c	verified	3.10.9,3.11.6,3.12.2	
+lsp.configuration	sdk:pkg/analysis_server/lib/src/lsp/client_configuration.dart#LspClientConfiguration/replace	a65aa5277ba74672	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.configuration	sdk:pkg/analysis_server/lib/src/lsp/client_configuration.dart#LspGlobalClientConfiguration/analysisExcludedFolders	b47906d68038dcb1	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.configuration	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/fetchClientConfigurationAndPerformDynamicRegistration	0ec1985a8c307ace	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+lsp.didchange-edits	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart#TextDocumentChangeHandler/_changeFile	5864233d76c29968	same	3.10.9,3.9.4	error code constant renamed
+lsp.didchange-edits	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart#TextDocumentChangeHandler/_changeFile	68e5706dab5045f0	verified	3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+lsp.didclose-sync	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart#TextDocumentCloseHandler/handle	d178183ad3eba447	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.didopen-sync	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart#TextDocumentOpenHandler/handle	42d4a49b3f36ce19	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.echo	sdk:pkg/analysis_server/lib/src/lsp/handlers/custom/handler_experimental_echo.dart#ExperimentalEchoHandler/handle	12a4a7eb65611dac	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.initialized-sets-roots	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_initialized.dart#InitializedMessageHandler/handle	5cff830d987bd20a	same	3.14.0-296.0.dev,3.14.5	fetchClientConfiguration renamed; roots still set in the initialized handler
+lsp.initialized-sets-roots	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_initialized.dart#InitializedMessageHandler/handle	eb9fc729cebb0e4e	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+lsp.initialized-sets-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/updateWorkspaceFolders	47910d57209aaf65	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+lsp.initialized-sets-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/updateWorkspaceFolders	5d46b1178d1c513c	same	3.14.0-296.0.dev,3.14.5	serialized behind workspaceFolderUpdateCompleter; still fetches configuration then refreshes roots
+lsp.initializing-drops-notifications	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart#InitializingStateMessageHandler	1fe707263eb44645	same	3.14.0-296.0.dev,3.14.5	primary-constructor syntax; drop also logged to sessionLogger
+lsp.initializing-drops-notifications	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart#InitializingStateMessageHandler	2204aa19ba273b80	same	3.10.9,3.9.4	error code constant renamed
+lsp.initializing-drops-notifications	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart#InitializingStateMessageHandler	43557fae1fafa189	verified	3.11.6,3.12.2	
+lsp.initializing-drops-notifications	sdk:pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart#InitializingStateMessageHandler	7f9a0c5d3f0a1d7c	same	3.13.7	primary-constructor syntax only
+lsp.overlay-destroyed-changefile	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/onOverlayCreated	8b7b4664a1e875f3	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.overlay-destroyed-changefile	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/onOverlayDestroyed	ef2f5d697eb66073	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.plugin-code-actions	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/plugins.dart#PluginCodeActionsProducer	722e48f2418ad342	same	3.14.0-296.0.dev,3.14.5	passes clientSupportsDiagnosticData: false for the action's diagnostics
+lsp.plugin-code-actions	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/plugins.dart#PluginCodeActionsProducer	81f53fae6191a1a3	verified	3.10.9,3.11.6,3.12.2	
+lsp.plugin-code-actions	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/plugins.dart#PluginCodeActionsProducer	a6d48472d38182b8	same	3.9.4	driver field naming
+lsp.plugin-code-actions	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/plugins.dart#PluginCodeActionsProducer	df2af54f4a30c8e3	same	3.13.7	constructor syntax
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#getDiagnosticTags	d48a11dbc00b96e3	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#locationToRange	b92b2ca5f432c2fb	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#pluginToDiagnostic	4ae7b39f61ec36b7	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#pluginToDiagnostic	8d040f3827f43b72	changed	3.14.0-296.0.dev,3.14.5	clientSupportsDiagnosticData: with includeAdditionalDiagnosticData the message drops the correction and data carries offset/length/type/correction (handoff)
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#pluginToDiagnostic	d1140209f51a81fb	same	3.13.7	message wrapped in Either (.t2); same text
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#pluginToDiagnosticRelatedInformation	261e4bc6bcca2413	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.plugin-to-diagnostic	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#pluginToDiagnosticSeverity	9859105d5aef81d2	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.plugins-overlay	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_notifyPluginsOverlayChanged	929ca0a33f549f6e	verified	3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+lsp.plugins-overlay	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_notifyPluginsOverlayChanged	e8a65152be983fd8	same	3.9.4	no precomputedNewContentForChange parameter
+lsp.plugins-overlay	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_notifyPluginsOverlayChanged	ea024a2fade28640	same	3.10.9	no precomputedNewContentForChange parameter
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/addPriorityFile	3dcc1bc4ce19354f	verified	3.11.6,3.12.2,3.13.7	
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/addPriorityFile	4d17174188cb817c	same	3.10.9,3.9.4	3.9/3.10 refresh roots on every priority change; with workspace folders and unchanged config ContextManagerImpl.setRoots returns early (_rootsAreUnchanged), so a synthetic open/close leaves roots and contexts as they were
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/addPriorityFile	a644403916c445ce	same	3.14.0-296.0.dev,3.14.5	_refreshAnalysisRoots renamed refreshAnalysisRoots
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/removePriorityFile	61da313f4ef790ee	same	3.14.0-296.0.dev,3.14.5	renamed refreshAnalysisRoots
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/removePriorityFile	92b82c8429351a64	verified	3.11.6,3.12.2,3.13.7	
+lsp.priority-files-sync	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/removePriorityFile	e53dde9d1d0c42db	same	3.10.9,3.9.4	as addPriorityFile
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/sendStatusNotification	79fc549a2ef930a1	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/sendStatusNotification	7f7f3c33f77fef13	same	3.14.0-296.0.dev,3.14.5	formatting
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/progress.dart#_ServerCreatedProgressReporter	55d150ec113c71d1	same	3.13.7,3.14.0-296.0.dev,3.14.5	constructor syntax
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/progress.dart#_ServerCreatedProgressReporter	9ebacaa75d3d7ea0	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/progress.dart#_TokenProgressReporter	86f50c26324d70c6	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/progress.dart#_TokenProgressReporter	87e7e49ed15822b9	same	3.13.7	constructor syntax
+lsp.progress-cycle	sdk:pkg/analysis_server/lib/src/lsp/progress.dart#_TokenProgressReporter	93364d5a9d02da46	same	3.14.0-296.0.dev,3.14.5	adds report(message); only the migration runner's reporter calls it, the ANALYZING reporter only begins and ends (lsp.rs counts begin/end of its token)
+lsp.publish-diagnostics	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/publishDiagnostics	1aa32fbcedc6c544	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.refresh-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_refreshAnalysisRoots	6c97f7c2dbbfce8c	verified	3.11.6,3.12.2	
+lsp.refresh-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_refreshAnalysisRoots	8b1c531d174cc938	same	3.9.4	formatting + completer placement as 3.10
+lsp.refresh-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_refreshAnalysisRoots	8cea7522b4739557	verified	3.13.7	3.13 proof: also sends plugin isolates analysis.setAnalysisRoots (PluginManager.setAnalysisSetAnalysisRootsParams); core roots unchanged
+lsp.refresh-roots	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_refreshAnalysisRoots	922f354e658416a6	same	3.10.9	completer wraps both branches; same included/excluded computation
+lsp.send-analysis-errors	sdk:pkg/analysis_server/lib/src/lsp/notification_manager.dart#LspNotificationManager/sendAnalysisErrors	919cf371a0dd9f18	changed	3.14.0-296.0.dev,3.14.5	passes clientSupportsDiagnosticData from the client's capabilities (handoff)
+lsp.send-analysis-errors	sdk:pkg/analysis_server/lib/src/lsp/notification_manager.dart#LspNotificationManager/sendAnalysisErrors	eee332bb10ee4584	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.9.4	
+lsp.should-send-error	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspServerContextManagerCallbacks/_shouldSendError	ac883225adaf2a54	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.should-send-error	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspServerContextManagerCallbacks/recordAnalysisErrors	cd0725d41856b255	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.snippets	sdk:pkg/analysis_server/lib/src/lsp/snippets.dart	359b505a0822128c	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+lsp.snippets	sdk:pkg/analysis_server/lib/src/lsp/snippets.dart	545bfdc9e555b6bc	verified	3.13.7,3.14.0-296.0.dev,3.14.5	3.13 proof (lsp_plugins)
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	1a214a481cc7ace7	verified	3.12.2	
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	2a815f6073c2d941	same	3.9.4	constructor parameters; plugin subscription behind AnalysisServer.supportsPlugins
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	6bb478b9a9e88b8f	same	3.11.6	constructor parameters only; status still from analysisDriverScheduler.events
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	a4dee849903f9627	same	3.10.9	constructor parameters only
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	absent	pending	3.13.7	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createPlainWorkspaceEdit	4b2d0efe7b9c308e	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createWorkspaceEdit	0cc8139ceb634c11	verified	3.13.7,3.14.0-296.0.dev,3.14.5	3.13 proof (lsp_plugins Caps::of): standard snippet edit preferred
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createWorkspaceEdit	a1e2a6db7c3d50e9	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#sortSourceEditsForLsp	a46d47840d2cf79d	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#toCodeActionKind	7098b3e722d2e6f6	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#toSnippetTextEdits	bb247c5f2956276a	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#toWorkspaceEdit	bca31d822c9e0733	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_getResponse	a0451212b33ccbc7	changed	0.1.0-dev.1	0.1.0-dev.1: pre-0.3 PluginServer (plugins list API); not a sidecar host candidate
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_getResponse	a3baa5d08a070b0e	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof; adds analysis.setAnalysisRoots and setConfigurations handling
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_getResponse	b9b01da74225c9b1	same	0.3.15	shutDown awaits plugins' shutDown
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_getResponse	d5ab5005feb59025	verified	0.3.14	
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisUpdateContent	8df556dda86247f3	verified	0.3.14,0.3.15	
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisUpdateContent	dbdfcadf6e813546	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof; 0.3.24 and 0.3.27 same value
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisUpdateContent	dee6150ad28cdf95	changed	0.1.0-dev.1	0.1.0-dev.1: see _getResponse
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisWatchEvents	c115dd00334d76a2	verified	0.3.14,0.3.15,0.3.24,0.3.26,0.3.27	
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleContentChanged	126b4596088ddc3f	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof (settle.dart); 0.3.24 and 0.3.27 same value
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleContentChanged	434e95bf3896a7c3	verified	0.3.14,0.3.15	
+plugin.completion-barrier	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleContentChanged	d6631c2fea109a7d	changed	0.1.0-dev.1	0.1.0-dev.1: see _getResponse
+plugin.get-fixes	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/handleEditGetAssists	96998a2116fcf91d	verified	0.3.14,0.3.15,0.3.24,0.3.26,0.3.27	
+plugin.get-fixes	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/handleEditGetFixes	42727707b84d5779	changed	0.1.0-dev.1	0.1.0-dev.1: see _getResponse
+plugin.get-fixes	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/handleEditGetFixes	7f7d83f9945ec772	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof
+plugin.get-fixes	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/handleEditGetFixes	ebe753944ab75a52	verified	0.3.14,0.3.15	
+plugin.set-context-roots	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisSetContextRoots	3e5aa27404e21bce	changed	0.1.0-dev.1	0.1.0-dev.1: see _getResponse
+plugin.set-context-roots	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisSetContextRoots	b19e57ba1b75b09c	verified	0.3.14,0.3.15	
+plugin.set-context-roots	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_handleAnalysisSetContextRoots	b6412afbc16b1393	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof (sidecar Hooks::Settle); 0.3.24 and 0.3.27 carry the same value
+plugin.status	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_analyzeAllFilesInContextCollection	2bd5e8c44f1508dc	changed	0.1.0-dev.1	0.1.0-dev.1: see _getResponse
+plugin.status	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_analyzeAllFilesInContextCollection	b09b8843c20a2e9e	verified	0.3.24,0.3.26,0.3.27	0.3.26 proof: status from the scheduler's isWorking
+plugin.status	pub:analysis_server_plugin:lib/src/plugin_server.dart#PluginServer/_analyzeAllFilesInContextCollection	b38f5da679feb6d0	verified	0.3.14,0.3.15	
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/_createAnalysisContexts	145779db857a581d	same	3.14.0-296.0.dev,3.14.5	options files analyzed in one batch; watcher error logging; plugin composition unchanged
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/_createAnalysisContexts	4aae51a7a7e763b1	verified	3.12.2	
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/_createAnalysisContexts	b916f096cf5d3424	same	3.9.4	experiments applied via updateAnalysisOptions3; plugin composition unchanged
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/_createAnalysisContexts	cba429635eab05c8	same	3.10.9,3.11.6	packagesFile naming, no session-logger package roots; plugin composition unchanged
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/_createAnalysisContexts	e095fbe233ff542d	same	3.13.7	options parse session threaded through; plugin composition unchanged
+server.create-contexts	sdk:pkg/analysis_server/lib/src/context_manager.dart#ContextManagerImpl/refresh	05891f75ebf4b359	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/add	1ff32d102cb4b62f	verified	3.11.6,3.12.2	
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/add	516da2386fea343d	same	3.13.7	unknown cancel ids now queued
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/add	a3fb28da7e225540	same	3.14.0-296.0.dev,3.14.5	adds LegacyNotificationMessage kind
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/add	cf8c225e2bb3c253	same	3.10.9,3.9.4	constant renames, listener bookkeeping; same immediate handling of cancel/responses
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/allowOverlappingHandlers	5b75962c9148d883	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/processMessages	23d9b04f25d242dd	same	3.10.9,3.9.4	listener bookkeeping only; same loop, allowOverlappingHandlers true
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/processMessages	c954fd66832a5177	same	3.14.0-296.0.dev,3.14.5	adds LegacyNotificationMessage dispatch and session logging
+server.message-scheduler	sdk:pkg/analysis_server/lib/src/scheduler/message_scheduler.dart#MessageScheduler/processMessages	ca3ef0865c678a7e	verified	3.11.6,3.12.2,3.13.7	
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#AbstractNotificationManager/_isIncluded	1dfba12920e79b08	same	3.13.7,3.14.0-296.0.dev,3.14.5	refactored loops, same predicate
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#AbstractNotificationManager/_isIncluded	e432e2e3bbfad96a	verified	3.10.9,3.11.6,3.12.2,3.9.4	
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#AbstractNotificationManager/handlePluginNotification	2352dfd579425034	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#AbstractNotificationManager/handlePluginNotification	b3318b7528344c6d	same	3.10.9,3.11.6,3.9.4	plugin print notification not recorded; error merge path unchanged
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/notification_manager.dart#AbstractNotificationManager/recordAnalysisErrors	3e962015efdcfd5b	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+server.notification-merge	sdk:pkg/analysis_server/lib/src/plugin/result_merger.dart#ResultMerger/mergeAnalysisErrors	df959670ce8195ca	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+server.plugin-generator	sdk:pkg/analysis_server/lib/src/plugin2/generator.dart	1aad4b4df0e7f18f	same	3.13.7	syntax only
+server.plugin-generator	sdk:pkg/analysis_server/lib/src/plugin2/generator.dart	2b21a2d4821fd120	changed	3.9.4	3.9 pins analyzer 7.3.0 / analyzer_plugin 0.13.0 and the PluginServer(plugins: [...]) API: the isolate runs analysis_server_plugin 0.1.0-dev.1, the sidecar template (^0.3.8, new2) cannot match it; offload on 3.9 blocked
+server.plugin-generator	sdk:pkg/analysis_server/lib/src/plugin2/generator.dart	624f6a5482fe202c	same	3.14.0-296.0.dev,3.14.5	constraint ^0.3.21-dev (admits 0.3.21+); resolves 0.3.27 like 3.13
+server.plugin-generator	sdk:pkg/analysis_server/lib/src/plugin2/generator.dart	bc5db85808d7c12d	same	3.10.9,3.11.6	analysis_server_plugin ^0.3.0 (3.12: ^0.3.8); pub takes the newest either way; the sidecar template's ^0.3.8 only refuses a plugin pinned below 0.3.8
+server.plugin-generator	sdk:pkg/analysis_server/lib/src/plugin2/generator.dart	bf157bd5074c4056	verified	3.12.2	
+server.plugin-timeout	sdk:pkg/analysis_server/lib/src/request_handler_mixin.dart#RequestHandlerMixin/waitForResponses	62f5d7bff9f77b4c	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+server.plugin-timeout	sdk:pkg/analysis_server/lib/src/request_handler_mixin.dart#RequestHandlerMixin/waitForResponses	fab8281232237180	same	3.9.4	PluginInfo type name
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/addPluginToContextRoot	1294095079771282	verified	3.11.6,3.12.2	
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/addPluginToContextRoot	1b10446e62825fc7	same	3.14.0-296.0.dev,3.14.5	as 3.13 (verified): analysis roots sent to non-legacy isolates via setAnalysisRoots
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/addPluginToContextRoot	a4419f75cc01dec5	changed	3.9.4	3.9 plugin manager (DiscoveredPluginInfo); part of the 3.9 offload block
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/addPluginToContextRoot	b79769d4ff2cbd1c	verified	3.13.7	3.13 proof: replays cached setAnalysisRoots too (see handoff: the sidecar sends no analysis.setAnalysisRoots)
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/addPluginToContextRoot	ea11405c0c2ea6cd	same	3.10.9	restructured; a new isolate still starts per plugin path with cached requests replayed
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/broadcastWatchEvent	0274d162a6d4848f	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/broadcastWatchEvent	40f0fe21872e4f64	same	3.11.6	interesting globs not prefixed with **/; dartq sidecar sends its own watch events
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/broadcastWatchEvent	521d271f5dea5ebf	same	3.10.9	as 3.11.6
+server.plugin-to-context-root	sdk:pkg/analysis_server/lib/src/plugin/plugin_manager.dart#PluginManager/broadcastWatchEvent	dbdeff7ff9067c4d	same	3.9.4	as 3.11.6
+services.assist-priorities	sdk:pkg/analysis_server/lib/src/services/correction/assist.dart	0ff8c20db528ab69	verified	3.13.7,3.14.0-296.0.dev,3.14.5	assists-3.13.tsv generated from this file; 3.14.5 and 3.14.0-296.0.dev carry the same value
+services.assist-priorities	sdk:pkg/analysis_server/lib/src/services/correction/assist.dart	5057f943bef65a68	changed	3.11.6	DartAssistKind table differs from 3.12; offload LSP on 3.11 needs assists-3.11.tsv (handoff)
+services.assist-priorities	sdk:pkg/analysis_server/lib/src/services/correction/assist.dart	569b63e901e61855	changed	3.9.4	needs assists-3.9.tsv (handoff)
+services.assist-priorities	sdk:pkg/analysis_server/lib/src/services/correction/assist.dart	6116032b30e4eed4	changed	3.10.9	needs assists-3.10.tsv (handoff)
+services.assist-priorities	sdk:pkg/analysis_server/lib/src/services/correction/assist.dart	680e27f7c9b111d3	verified	3.12.2	
+services.fix-priorities	sdk:pkg/analysis_server_plugin/lib/edit/dart/dart_fix_kind_priority.dart	73156a58e59436d1	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
+analyzer.context-root-excluded	sdk:pkg/analyzer/lib/src/dart/analysis/context_root.dart#ContextRootImpl/isAnalyzed	061af16770b2be59	verified	3.10.9,3.11.6,3.12.2,3.13.7	identical source on every line (read on 3.12.2)
+lsp.didchange-edits	sdk:pkg/analysis_server/lib/src/lsp/source_edits.dart#applyAndConvertEditsToServer	9d67781aa37c71ec	verified	3.11.6,3.12.2,3.13.7	identical source; text.rs mirrors it (read on 3.12.2)
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_getExcludedGlobs	6a3748f48c7efd81	same	3.10.9,3.11.6	as 3.12 (verified): same patterns from analyzer.exclude; without the 3.12 `length > 1` guard a bare `**` also adds the empty glob, which matches no file, so the excluded set is the same
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_createContextRootsIn	e3f5659af69436fe	same	3.11.6	as 3.12 (verified): the locator's fields (_roots, _excludedFolders) are parameters here and the excluded globs are passed down instead of read off containingRoot, the same values: _createContextRoots recomputes them exactly when it makes a new root
+analyzer.context-locator	sdk:pkg/analyzer/lib/src/dart/analysis/context_locator.dart#_ContextLocator/_createContextRoots	90c808d2bf631dab	same	3.11.6	as 3.12 (verified): parameters instead of fields (_defaultOptionsFile, _defaultPackageConfigFile, _roots), the same options/package-config choice and new-root rule

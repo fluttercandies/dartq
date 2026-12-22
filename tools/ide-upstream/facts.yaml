@@ -1,0 +1,747 @@
+# The upstream facts the IDE route (`dartq ide proxy`) rests on.
+#
+# Each fact: what the route relies on (`summary`), which routes rely on it
+# (`routes`: core-lsp, core-legacy, offload-lsp, offload-legacy), where
+# dartq relies on it (`dartq`), the SDK versions it applies to (`since` /
+# `until`, optional), and its anchors in upstream source. An anchor is a
+# declaration (`symbol: Class/member`, constructors as written, operators
+# `operator==`) in a file of the SDK tree (`in: sdk`, the default), of a
+# pub package the plugin isolate resolves (`in: pub:<name>`, path inside
+# the package), or of a repository the SDK pins in DEPS (`in: dep:<name>`).
+# `needle` (token text inside the declaration) or `text` (raw text in the
+# file) makes the anchor a presence check. Without `symbol`, the whole file
+# is the anchor. Verdicts per value live in seen.tsv; see
+# tools/ide-upstream/src/main.rs for the tool.
+#
+# The baseline proof was read off Dart 3.12.2 (analysis_server_plugin
+# 0.3.14) and 3.13.7 (0.3.26); the module docs of
+# crates/dartq-analyzer-host/src/ide/ carry the arguments.
+
+deps:
+  glob:
+    var: tools_rev
+    repo: https://github.com/dart-lang/tools.git
+    dir: pkgs/glob
+
+facts:
+  # ------------------------------------------------------------ LSP: the pin
+  - id: lsp.didopen-sync
+    summary: >-
+      textDocument/didOpen sets the overlay synchronously (no await between
+      the message and the overlay's changeFile), so a didOpen+didClose pair
+      lands in the stream's order.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle (the pin's didOpen/didClose)
+      - 'crates/dartq-analyzer-host/src/ide/mod.rs module docs "Pinned and settled"'
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart
+        symbol: TextDocumentOpenHandler/handle
+
+  - id: lsp.didclose-sync
+    summary: >-
+      textDocument/didClose removes the overlay synchronously; the server
+      then re-reads the file from disk.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart
+        symbol: TextDocumentCloseHandler/handle
+
+  - id: lsp.didchange-edits
+    summary: >-
+      didChange applies each content change by lineStart(line)+character
+      with no clamping, failing on a missing line or a bad range
+      (applyAndConvertEditsToServer); a rangeless change replaces the text.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/text.rs apply
+      - crates/dartq-analyzer-host/src/ide/lsp.rs observe_ide
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_text_document_changes.dart
+        symbol: TextDocumentChangeHandler/_changeFile
+      - path: pkg/analysis_server/lib/src/lsp/source_edits.dart
+        symbol: applyAndConvertEditsToServer
+
+  - id: lsp.overlay-destroyed-changefile
+    summary: >-
+      onOverlayDestroyed unconditionally calls changeFile (via
+      _afterOverlayChanged), so after didClose the server re-reads the
+      file from disk.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/onOverlayDestroyed
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/onOverlayCreated
+
+  - id: lsp.after-overlay-changed
+    summary: >-
+      An overlay change only calls changeFile on the drivers and notifies
+      plugins; it never rebuilds contexts (so the blanked options overlay
+      must be in place before the contexts are built, and the fallback
+      needs dart/reanalyze).
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - 'crates/dartq-analyzer-host/src/ide/offload.rs module docs "Why the server''s half is unchanged"'
+      - crates/dartq-analyzer-host/src/ide/lsp.rs set_options, withdraw, reanalyze
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/_afterOverlayChanged
+
+  - id: lsp.plugins-overlay
+    summary: >-
+      The IDE's overlays reach the plugin isolate as content overlays
+      (_notifyPluginsOverlayChanged); the sidecar mirrors them.
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/offload.rs Offload::overlay
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/_notifyPluginsOverlayChanged
+
+  - id: lsp.echo
+    summary: >-
+      experimental/echo is registered after initialization and answers its
+      params; the pin uses its response as an ordered barrier.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart
+        symbol: InitializedStateMessageHandler/sharedHandlerGenerators
+        needle: ExperimentalEchoHandler.new
+      - path: pkg/analysis_server/lib/src/lsp/handlers/custom/handler_experimental_echo.dart
+        symbol: ExperimentalEchoHandler/handle
+
+  - id: lsp.initialized-sets-roots
+    summary: >-
+      The initialized handler is where the server first sets its roots
+      (updateWorkspaceFolders → fetchClientConfiguration… →
+      _refreshAnalysisRoots), so a baseline taken before forwarding
+      `initialized` precedes every workspace read.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/proxy.rs baseline
+      - crates/dartq-analyzer-host/src/ide/lsp.rs observe_ide (initialized)
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_initialized.dart
+        symbol: InitializedMessageHandler/handle
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/updateWorkspaceFolders
+
+  - id: lsp.initializing-drops-notifications
+    summary: >-
+      Between initialize and initialized the server silently drops
+      notifications and errors requests (handleUnknownMessage), so the
+      proxy injects nothing before `initialized`.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs set_options (after initialized)
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/handler_states.dart
+        symbol: InitializingStateMessageHandler
+
+  - id: lsp.configuration
+    summary: >-
+      The server asks the IDE for workspace/configuration and reads
+      dart.analysisExcludedFolders from the answer; the proxy reads the
+      same answer the same way.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs configuration
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/fetchClientConfigurationAndPerformDynamicRegistration
+        alt: [{symbol: LspAnalysisServer/fetchClientConfiguration}]
+      - path: pkg/analysis_server/lib/src/lsp/client_configuration.dart
+        symbol: LspGlobalClientConfiguration/analysisExcludedFolders
+      - path: pkg/analysis_server/lib/src/lsp/client_configuration.dart
+        symbol: LspClientConfiguration/replace
+
+  - id: lsp.refresh-roots
+    summary: >-
+      _refreshAnalysisRoots: included = the workspace folders (or open
+      files' projects under onlyAnalyzeProjectsWithOpenFiles), excluded =
+      analysisExcludedFolders resolved against each folder.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/proxy.rs refusals_for
+      - crates/dartq-analyzer-host/src/ide/lsp.rs configuration, normalize
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/_refreshAnalysisRoots
+        alt: [{symbol: LspAnalysisServer/refreshAnalysisRoots}]
+
+  - id: lsp.priority-files-sync
+    summary: >-
+      With workspace folders, adding and removing a priority file only
+      edits the set (no root refresh), so a synthetic open/close leaves no
+      trace in the priority set.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/addPriorityFile
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/removePriorityFile
+
+  # ------------------------------------------------- LSP: completion signal
+  - id: lsp.progress-cycle
+    summary: >-
+      $/progress ANALYZING: a token is created only on a busy status while
+      no reporter exists; end is awaited before the reporter is cleared, so
+      a busy status during end folds into the ending cycle. Only a cycle
+      created after the echo response proves the pin.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle, observe_server ($/progress)
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/sendStatusNotification
+      - path: pkg/analysis_server/lib/src/lsp/progress.dart
+        symbol: _ServerCreatedProgressReporter
+      - path: pkg/analysis_server/lib/src/lsp/progress.dart
+        symbol: _TokenProgressReporter
+
+  - id: lsp.status-from-scheduler
+    summary: >-
+      The LSP server's status stream is the analysis driver scheduler's
+      alone (plugin status only completes initialization), so its cycles
+      say nothing about plugins.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - 'crates/dartq-analyzer-host/src/ide/mod.rs module docs "Pinned and settled"'
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/LspAnalysisServer
+
+  # ------------------------------------------------- LSP: diagnostics rows
+  - id: lsp.publish-diagnostics
+    summary: >-
+      publishDiagnostics: one full list per file; an empty list is sent
+      only to a file the client holds diagnostics for.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs observe_server, publish
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspAnalysisServer/publishDiagnostics
+
+  - id: lsp.send-analysis-errors
+    summary: >-
+      LspNotificationManager.sendAnalysisErrors maps every merged
+      AnalysisError through pluginToDiagnostic and publishes the list.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/rows.rs rebuild
+      - crates/dartq-analyzer-host/src/ide/lsp.rs merge
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/notification_manager.dart
+        symbol: LspNotificationManager/sendAnalysisErrors
+
+  - id: lsp.plugin-to-diagnostic
+    summary: >-
+      pluginToDiagnostic: message = problem + "\n" + correction when the
+      correction is non-null; range from the error's 1-based line/column
+      minus one; severity 1/2/3; codeDescription.href = url when the client
+      supports it; relatedInformation from contextMessages; tags; no `data`
+      member (rows.rs refuses one; includeAdditionalDiagnosticData would
+      add it).
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/rows.rs rebuild, locate
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs diagnostic
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: pluginToDiagnostic
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: locationToRange
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: pluginToDiagnosticSeverity
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: pluginToDiagnosticRelatedInformation
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: getDiagnosticTags
+
+  - id: lsp.should-send-error
+    summary: >-
+      _shouldSendError drops TODO-type errors unless showTodos (true or a
+      list naming the code) — the filter dartq applies to plugin rows.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs publish (TODO filter)
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspServerContextManagerCallbacks/_shouldSendError
+      - path: pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart
+        symbol: LspServerContextManagerCallbacks/recordAnalysisErrors
+
+  - id: analyzer.line-info
+    summary: >-
+      LineInfo.fromContent splits at \r\n, \n and a lone \r; getLocation
+      is inverted by lineStart(line)+column.
+    routes: [core-lsp, offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/text.rs LineInfo::of, offset, location
+    anchors:
+      - path: pkg/analyzer/lib/source/line_info.dart
+        symbol: LineInfo
+
+  # ---------------------------------------------------- shared scheduling
+  - id: server.message-scheduler
+    summary: >-
+      MessageScheduler.processMessages runs queued handlers in one loop
+      without awaiting a handler before starting the next
+      (allowOverlappingHandlers defaults to true).
+    routes: [core-lsp, core-legacy, offload-lsp, offload-legacy]
+    dartq:
+      - 'crates/dartq-analyzer-host/src/ide/legacy.rs module docs "The pin''s barrier"'
+      - crates/dartq-analyzer-host/src/ide/lsp.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/scheduler/message_scheduler.dart
+        symbol: MessageScheduler/processMessages
+      - path: pkg/analysis_server/lib/src/scheduler/message_scheduler.dart
+        symbol: MessageScheduler/add
+      - path: pkg/analysis_server/lib/src/scheduler/message_scheduler.dart
+        symbol: MessageScheduler/allowOverlappingHandlers
+
+  - id: analyzer.scheduler-run
+    summary: >-
+      AnalysisDriverScheduler._run applies pending changes and decides
+      working or idle in one synchronous step after _hasWork.signal; every
+      result is emitted before the idle status.
+    routes: [core-lsp, core-legacy, offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs module docs
+      - crates/dartq-analyzer-host/src/server.rs Server::update
+    anchors:
+      - path: pkg/analyzer/lib/src/dart/analysis/driver.dart
+        symbol: AnalysisDriverScheduler/_run
+      - path: pkg/analyzer/lib/src/dart/analysis/driver.dart
+        symbol: AnalysisDriver/changeFile
+
+  # ------------------------------------------------------- legacy: the pin
+  - id: legacy.update-content
+    summary: >-
+      analysis.updateContent calls changeFile on every driver and writes
+      its response with no await in between.
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/handler/legacy/analysis_update_content.dart
+        symbol: AnalysisUpdateContentHandler/handle
+      - path: pkg/analysis_server/lib/src/legacy_analysis_server.dart
+        symbol: LegacyAnalysisServer/updateContent
+
+  - id: legacy.status
+    summary: >-
+      server.status isAnalyzing = scheduler working || plugin analyzing ||
+      plugin manager not initialized; written synchronously on a change
+      (_performOnIdleActions).
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs observe_server, settle
+    anchors:
+      - path: pkg/analysis_server/lib/src/legacy_analysis_server.dart
+        symbol: LegacyAnalysisServer/_performOnIdleActions
+      - path: pkg/analysis_server/lib/src/legacy_analysis_server.dart
+        symbol: LegacyAnalysisServer/sendStatusNotificationNew
+
+  - id: legacy.set-roots
+    summary: >-
+      analysis.setAnalysisRoots sets included/excluded and builds the
+      contexts; the server reads no workspace file before it.
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs roots
+      - crates/dartq-analyzer-host/src/ide/proxy.rs baseline
+    anchors:
+      - path: pkg/analysis_server/lib/src/handler/legacy/analysis_set_analysis_roots.dart
+        symbol: AnalysisSetAnalysisRootsHandler/handle
+      - path: pkg/analysis_server/lib/src/legacy_analysis_server.dart
+        symbol: LegacyAnalysisServer/setAnalysisRoots
+
+  - id: legacy.analysis-errors
+    summary: >-
+      The legacy server pushes analysis.errors (the rows dartdev reads)
+      through NotificationManager.sendAnalysisErrors; flushResults clears.
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs errors_of, rows_of
+    anchors:
+      - path: pkg/analysis_server/lib/src/plugin/notification_manager.dart
+        symbol: NotificationManager/sendAnalysisErrors
+
+  - id: legacy.lsp-notification-diagnostics
+    summary: >-
+      3.14+: diagnostics may arrive as lsp.notification(publishDiagnostics)
+      on the legacy channel instead of analysis.errors, behind an
+      experiment flag.
+    routes: [core-legacy, offload-legacy]
+    since: 3.14.0-0
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs observe_server (lsp.notification, SDK-gated)
+    anchors:
+      - path: pkg/analysis_server/lib/src/plugin/notification_manager.dart
+        symbol: NotificationManager/sendAnalysisErrors
+        needle: analysisServer.sendLspNotification
+
+  - id: legacy.server-error
+    summary: >-
+      An analysis exception the server surfaces reaches the client as
+      server.error (sendServerErrorNotification); the proxy refuses the
+      session for good on it.
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs observe_server
+    anchors:
+      - path: pkg/analysis_server/lib/src/legacy_analysis_server.dart
+        symbol: LegacyAnalysisServer/sendServerErrorNotification
+
+  # ------------------------------------------------ contexts and coverage
+  - id: analyzer.context-root-excluded
+    summary: >-
+      ContextRootImpl._isExcluded skips every path with a dot-named
+      component below the included root, then tests excluded paths and
+      the located globs.
+    routes: [core-lsp, core-legacy, offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/proxy.rs analyzed_yet_excluded, holds_analyzed
+    anchors:
+      - path: pkg/analyzer/lib/src/dart/analysis/context_root.dart
+        symbol: ContextRootImpl/_isExcluded
+      - path: pkg/analyzer/lib/src/dart/analysis/context_root.dart
+        symbol: ContextRootImpl/isAnalyzed
+      - path: pkg/analyzer/lib/src/dart/analysis/context_root.dart
+        symbol: LocatedGlob
+
+  - id: analyzer.context-locator
+    summary: >-
+      ContextLocator finds no context root inside a dot folder and turns
+      `analyzer: exclude:` entries into LocatedGlobs relative to the
+      options file's folder (plus the entry without a trailing /**).
+    routes: [core-lsp, core-legacy, offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/glob.rs excluded_globs
+      - crates/dartq-analyzer-host/src/ide/proxy.rs options_globs
+    anchors:
+      - path: pkg/analyzer/lib/src/dart/analysis/context_locator.dart
+        symbol: _ContextLocator/_getExcludedGlobs
+        alt: [{symbol: ContextLocatorImpl/_getExcludedGlobs}]
+      - path: pkg/analyzer/lib/src/dart/analysis/context_locator.dart
+        symbol: _ContextLocator/_createContextRootsIn
+        alt: [{symbol: ContextLocatorImpl/_createContextRootsIn}]
+      - path: pkg/analyzer/lib/src/dart/analysis/context_locator.dart
+        symbol: _ContextLocator/_createContextRoots
+        alt: [{symbol: ContextLocatorImpl/_createContextRoots}]
+
+  - id: glob.semantics
+    summary: >-
+      package:glob (the version DEPS pins): Parser into nodes whose
+      _toRegExp forms an anchored, case-sensitive POSIX regexp; glob.rs is
+      a backtracking matcher over the same nodes.
+    routes: [core-legacy, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/glob.rs Glob::parse, matches
+    anchors:
+      - in: dep:glob
+        path: lib/src/parser.dart
+      - in: dep:glob
+        path: lib/src/ast.dart
+      - in: dep:glob
+        path: lib/glob.dart
+        symbol: Glob/matches
+
+  - id: server.create-contexts
+    summary: >-
+      ContextManagerImpl._createAnalysisContexts composes the plugin
+      isolates from each context root's options at context creation
+      (addPluginToContextRoot); refresh rebuilds them.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/offload.rs module docs
+      - crates/dartq-analyzer-host/src/ide/proxy.rs fallback (reanalyze)
+    anchors:
+      - path: pkg/analysis_server/lib/src/context_manager.dart
+        symbol: ContextManagerImpl/_createAnalysisContexts
+      - path: pkg/analysis_server/lib/src/context_manager.dart
+        symbol: ContextManagerImpl/refresh
+
+  # ------------------------------------------------------------ offload
+  - id: analyzer.plugins-options-validator
+    summary: >-
+      _PluginsOptionsValidator reports nothing on the admitted `plugins:`
+      forms, so blanking the section changes no options-file diagnostic.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/offload.rs blanked
+      - crates/dartq-analyzer-host/src/sidecar/admit.rs blank
+    anchors:
+      - path: pkg/analyzer/lib/src/analysis_options/options_file_validator.dart
+        symbol: _PluginsOptionsValidator
+        alt:
+          - path: pkg/analyzer/lib/src/analysis_options/analysis_options_parse_model.dart
+            symbol: _ParsedPluginsData
+
+  - id: server.plugin-to-context-root
+    summary: >-
+      PluginManager.addPluginToContextRoot starts the isolate for a
+      context root whose options configure plugins; none for a blank
+      section.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/offload.rs admit
+    anchors:
+      - path: pkg/analysis_server/lib/src/plugin/plugin_manager.dart
+        symbol: PluginManager/addPluginToContextRoot
+      - path: pkg/analysis_server/lib/src/plugin/plugin_manager.dart
+        symbol: PluginManager/broadcastWatchEvent
+
+  - id: server.plugin-generator
+    summary: >-
+      The server generates the plugin package with an
+      analysis_server_plugin constraint; pub resolves the version the
+      isolate runs (ide-upstream resolve applies the rule).
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/sidecar/build.rs VERIFIED, compile
+      - tools/ide-upstream/src/pub_resolve.rs
+    anchors:
+      - path: pkg/analysis_server/lib/src/plugin2/generator.dart
+
+  - id: server.notification-merge
+    summary: >-
+      AbstractNotificationManager.recordAnalysisErrors merges the server's
+      list and each plugin's (ResultMerger.mergeAnalysisErrors: server
+      first, then plugins in order) and drops plugin results for files the
+      server does not include (_isIncluded).
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp.rs merge
+      - crates/dartq-analyzer-host/src/ide/legacy.rs merge
+      - crates/dartq-analyzer-host/src/ide/offload.rs Offload::reports
+    anchors:
+      - path: pkg/analysis_server/lib/src/plugin/notification_manager.dart
+        symbol: AbstractNotificationManager/recordAnalysisErrors
+      - path: pkg/analysis_server/lib/src/plugin/notification_manager.dart
+        symbol: AbstractNotificationManager/_isIncluded
+      - path: pkg/analysis_server/lib/src/plugin/notification_manager.dart
+        symbol: AbstractNotificationManager/handlePluginNotification
+      - path: pkg/analysis_server/lib/src/plugin/result_merger.dart
+        symbol: ResultMerger/mergeAnalysisErrors
+
+  - id: server.plugin-timeout
+    summary: >-
+      The server waits for plugin responses with a bounded timeout
+      (waitForResponses); the sidecar ask uses the same bound.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/offload.rs ask
+    anchors:
+      - path: pkg/analysis_server/lib/src/request_handler_mixin.dart
+        symbol: RequestHandlerMixin/waitForResponses
+
+  - id: legacy.edit-get-fixes
+    summary: >-
+      edit.getFixes: server fixes first, then plugin fixes converted by
+      ResultConverter.convertAnalysisErrorFixes, in plugin response order.
+    routes: [offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs edit_request, merge
+    anchors:
+      - path: pkg/analysis_server/lib/src/handler/legacy/edit_get_fixes.dart
+        symbol: EditGetFixesHandler/handle
+      - path: pkg/analysis_server/lib/src/plugin/result_converter.dart
+        symbol: ResultConverter/convertAnalysisErrorFixes
+
+  - id: legacy.edit-get-assists
+    summary: >-
+      edit.getAssists: server assists, then plugin assists merged by
+      ResultMerger.mergePrioritizedSourceChanges.
+    routes: [offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/legacy.rs edit_request, merge
+    anchors:
+      - path: pkg/analysis_server/lib/src/handler/legacy/edit_get_assists.dart
+        symbol: EditGetAssistsHandler/handle
+      - path: pkg/analysis_server/lib/src/plugin/result_merger.dart
+        symbol: ResultMerger/mergePrioritizedSourceChanges
+
+  - id: lsp.plugin-code-actions
+    summary: >-
+      PluginCodeActionsProducer converts plugin fixes and assists
+      (_convertFixes, _convertAssist: toCodeActionKind, 'fix from plugin' /
+      'assist from plugin', shouldIncludeKind, allowCodeActionLiterals).
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs plugin_fixes, plugin_assists, action_kind
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/plugins.dart
+        symbol: PluginCodeActionsProducer
+
+  - id: lsp.code-action-literal
+    summary: >-
+      createCodeActionLiteral builds the action (title, kind, diagnostics,
+      edit via createWorkspaceEdit).
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs literal
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/abstract_code_actions_producer.dart
+        symbol: AbstractCodeActionsProducer/createCodeActionLiteral
+
+  - id: lsp.code-action-merge
+    summary: >-
+      CodeActionComputer._computeActions gathers every producer's actions;
+      _CodeActionSorter orders by priority, dedupes titles nearest the
+      cursor; shouldIncludeKind filters by context.only and supported kinds.
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs merge, sort, Ask::includes
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart
+        symbol: CodeActionComputer/_computeActions
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart
+        symbol: CodeActionComputer/shouldIncludeKind
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart
+        symbol: CodeActionComputer/shouldIncludeAnyOfKind
+      - path: pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart
+        symbol: _CodeActionSorter
+
+  - id: lsp.workspace-edit
+    summary: >-
+      createWorkspaceEdit / createPlainWorkspaceEdit / toWorkspaceEdit /
+      toSnippetTextEdits / sortSourceEditsForLsp / toCodeActionKind shape
+      plugin edits per client capabilities (3.13 prefers the standard
+      snippet edit).
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs workspace_edit, plain_edit, snippet_text, Caps::of
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: createWorkspaceEdit
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: createPlainWorkspaceEdit
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: toWorkspaceEdit
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: toSnippetTextEdits
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: sortSourceEditsForLsp
+      - path: pkg/analysis_server/lib/src/lsp/mapping.dart
+        symbol: toCodeActionKind
+
+  - id: lsp.snippets
+    summary: >-
+      Snippet strings for linked edit groups (buildSnippetStringForEditGroups,
+      SnippetBuilder escaping).
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs snippet_text, Snippet
+    anchors:
+      - path: pkg/analysis_server/lib/src/lsp/snippets.dart
+
+  - id: services.assist-priorities
+    summary: >-
+      DartAssistKind priorities (the per-line assists-<line>.tsv is
+      generated from this file).
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/assists-3.12.tsv, assists-3.13.tsv
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs assist_priority
+    anchors:
+      - path: pkg/analysis_server/lib/src/services/correction/assist.dart
+
+  - id: services.fix-priorities
+    summary: >-
+      Every DartFixKind priority is above the plugin fixes' priority 1
+      (the lowest in 3.12 is 20), so server fixes sort before plugin fixes.
+    routes: [offload-lsp]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs merge (server fixes first)
+    anchors:
+      - path: pkg/analysis_server_plugin/lib/edit/dart/dart_fix_kind_priority.dart
+
+  # ------------------------------------- the plugin isolate (pub package)
+  - id: plugin.set-context-roots
+    summary: >-
+      PluginServer._handleAnalysisSetContextRoots locates contexts over the
+      roots' paths itself, ignoring their exclude, and runs per library
+      the file's own options' pluginConfigurations.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - 'crates/dartq-analyzer-host/src/ide/offload.rs module docs "Why the sidecar''s half is the plugin isolate''s"'
+    anchors:
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_handleAnalysisSetContextRoots
+
+  - id: plugin.completion-barrier
+    summary: >-
+      Which plugin request responses follow every push they cause: in
+      0.3.14 _handleContentChanged / set-roots await the analysis of every
+      affected library; in 0.3.26 requests only hand the driver work and
+      the settle hooks add the barrier.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/sidecar/build.rs VERIFIED, Hooks
+      - crates/dartq-analyzer-host/src/sidecar/settle.dart
+    anchors:
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_handleContentChanged
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_handleAnalysisWatchEvents
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_handleAnalysisUpdateContent
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_getResponse
+
+  - id: plugin.status
+    summary: >-
+      The plugin isolate's analysis status: isAnalyzing true on entering a
+      request and false on leaving it, no count (0.3.14); the scheduler's
+      isWorking (0.3.26). Either way not a completion signal.
+    routes: [core-legacy]
+    dartq:
+      - 'crates/dartq-analyzer-host/src/ide/legacy.rs module docs "Plugins: refused, and why"'
+    anchors:
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/_analyzeAllFilesInContextCollection
+
+  - id: plugin.get-fixes
+    summary: >-
+      handleEditGetFixes gives every plugin fix priority 1 and answers from
+      the recent library state.
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/ide/lsp_plugins.rs merge
+    anchors:
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/handleEditGetFixes
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        symbol: PluginServer/handleEditGetAssists
+
+  - id: plugin.byte-store
+    summary: >-
+      The plugin isolate's driver uses a NullByteStore (the sidecar's patch
+      swaps in a file store; the anchor is checked at build time).
+    routes: [offload-lsp, offload-legacy]
+    dartq:
+      - crates/dartq-analyzer-host/src/sidecar/build.rs PATCH_ANCHOR
+    anchors:
+      - in: pub:analysis_server_plugin
+        path: lib/src/plugin_server.dart
+        text: "    NullByteStore(),\n    1024 * 1024 * 256,"

@@ -1,0 +1,191 @@
+# Multi-version CI coverage for the IDE route (`dartq ide proxy`: the LSP /
+# VS Code and classic / JetBrains protocols, the pinned view, the plugin
+# offload).
+#
+# The route answers only on the SDK lines its code was proven against
+# (`Wire::VERIFIED` in crates/dartq-analyzer-host/src/ide, the sidecar's
+# `VERIFIED` pairs in sidecar/build.rs) and refuses everywhere else, so on
+# every SDK this matrix holds two claims:
+#   - verified lines: the live tests drive real servers, and
+#     scripts/ide-parity.sh walks its editor scenario with the route taken
+#     where it may be and the answer equal to `dart analyze`;
+#   - other lines: the same scenario falls back at the version gate and
+#     still equals `dart analyze` (ide-parity.sh's auto mode tells which;
+#     the live tests skip with a "not a verified line" notice).
+# and on every SDK, `tools/ide-upstream check` compares the upstream facts
+# the proof rests on (tools/ide-upstream/facts.yaml) with the SDK's source
+# and the analysis_server_plugin its plugin isolate resolves: a value no
+# verdict in tools/ide-upstream/seen.tsv covers fails the job, with the
+# diff against the verified source in the log. Adjudicated changes only
+# block routes (printed per route).
+#
+# Axis: the IDE route's floor is Dart 3.9.0 (`support::PLUGINS`), so the
+# matrix is every SDK `scripts/sdk-matrix-versions.sh` resolves (stable
+# live from dart-archive, dev pinned in scripts/sdk-versions.txt) from 3.9
+# on.
+name: ide-sdk-matrix
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 5 * * *" # daily, offset from the other matrices
+  pull_request:
+    paths:
+      - crates/dartq-analyzer-host/src/ide/**
+      - crates/dartq-analyzer-host/src/sidecar/**
+      - crates/dartq-analyzer-host/src/support.rs
+      - crates/dartq-cli/src/ide.rs
+      - crates/dartq-cli/tests/**
+      - tests/ide/**
+      - scripts/ide-parity.sh
+      - scripts/sdk-versions.txt
+      - tools/ide-upstream/**
+      - .github/workflows/ide-sdk-matrix.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.versions.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: versions
+        name: Resolve the SDK band from 3.9 on (stable live + dev pinned)
+        run: |
+          set -euo pipefail
+          versions="$(bash scripts/sdk-matrix-versions.sh | cut -d'|' -f1 | python3 -c '
+          import json, sys
+          picked = []
+          for line in sys.stdin:
+              version = line.strip()
+              major, minor = (int(part) for part in version.split(".")[:2])
+              if (major, minor) >= (3, 9):
+                  picked.append(version)
+          print(json.dumps(picked))
+          ')"
+          if [ "$versions" = "[]" ]; then
+            echo "::error::the SDK band from 3.9 on resolved empty"
+            exit 1
+          fi
+          echo "ide axis: $versions"
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
+  tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
+        run: |
+          sed -i '/^rustc-wrapper/d;/^jobs = 2/d' .cargo/config.toml
+          if grep -qE '^(rustc-wrapper|jobs = 2)' .cargo/config.toml; then
+            echo "::error::cargo config strip left matches behind (layout drift?)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: ide-upstream unit tests
+        run: cargo test -p ide-upstream
+
+  ide:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.resolve.outputs.versions) }}
+    env:
+      VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
+        run: |
+          sed -i '/^rustc-wrapper/d;/^jobs = 2/d' .cargo/config.toml
+          if grep -qE '^(rustc-wrapper|jobs = 2)' .cargo/config.toml; then
+            echo "::error::cargo config strip left matches behind (layout drift?)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the matrix SDK
+        uses: dart-lang/setup-dart@v1
+        with:
+          sdk: ${{ matrix.version }}
+      - name: Check the SDK on PATH and lay out the scratch dirs
+        run: |
+          set -euo pipefail
+          banner="$(dart --version 2>&1)"
+          case "$banner" in
+            *"$VERSION "*) ;;
+            *) echo "::error::dart on PATH is not $VERSION ($banner)"; exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/xdg" "$RUNNER_TEMP/logs"
+          echo "DARTQ_TEST_DART=$(command -v dart)" >> "$GITHUB_ENV"
+          echo "LOGS=$RUNNER_TEMP/logs" >> "$GITHUB_ENV"
+      - name: Build dartq (release)
+        run: cargo build --release -p dartq-cli
+      - name: Live tests (real servers; unverified lines skip)
+        env:
+          DARTQ_IDE: "1"
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg
+        run: |
+          set -euo pipefail
+          cargo test -p dartq-analyzer-host --lib -- --ignored --test-threads=1 --nocapture \
+            ide::legacy::tests::live ide::lsp::tests::live ide::offload_live \
+            ide::enable::tests::the_trampoline sidecar::live 2>&1 | tee "$LOGS/live.log"
+          # The signal test has no version gate of its own (it needs a
+          # verified line's plugin fixture): run it where the live tests ran.
+          if grep -q 'is not a verified line' "$LOGS/live.log"; then
+            echo "::notice::ide_proxy_signals not run: Dart $VERSION is not a verified line"
+          else
+            cargo test -p dartq-cli --test ide_proxy_signals -- --ignored 2>&1 | tee -a "$LOGS/live.log"
+          fi
+          # The settle anchors against every verified driver-based
+          # analysis_server_plugin: the 3.13 live tests above resolved
+          # both fixtures (0.3.26, 0.3.27) into the pub cache, so a skip
+          # here (a version missing) fails the check below.
+          case "$VERSION" in
+            3.13.*)
+              cargo test -p dartq-analyzer-host --lib -- --nocapture \
+                sidecar::build::tests::the_settle_anchors_hold 2>&1 | tee -a "$LOGS/live.log"
+              ;;
+          esac
+          # A skip is a pass to cargo: say which ones happened, and fail on
+          # any skip that is not the version gate's (a missing dart, a
+          # missing SDK, a missing scenario input).
+          grep -E '^skipped: ' "$LOGS/live.log" | sort | uniq -c | while read -r count line; do
+            echo "::notice::$count x $line"
+          done
+          if grep -E '^skipped: ' "$LOGS/live.log" \
+              | grep -vE 'is not a verified line|is not 3\.[0-9]+$|no DARTQ_SETTLE_BENCH' >/dev/null; then
+            echo "::error::a live test skipped for a reason other than the version gate"
+            exit 1
+          fi
+      - name: IDE parity (both editors; route or version-gate fallback)
+        if: always()
+        run: |
+          set -euo pipefail
+          bash scripts/ide-parity.sh both target/release/dartq "$(command -v dart)" 2>&1 | tee "$LOGS/parity.log"
+          grep -E '^modes: ' "$LOGS/parity.log" | sed 's/^/::notice::/'
+      - name: Upstream facts (tools/ide-upstream)
+        if: always()
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/xdg
+        run: |
+          set -euo pipefail
+          cargo run --release -p ide-upstream -- check --sdk "$VERSION" 2>&1 | tee "$LOGS/upstream.log"
+      - name: Upload the logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ide-sdk-${{ matrix.version }}
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: ignore

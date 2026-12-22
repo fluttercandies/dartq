@@ -956,6 +956,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ide-upstream"
+version = "0.1.36"
+dependencies = [
+ "blake3",
+ "dartq-scanner",
+ "dartq-source",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
