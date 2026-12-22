@@ -304,6 +304,79 @@ admission stops at a session-wide ceiling of 262,144 live paths. A
 request past any overlay cap answers `INVALID_PARAMS` instead of growing
 the session.
 
+## IDE Integration
+
+When VS Code or a JetBrains IDE already runs a Dart analysis server over the
+workspace, `dartq analyze` can take its answer from that server instead of
+starting one of its own — only when it can show the answer is the one
+`dart analyze` would give; otherwise it falls back to its own path, and the
+output is the same either way (`--stats` names the `ide` arm when it
+answered).
+
+```bash
+dartq ide enable    # once; again after installing another IDE
+dartq ide status    # JSON lines: the wiring, each IDE, each live IDE session
+dartq ide disable   # undo every edit (--purge also deletes ~/.dartq/ide)
+```
+
+`enable` writes `~/.dartq/ide/trampoline.dart` (a Dart source file, so any
+SDK runs it) and points the IDEs at it:
+
+| IDE | Where | What |
+| --- | --- | --- |
+| VS Code, Insiders, Cursor, Windsurf, VSCodium, Kiro | user `settings.json` (macOS `~/Library/Application Support/<product>/User`, Linux `${XDG_CONFIG_HOME:-~/.config}/<product>/User`, or `$VSCODE_APPDATA/<product>/User`) | `"dart.analyzerPath"`, only where the Dart extension is installed; comments and every other byte of the file are kept |
+| IntelliJ IDEA, Android Studio, WebStorm and the other JetBrains IDEs | the user vmoptions file the launcher reads: a `<install>.vmoptions` beside a Toolbox-style install, else `<config>/<product>.vmoptions` (`<product>64.vmoptions` on Linux) | one `-Ddart.server.vm.options=<trampoline>` line; only the Dart plugin reads it, so it is inert in an IDE without one |
+
+VS Code restarts its analysis server by itself; a JetBrains IDE reads
+vmoptions at startup, so `enable` names the IDEs to restart once. Every
+edited file is backed up under `~/.dartq/ide/backup/` first; `disable`
+restores it byte for byte, or removes just dartq's edit when the file
+changed since. `enable` leaves a file alone and says why — and what to do —
+when the user already set `dart.analyzerPath` (`--force` replaces it, and
+`disable` puts it back), the JetBrains Registry sets the key itself, the
+file is a symlink (`--force` edits through it), or a settings file cannot be
+edited without guessing. `--dry-run` prints the plan and writes nothing.
+
+`ide.enabled` in `~/.dartq/dartq.yaml` is the switch `enable` and `disable`
+flip (a project `dartq.yaml` can override it); `DARTQ_IDE=0|1|shadow`
+overrides both, and `shadow` keeps dartq's own answer while comparing the
+IDE's on stderr. With the switch off, `dartq analyze` never contacts an IDE.
+
+A repository whose committed `.vscode/settings.json` sets
+`dart.analyzerPath` wins over the user setting (`dartq ide status` run inside
+it says so). `dartq ide enable --project [DIR]` wires such a repository for
+everyone who clones it: it writes the trampoline to
+`.dartq/ide/trampoline.dart` in the repository (`--path` picks another
+place) and points the workspace setting at it by a relative path; commit
+both files. `dartq ide disable --project` restores the setting (`--purge`
+also deletes the trampoline). JetBrains IDEs have no project-level
+equivalent and stay per user. The committed trampoline is code every
+collaborator's IDE runs: review a change to it like any other source.
+
+The IDE always gets a working server. The trampoline holds no path of its
+own; it runs the dartq that `~/.dartq/ide/dartq` records, else the first
+`dartq` on `PATH`, else one in `/opt/homebrew/bin`, `/usr/local/bin` or
+`~/.cargo/bin`, after a probe (`dartq ide proxy --check --contract 1`) that a
+dartq without the proxy, or with another trampoline contract, fails. It then
+replaces itself (`execv`) with `dartq ide proxy`, which runs the SDK's stock
+`dart language-server` and forwards every message unchanged — or, with no
+dartq that passes the probe, with the stock server directly. Measured on an Apple Silicon Mac with Dart 3.12.2, from process
+start to the `initialize` response of an empty LSP workspace (median of 11
+warm runs; the IDE pays it once per server start):
+
+| | Startup | Resident memory added |
+| --- | --- | --- |
+| `dart language-server` (stock) | 39 ms | — |
+| `dartq ide proxy` started directly | 49 ms | 15 MB (the proxy and its guard) |
+| via the trampoline | 204 ms | 15 MB — no Dart VM stays behind after `execv` |
+
+The trampoline's own cost is the VM compiling it from source (about 120 ms
+of the 165); its first start after `enable` wrote it took 0.55–0.83 s.
+
+Not detected: Windows, remote IDEs (SSH, WSL, Dev Containers), VS Code
+portable mode and `--user-data-dir`, and a `<PRODUCT>_VM_OPTIONS` file set
+only in the IDE's own environment.
+
 ## Workspace Config: dartq.yaml
 
 An optional `dartq.yaml` at the workspace root configures the faces. It is

@@ -1,0 +1,11 @@
+name: settle_lints
+description: The plugin of the analysis_server_plugin 0.3.27 sidecar tests (its source is settle_lints/lib).
+publish_to: none
+
+environment:
+  sdk: ^3.13.0
+
+dependencies:
+  analysis_server_plugin: 0.3.27
+  analyzer: 14.8.0
+  analyzer_plugin: 0.14.21

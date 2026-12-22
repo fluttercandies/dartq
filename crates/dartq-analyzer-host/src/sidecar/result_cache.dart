@@ -74,6 +74,35 @@ void _dartqRulesEnd(
 final _dartqUnits = <String, Set<String>>{};
 
 extension _DartqResultCache on PluginServer {
+  /// The fix and assist state of [path] when its library's errors were
+  /// served from the cache, which keeps no diagnostics: upstream's own
+  /// `_computeAnalysisErrors` over the library records it, as the
+  /// library's analysis would have. `null` where upstream has none either.
+  Future<_PluginState?> _dartqRecentState(String path) async {
+    var collection = _contextCollection;
+    if (collection == null) return null;
+    AnalysisContext analysisContext;
+    try {
+      analysisContext = collection.contextFor(path);
+    } on StateError {
+      return null;
+    }
+    if (!analysisContext.contextRoot.isAnalyzed(path)) return null;
+    var library = await analysisContext.currentSession
+        .getResolvedLibraryContaining(path);
+    if (library is! ResolvedLibraryResult) return null;
+    var libraryPath = library.element.firstFragment.source.fullName;
+    var analysisOptions = analysisContext.getAnalysisOptionsForFile(
+      _resourceProvider.getFile(libraryPath),
+    );
+    await _computeAnalysisErrors(
+      analysisContext,
+      libraryPath,
+      analysisOptions: analysisOptions as AnalysisOptionsImpl,
+    );
+    return _recentState[path];
+  }
+
   /// The library's errors, plus an empty list for each part its last
   /// analysis covered that no library includes anymore. Upstream sends
   /// nothing for such a part, which leaves the old list standing where a
@@ -330,6 +359,10 @@ final class _DartqInputs extends dartq_io.IOOverrides {
   /// Whether this process's plugin state may predate an input change: an
   /// input moved under it, or another host moved the generation.
   bool stale = false;
+
+  /// Whether this process's plugin code has read nothing through
+  /// dart:io yet: no result it computed (or would) depends on an input.
+  bool get none => _seen.isEmpty;
 
   /// Set while fingerprinting: the SDK's own `File` calls are no inputs.
   bool _busy = false;

@@ -17,9 +17,16 @@
 //! `Sidecar::refresh`), and every refusal, build failure, timeout or
 //! host fault runs the main server with its plugins — `dart analyze`'s
 //! own path — with the reason on the `--stats` line. The host's result
-//! cache reuses a library's plugin diagnostics only under the analyzer's
-//! own fine-grained requirement check and the process's recorded inputs
-//! (`inputs`); a live host whose inputs moved is restarted.
+//! cache reuses a library's plugin diagnostics across processes only
+//! under the analyzer's own fine-grained requirement check and the
+//! process's recorded inputs (`inputs`); a live host whose inputs moved is
+//! restarted. On 0.3.26 and 0.3.27 (Dart 3.13) the plugin server answers
+//! before it analyzes, so completion is the host's own `dartq.settle`
+//! (`settle.dart`, `Host::settle`), and the cache serves a library when
+//! the driver reports its errors, before upstream would resolve it
+//! (`settle.dart`'s proof); the host runs as an AOT
+//! snapshot under the SDK's `dartaotruntime` like the stock plugin
+//! isolate (`build::HOST_FORM`).
 //!
 //! Host work runs on its own thread (`Job`) under bounds scaled to the
 //! work (`Limits`): a request never waits on a build or a host past
@@ -28,8 +35,10 @@
 
 pub(crate) mod admit;
 pub(crate) mod build;
-mod host;
+pub(crate) mod host;
 mod inputs;
+#[cfg(all(test, unix))]
+mod live;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -43,7 +52,8 @@ use serde::Deserialize;
 
 use self::admit::Plan;
 use self::build::{Failure, Inputs};
-use self::host::{Host, Limits};
+pub(crate) use self::host::Limits;
+use self::host::{Host, Sink};
 use crate::server::Server;
 use crate::snapshot::Diff;
 use crate::support::Sdk;
@@ -56,7 +66,7 @@ pub const ENV: &str = "DARTQ_PLUGIN_SIDECAR";
 
 /// How long a transient fault (a timeout, a crash, a build still
 /// running) keeps its key on the main server's plugins.
-const RETRY_AFTER: Duration = Duration::from_mins(10);
+pub(crate) const RETRY_AFTER: Duration = Duration::from_mins(10);
 /// What a job's backstop adds to the host's own request bounds: the
 /// spawn, the stdio hand-offs.
 const SLACK: Duration = Duration::from_secs(5);
@@ -104,17 +114,80 @@ enum Decision {
 
 /// A running host and the facts it was started for — a later start may
 /// reuse it only over the same key, roots and options file.
-struct Live {
+pub(crate) struct Live {
     key: String,
     /// The artifact the host runs: `<key>-<lock>`.
     id: String,
     roots: Vec<PathBuf>,
     options: PathBuf,
-    host: Host,
+    pub host: Arc<Host>,
+    /// The artifact's result cache verdict: `on`, or `off: <reason>`.
+    pub verdict: String,
     /// The files and directories the host's plugin code read.
     external: inputs::Watch,
     /// The artifact's in-use lock, released after the host is gone.
     _lock: File,
+}
+
+impl Live {
+    /// Whether an input the host's plugin code read no longer reads as
+    /// recorded (the plugins' statics may hold the old content).
+    pub(crate) fn external_moved(&mut self) -> bool {
+        self.external.moved()
+    }
+}
+
+/// The handle to kill a host that outlives its bounds, or one a caller
+/// abandoned: [`launch`] reports the spawned pid to it.
+#[derive(Default)]
+pub(crate) struct Control {
+    cancelled: AtomicBool,
+    /// The host child's pid and spawn time, once spawned.
+    host: Mutex<Option<(u32, Instant)>>,
+}
+
+/// A fresh host of `key` over `roots` — the build (or the landed
+/// artifact), then the handshake and first analysis — reporting its pid
+/// to `control` and, with a `sink`, every push as it arrives. The one
+/// start both the daemon's sidecar and the IDE face run.
+pub(crate) fn launch(
+    hosts: &Path,
+    plan: &Plan,
+    key: &str,
+    sdk: &Sdk,
+    roots: Vec<PathBuf>,
+    limits: Limits,
+    sink: Option<Sink>,
+    control: &Control,
+) -> Result<Live, Failure> {
+    let artifact = build::ensure(hosts, plan, sdk, key)?;
+    if control.cancelled() {
+        return Err(Failure::Transient("cancelled".into()));
+    }
+    let lock = build::hold(hosts, &artifact)?;
+    let byte_store = artifact.dir.join("byte-store");
+    let runtime = build::runtime(sdk);
+    let host = Host::spawn(
+        &[runtime.as_path(), artifact.exe.as_path()],
+        &byte_store,
+        artifact.result_cache(),
+        artifact.settles(),
+        limits,
+        sink,
+        |pid| control.spawned(pid),
+    )?;
+    host.handshake(&byte_store, &sdk.root, &roots, &plan.options)?;
+    let verdict = artifact.verdict();
+    Ok(Live {
+        key: key.to_owned(),
+        id: artifact.id,
+        roots,
+        options: plan.options.clone(),
+        host: Arc::new(host),
+        verdict,
+        external: inputs::Watch::new(&artifact.dir),
+        _lock: lock,
+    })
 }
 
 /// What the current main server's overlay serves: the plan, the host
@@ -139,18 +212,10 @@ struct Job {
     host_limit: Duration,
 }
 
-/// The waiter's handle on a job: cancel it, and kill its host.
-#[derive(Default)]
-struct Control {
-    cancelled: AtomicBool,
-    /// The host child's pid and spawn time, once spawned.
-    host: Mutex<Option<(u32, Instant)>>,
-}
-
 impl Control {
     /// Records the spawned host — or kills it at once when the job was
     /// cancelled first.
-    fn spawned(&self, pid: u32) {
+    pub(crate) fn spawned(&self, pid: u32) {
         let mut host = self.host.lock();
         if self.cancelled.load(Ordering::Acquire) {
             dartq_toolchain::proc::kill_tree(pid);
@@ -159,7 +224,7 @@ impl Control {
         }
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let host = self.host.lock();
         self.cancelled.store(true, Ordering::Release);
         if let Some((pid, _)) = *host {
@@ -167,7 +232,7 @@ impl Control {
         }
     }
 
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
 }
@@ -600,39 +665,14 @@ impl Sidecar {
             limits,
             limits.handshake + limits.analysis + SLACK,
             control,
-            move |control| {
-                let artifact = build::ensure(&hosts, &plan, &sdk, &key)?;
-                if control.cancelled() {
-                    return Err(Failure::Transient("cancelled".into()));
-                }
-                let lock = build::hold(&hosts, &artifact)?;
-                let host = Host::start(
-                    &artifact.exe,
-                    &artifact.dir.join("byte-store"),
-                    artifact.result_cache(),
-                    &sdk.root,
-                    &roots,
-                    &plan.options,
-                    limits,
-                    |pid| control.spawned(pid),
-                )?;
-                Ok(Live {
-                    key,
-                    id: artifact.id,
-                    roots,
-                    options: plan.options,
-                    host,
-                    external: inputs::Watch::new(&artifact.dir),
-                    _lock: lock,
-                })
-            },
+            move |control| launch(&hosts, &plan, &key, &sdk, roots, limits, None, control),
         )
     }
 
     /// `live` absorbing Dart files that appeared or vanished, then edits.
     fn incremental(
         &self,
-        mut live: Live,
+        live: Live,
         moved: Vec<PathBuf>,
         overlays: Vec<(PathBuf, Option<String>)>,
     ) -> Job {
@@ -640,9 +680,16 @@ impl Sidecar {
         *control.host.lock() = Some((live.host.pid(), Instant::now()));
         let limit =
             self.limits.incremental(moved.len()) + self.limits.incremental(overlays.len()) + SLACK;
+        let settle = self.limits.incremental(moved.len() + overlays.len());
+        let limit = if live.host.settles() {
+            limit + settle
+        } else {
+            limit
+        };
         Job::spawn(false, self.limits, limit, control, move |_| {
             live.host.moved(&moved)?;
             live.host.update(&overlays)?;
+            live.host.settle(settle)?;
             Ok(live)
         })
     }
@@ -673,10 +720,14 @@ impl Sidecar {
     }
 
     /// The `--stats` line's tail: `on (host <key>)` or `off (<reason>)`,
-    /// then the result cache's counts of the last settle; `None` when no
-    /// plugins are configured.
+    /// then the live host's result cache verdict and its counts of the
+    /// last settle; `None` when no plugins are configured.
     pub(crate) fn status(&self) -> Option<String> {
-        let status = self.status.clone()?;
+        let mut status = self.status.clone()?;
+        let serving = self.serving.as_ref().map(|serving| &serving.key);
+        if let Some(live) = self.live.as_ref().filter(|live| Some(&live.key) == serving) {
+            status = format!("{status}, result cache {}", live.verdict);
+        }
         Some(match self.results {
             Some((served, analyzed)) => {
                 format!("{status}, results: {served} served, {analyzed} analyzed")
@@ -709,6 +760,17 @@ fn tag(key: Option<&str>) -> Vec<u8> {
 pub(crate) fn allowed(spec: &crate::Spec) -> Result<(), String> {
     let (global, project) = crate::official_yaml::tier_texts(&spec.roots);
     allowed_with(spec.plugin_sidecar, global.as_deref(), project.as_deref())
+}
+
+/// [`allowed`] for a run that has only its roots: the IDE face, which
+/// reads `DARTQ_PLUGIN_SIDECAR` itself.
+pub(crate) fn allowed_for(roots: &[PathBuf]) -> Result<(), String> {
+    let (global, project) = crate::official_yaml::tier_texts(roots);
+    allowed_with(
+        crate::client::sidecar_switch(),
+        global.as_deref(),
+        project.as_deref(),
+    )
 }
 
 fn allowed_with(
@@ -890,7 +952,7 @@ mod tests {
 
         let mut sidecar = Sidecar::with(Ok(()), hosts, quick());
         assert!(
-            main(sidecar.decide(&roots, &sdk(&root, "3.13.0"), None))
+            main(sidecar.decide(&roots, &sdk(&root, "3.14.0"), None))
                 .contains("not a verified SDK line")
         );
         sidecar.reset();
@@ -1011,8 +1073,9 @@ mod tests {
             Arc::clone(&control),
             move |control| {
                 Host::start(
-                    &exe,
+                    &[exe.as_path()],
                     &store,
+                    false,
                     false,
                     Path::new("/"),
                     &[],
@@ -1078,7 +1141,7 @@ mod tests {
         // The build lands (here: by hand): the fallback lifts.
         let id = format!("{key}-aaaa");
         std::fs::create_dir_all(hosts.join(&id).join("bin")).expect("mkdir");
-        std::fs::write(hosts.join(&id).join("bin/host"), b"").expect("write");
+        std::fs::write(hosts.join(&id).join("bin/host.aot"), b"").expect("write");
         std::fs::write(hosts.join(&id).join("resolution"), "aaaa").expect("write");
         std::fs::write(
             hosts.join(format!("{key}.resolved")),

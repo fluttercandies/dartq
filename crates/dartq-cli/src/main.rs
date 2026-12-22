@@ -194,6 +194,8 @@ mod debug;
 mod doctor;
 mod events;
 mod fix;
+#[cfg(unix)]
+mod ide;
 mod impact;
 mod index;
 mod mcp;
@@ -562,6 +564,10 @@ fn run(args: &[String]) -> u8 {
         Ok(Cli {
             command: Some(Command::Doctor(doctor_args)),
         }) => doctor::run(&doctor_args),
+        #[cfg(unix)]
+        Ok(Cli {
+            command: Some(Command::Ide(ide_args)),
+        }) => ide::run(&ide_args),
         Ok(Cli {
             command: Some(Command::Fix(fix_args)),
         }) => fix::run_entry(&fix_args),
@@ -667,6 +673,12 @@ enum Command {
     /// session layer supersedes it for interactive use.
     #[command(hide = true)]
     Daemon(DaemonArgs),
+    /// Reuse the IDE's analysis server (VS Code family, JetBrains):
+    /// `enable` wires the installed IDEs to dartq once, `disable` undoes
+    /// it, `status` shows the wiring and the live IDE sessions and whether
+    /// they can answer `dartq analyze`.
+    #[cfg(unix)]
+    Ide(ide::IdeArgs),
     /// Inspect the machine's dartq state: `processes` lists every
     /// dartq-related process (worktree, role, RSS, idle time, orphan
     /// state) as JSON lines; `--kill-orphans` reaps the orphans first.
@@ -2010,6 +2022,7 @@ fn official_face(
                 // The bypass above is this process's: the daemon's gates
                 // learn it from the ask.
                 no_queue,
+                stats: face.stats,
             };
             match dartq_analyzer_host::analyze(&request) {
                 dartq_analyzer_host::Outcome::Report {
@@ -2017,11 +2030,19 @@ fn official_face(
                     sdk,
                     legs,
                     drive,
+                    ide,
                 } => {
                     if face.stats {
                         // The drive arm ran a one-shot analysis server —
-                        // not a resident daemon — and --stats says so.
-                        let arm = if drive { "drive" } else { "resident" };
+                        // not a resident daemon — and --stats says so; the
+                        // IDE arm ran no server of dartq's at all.
+                        let arm = if let Some(ide) = ide {
+                            ide
+                        } else if drive {
+                            "drive"
+                        } else {
+                            "resident"
+                        };
                         eprintln!(
                             "dartq analyze: engine official (Dart {}, {arm})",
                             sdk.version

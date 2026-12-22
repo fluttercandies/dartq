@@ -108,6 +108,8 @@ pub struct Request {
     /// caller's process-wide bypass cannot reach the daemon, which is
     /// another process, so the ask carries it.
     pub no_queue: bool,
+    /// `--stats`: why the IDE did not answer goes to stderr.
+    pub stats: bool,
 }
 
 /// The answer of the resident path.
@@ -118,12 +120,15 @@ pub enum Outcome {
     /// the daemon ships the legs on its `Answer::Metrics` line, the
     /// direct drive assembles its own). `drive` marks the per-run
     /// direct-drive arm (the daemon never served this run): the caller's
-    /// `--stats` wording and metrics `resident` flag ride it.
+    /// `--stats` wording and metrics `resident` flag ride it. `ide` names
+    /// the IDE's answer ([`crate::ide`]): `ide`, or `ide+plugins` when the
+    /// plugin rows came from the IDE session's plugin sidecar.
     Report {
         report: Report,
         sdk: Sdk,
         legs: Option<crate::face::Legs>,
         drive: bool,
+        ide: Option<&'static str>,
     },
     /// The daemon-rendered face: the final stdout bytes and the counts
     /// the client finishes the run with, with the SDK that produced them.
@@ -208,91 +213,14 @@ pub fn analyze(request: &Request) -> Outcome {
                 }
             })
             .collect();
-        let face = request.face.clone();
-        let metrics = request.metrics;
-        let no_queue = request.no_queue;
-        let asked = if spec.pool {
-            let mut own = spec.clone();
-            own.pool = false;
-            if up(&own.dir()) {
-                // A worktree the pool refused runs its own daemon, and
-                // keeps it while it lives: re-asking the pool would queue
-                // every request behind the pool's own work just to be
-                // refused again. Once the daemon idles out, the next run
-                // asks the pool first.
-                ask_gated(&own, &aims, face.as_ref(), metrics, no_queue)
-            } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
-                // No daemon of either kind: the pooled daemon a join would
-                // found would answer from its cold probe — answered here.
-                Ok(answered)
-            } else if no_queue && gate_waiting(&spec.dir()) {
-                // As in `ask`: the run drives its own server rather than
-                // queue behind the pooled daemon's ask, or stand up a
-                // second resident for these roots.
-                Err("the pooled analyzer waits at the job gate".into())
-            } else {
-                // The pool-first path: join the live pooled daemon, or
-                // found it. A refused join falls back to this worktree's
-                // own daemon — started on demand, never silently a second
-                // pooled server.
-                match pool_join(&spec, &aims, face.as_ref(), metrics, no_queue) {
-                    Some(PoolAnswer::Report { report, legs }) => {
-                        return Outcome::Report {
-                            report,
-                            sdk,
-                            legs,
-                            drive: false,
-                        };
-                    }
-                    Some(PoolAnswer::Face { stdout, meta }) => {
-                        return Outcome::Face { stdout, meta, sdk };
-                    }
-                    Some(PoolAnswer::Budget(message)) => return Outcome::Budget(message),
-                    // A refused join or a transport failure alike falls
-                    // to the worktree's own daemon — `None` and
-                    // `Unavailable` are one path. A yielded pooled server
-                    // is the same: the worktree's own daemon re-queues
-                    // the job.
-                    Some(PoolAnswer::Unavailable) | None => {
-                        ask_gated(&own, &aims, face.as_ref(), metrics, no_queue)
-                    }
-                }
-            }
-        } else if let Some(answered) = cold(&spec, &aims, face.as_ref(), request.renderer) {
-            Ok(answered)
-        } else {
-            ask_gated(&spec, &aims, face.as_ref(), metrics, no_queue)
-        };
-        match asked {
-            Ok(Answered::Report { report, legs }) => Outcome::Report {
-                report,
-                sdk,
-                legs,
-                drive: false,
-            },
-            Ok(Answered::Face { stdout, meta }) => Outcome::Face { stdout, meta, sdk },
-            Ok(Answered::Budget(message)) => Outcome::Budget(message),
-            // `Yielded` is handled inside `ask_gated`'s re-queue loop; a
-            // bare `ask` (the pool path) maps it to `Unavailable` there.
-            // `NotServed` keeps the child: the aims fall outside the roots'
-            // one analysis context, and the child builds the file's own
-            // context root exactly as the oracle does — a fresh server over
-            // the same roots would not.
-            Ok(Answered::Yielded | Answered::NotServed) => Outcome::PerRun {
-                reason: None,
-                sdk: Some(sdk),
-            },
-            // The daemon cannot serve, but the SDK and roots it resolved
-            // are serveable facts: drive one server directly, per run —
-            // the dartdev child only if even that fails. The drive runs
-            // under the worktree's own spelling (`pool` off) so its
-            // cache-dir peak-key fallback is the own-daemon family's.
-            unserved @ (Ok(Answered::Cooling) | Err(_)) => {
-                let mut own = spec.clone();
-                own.pool = false;
-                direct_drive(&own, &sdk, &aims, metrics, unserved.err())
-            }
+        let outcome = resident(request, &spec, sdk, &aims);
+        if crate::ide::mode_for(&spec.roots) == crate::ide::Mode::Shadow {
+            eprintln!(
+                "dartq: ide-shadow: {}",
+                shadow(request, &spec, &aims, &outcome)
+            );
         }
+        outcome
     }
     #[cfg(not(unix))]
     {
@@ -300,6 +228,242 @@ pub fn analyze(request: &Request) -> Outcome {
         Outcome::PerRun {
             reason: None,
             sdk: Some(sdk),
+        }
+    }
+}
+
+/// The resident path proper: the cold probe, the live daemon, the IDE
+/// (when the IDE face is on, only when no daemon of this worktree is up — a live
+/// one answers faster), then the daemon started — and the per-run arms
+/// past it.
+#[cfg(unix)]
+fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Outcome {
+    let face = request.face.clone();
+    let metrics = request.metrics;
+    let no_queue = request.no_queue;
+    let asked = if spec.pool {
+        let mut own = spec.clone();
+        own.pool = false;
+        if up(&own.dir()) {
+            // A worktree the pool refused runs its own daemon, and
+            // keeps it while it lives: re-asking the pool would queue
+            // every request behind the pool's own work just to be
+            // refused again. Once the daemon idles out, the next run
+            // asks the pool first.
+            ask_gated(&own, aims, face.as_ref(), metrics, no_queue)
+        } else if let Some(answered) = cold(spec, aims, face.as_ref(), request.renderer) {
+            // No daemon of either kind: the pooled daemon a join would
+            // found would answer from its cold probe — answered here.
+            Ok(answered)
+        } else if let Some(outcome) = from_ide(request, spec, &sdk, aims) {
+            return outcome;
+        } else if no_queue && gate_waiting(&spec.dir()) {
+            // As in `ask`: the run drives its own server rather than
+            // queue behind the pooled daemon's ask, or stand up a
+            // second resident for these roots.
+            Err("the pooled analyzer waits at the job gate".into())
+        } else {
+            // The pool-first path: join the live pooled daemon, or
+            // found it. A refused join falls back to this worktree's
+            // own daemon — started on demand, never silently a second
+            // pooled server.
+            match pool_join(spec, aims, face.as_ref(), metrics, no_queue) {
+                Some(PoolAnswer::Report { report, legs }) => {
+                    return Outcome::Report {
+                        report,
+                        sdk,
+                        legs,
+                        drive: false,
+                        ide: None,
+                    };
+                }
+                Some(PoolAnswer::Face { stdout, meta }) => {
+                    return Outcome::Face { stdout, meta, sdk };
+                }
+                Some(PoolAnswer::Budget(message)) => return Outcome::Budget(message),
+                // A refused join or a transport failure alike falls
+                // to the worktree's own daemon — `None` and
+                // `Unavailable` are one path. A yielded pooled server
+                // is the same: the worktree's own daemon re-queues
+                // the job.
+                Some(PoolAnswer::Unavailable) | None => {
+                    ask_gated(&own, aims, face.as_ref(), metrics, no_queue)
+                }
+            }
+        }
+    } else if let Some(answered) = cold(spec, aims, face.as_ref(), request.renderer) {
+        Ok(answered)
+    } else if let Some(outcome) = from_ide(request, spec, &sdk, aims) {
+        return outcome;
+    } else {
+        ask_gated(spec, aims, face.as_ref(), metrics, no_queue)
+    };
+    match asked {
+        Ok(Answered::Report { report, legs }) => Outcome::Report {
+            report,
+            sdk,
+            legs,
+            drive: false,
+            ide: None,
+        },
+        Ok(Answered::Face { stdout, meta }) => Outcome::Face { stdout, meta, sdk },
+        Ok(Answered::Budget(message)) => Outcome::Budget(message),
+        // `Yielded` is handled inside `ask_gated`'s re-queue loop; a
+        // bare `ask` (the pool path) maps it to `Unavailable` there.
+        // `NotServed` keeps the child: the aims fall outside the roots'
+        // one analysis context, and the child builds the file's own
+        // context root exactly as the oracle does — a fresh server over
+        // the same roots would not.
+        Ok(Answered::Yielded | Answered::NotServed) => Outcome::PerRun {
+            reason: None,
+            sdk: Some(sdk),
+        },
+        // The daemon cannot serve, but the SDK and roots it resolved
+        // are serveable facts: drive one server directly, per run —
+        // the dartdev child only if even that fails. The drive runs
+        // under the worktree's own spelling (`pool` off) so its
+        // cache-dir peak-key fallback is the own-daemon family's.
+        unserved @ (Ok(Answered::Cooling) | Err(_)) => {
+            let mut own = spec.clone();
+            own.pool = false;
+            direct_drive(&own, &sdk, aims, metrics, unserved.err())
+        }
+    }
+}
+
+/// The IDE's report when the IDE face is on (`dartq ide enable`, or
+/// `DARTQ_IDE=1`), no daemon of `spec` is up, and
+/// the IDE session proves it ([`crate::ide`]); `None` sends the run on
+/// its way, with the IDE's refusal on stderr under `--stats`.
+#[cfg(unix)]
+fn from_ide(request: &Request, spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Option<Outcome> {
+    if crate::ide::mode_for(&spec.roots) != crate::ide::Mode::On || up(&spec.dir()) {
+        return None;
+    }
+    match ide_report(spec, sdk, aims) {
+        Ok((report, plugins)) => Some(Outcome::Report {
+            report,
+            sdk: sdk.clone(),
+            legs: None,
+            drive: false,
+            ide: Some(if plugins { "ide+plugins" } else { "ide" }),
+        }),
+        Err(reason) => {
+            if request.stats {
+                eprintln!("dartq analyze: ide not used: {reason}");
+            }
+            None
+        }
+    }
+}
+
+/// The IDE's report over the run's one workspace root, with whether its
+/// plugin rows came from the session's plugin sidecar.
+#[cfg(unix)]
+fn ide_report(spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Result<(Report, bool), String> {
+    // The IDE route's floor: the first SDK whose server loads
+    // `analysis_server_plugin` plugins (the proxy itself answers only for
+    // the lines it was verified on).
+    if sdk.version < crate::support::PLUGINS {
+        return Err(format!(
+            "Dart {} predates the IDE route ({})",
+            sdk.version,
+            crate::support::PLUGINS
+        ));
+    }
+    if spec.packages.is_some() {
+        return Err("the run overrides the package config".into());
+    }
+    let (folder, aims) = crate::ide::serving_folder(aims).ok_or_else(|| {
+        format!(
+            "no IDE session serves {}",
+            spec.roots
+                .first()
+                .map_or_else(String::new, |root| root.display().to_string())
+        )
+    })?;
+    crate::ide::ask_with_plugins(&folder, &aims, sdk)
+}
+
+/// The `DARTQ_IDE=shadow` verdict: the IDE's answer against the one this
+/// run prints — the report itself, or the face bytes rendered from the
+/// IDE's report through the same writer.
+#[cfg(unix)]
+fn shadow(request: &Request, spec: &Spec, aims: &[crate::Aim], outcome: &Outcome) -> String {
+    let verdict = match outcome {
+        Outcome::Report { report, sdk, .. } => {
+            ide_report(spec, sdk, aims).map(|(ide, _)| compare(report, &ide))
+        }
+        Outcome::Face { stdout, meta, sdk } => match (request.renderer, request.face.as_ref()) {
+            (Some(render), Some(face)) => ide_report(spec, sdk, aims).map(|(ide, _)| {
+                let rows: Vec<&crate::Row> = ide.rows.iter().collect();
+                let rendered = render(&rows, face);
+                if rendered.bytes != *stdout {
+                    Err(format!(
+                        "the rendered faces differ ({} official bytes, {} from the IDE)",
+                        stdout.len(),
+                        rendered.bytes.len()
+                    ))
+                } else if ide.priority_errors != meta.priority_errors as usize {
+                    Err(format!(
+                        "priority errors {} official, {} from the IDE",
+                        meta.priority_errors, ide.priority_errors
+                    ))
+                } else {
+                    Ok(())
+                }
+            }),
+            _ => Err("no face writer renders the IDE's report".into()),
+        },
+        _ => Err("the official answer runs per run".into()),
+    };
+    match verdict {
+        Ok(Ok(())) => "match".into(),
+        Ok(Err(summary)) => format!("mismatch {summary}"),
+        Err(reason) => format!("unavailable {reason}"),
+    }
+}
+
+/// Two reports row for row, with the first difference named.
+#[cfg(unix)]
+fn compare(official: &Report, ide: &Report) -> Result<(), String> {
+    if official.priority_errors != ide.priority_errors {
+        return Err(format!(
+            "priority errors {} official, {} from the IDE",
+            official.priority_errors, ide.priority_errors
+        ));
+    }
+    let first = official
+        .rows
+        .iter()
+        .zip(&ide.rows)
+        .position(|(a, b)| a != b)
+        .or_else(|| {
+            (official.rows.len() != ide.rows.len()).then(|| official.rows.len().min(ide.rows.len()))
+        });
+    match first {
+        None => Ok(()),
+        Some(at) => {
+            let name = |rows: &[crate::Row]| {
+                rows.get(at).map_or_else(
+                    || "nothing".to_owned(),
+                    |row| {
+                        format!(
+                            "{}:{} {}",
+                            row.location.file,
+                            row.location.start_line.unwrap_or(0),
+                            row.code
+                        )
+                    },
+                )
+            };
+            Err(format!(
+                "{} official rows, {} from the IDE; row {at}: {} vs {}",
+                official.rows.len(),
+                ide.rows.len(),
+                name(&official.rows),
+                name(&ide.rows)
+            ))
         }
     }
 }
@@ -329,7 +493,7 @@ fn cold(
 
 /// The client's `DARTQ_PLUGIN_SIDECAR`: `0` off, `1` on, anything else
 /// unset.
-fn sidecar_switch() -> Option<bool> {
+pub(crate) fn sidecar_switch() -> Option<bool> {
     match std::env::var("DARTQ_PLUGIN_SIDECAR").ok()?.trim() {
         "0" => Some(false),
         "1" => Some(true),
@@ -447,6 +611,7 @@ fn direct_drive(
             report,
             sdk: sdk.clone(),
             drive: true,
+            ide: None,
         },
         // The aims fall outside the roots' one analysis context (the
         // `NotServed` case): the child builds the file's own context root
@@ -885,7 +1050,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        MAX_FACE_BYTES, ask_line, direct_lease_request, fallback_line, gate_waiting, read_face, up,
+        MAX_FACE_BYTES, ask_line, compare, direct_lease_request, fallback_line, gate_waiting,
+        read_face, up,
     };
     use crate::Files;
     use crate::Spec;
@@ -1044,5 +1210,30 @@ mod tests {
         assert!(gate_waiting(dir.path()), "a live daemon's mark");
         std::fs::write(&files.state, "999999999").expect("dead pid");
         assert!(!gate_waiting(dir.path()), "a dead daemon's mark");
+    }
+
+    /// The shadow verdict: equal reports match; a missing row or a
+    /// priority-count difference is named.
+    #[test]
+    fn shadow_compare_names_the_first_difference() {
+        let row: crate::Row = serde_json::from_str(
+            r#"{"severity":"INFO","type":"LINT","location":{"file":"/p/a.dart","offset":0,"length":1,"startLine":3},"message":"m","code":"c"}"#,
+        )
+        .expect("row");
+        let one = crate::Report {
+            rows: vec![row],
+            priority_errors: 0,
+        };
+        assert_eq!(compare(&one, &one), Ok(()));
+        let none = crate::Report::default();
+        assert_eq!(
+            compare(&one, &none),
+            Err("1 official rows, 0 from the IDE; row 0: /p/a.dart:3 c vs nothing".into())
+        );
+        let priority = crate::Report {
+            priority_errors: 1,
+            ..crate::Report::default()
+        };
+        assert!(compare(&none, &priority).is_err());
     }
 }

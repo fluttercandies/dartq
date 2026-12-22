@@ -66,9 +66,20 @@ pub struct DartqConfig {
     pub packages: Option<PackagesConfig>,
     /// The Flutter build cache's configuration (on by default).
     pub build_cache: Option<BuildCacheConfig>,
+    /// The IDE integration's switch.
+    pub ide: Option<IdeConfig>,
 }
 
 impl DartqConfig {
+    /// `ide.enabled`: whether `dartq analyze` asks a running IDE's
+    /// analysis server first (off when unset). `DARTQ_IDE` overrides it;
+    /// the host reads the same key straight from the yaml
+    /// (`dartq_analyzer_host::ide::mode_for`).
+    #[must_use]
+    pub fn ide_enabled(&self) -> bool {
+        self.ide.and_then(|ide| ide.enabled).unwrap_or(false)
+    }
+
     /// How many heavy jobs may run at once machine-wide, across every
     /// worktree and kind: `memory.max_concurrent`, else `0`, unlimited.
     /// Validated to an integer ≥ 0 at parse. The `DARTQ_MAX_CONCURRENT`
@@ -195,6 +206,17 @@ pub struct PoolConfig {
     /// Seconds an idle daemon keeps its standby before exiting
     /// (default 900).
     pub warm_ttl_secs: Option<u64>,
+}
+
+/// The `ide:` section, set by `dartq ide enable`. Unknown keys are a
+/// structured [`ConfigError::Invalid`], like the other behavior-gating
+/// sections.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdeConfig {
+    /// Ask a running IDE's analysis server before starting a resident
+    /// one (default false).
+    pub enabled: Option<bool>,
 }
 
 /// The `analyzer.official:` section.
@@ -515,6 +537,16 @@ fn overlay(global: Option<DartqConfig>, project: Option<DartqConfig>) -> Option<
     if project.packages.is_some() {
         governing.packages = project.packages;
     }
+    governing.ide = match (governing.ide, project.ide) {
+        (None, project) => project,
+        (global, None) => global,
+        (Some(mut global), Some(project)) => {
+            if project.enabled.is_some() {
+                global.enabled = project.enabled;
+            }
+            Some(global)
+        }
+    };
     governing.build_cache = match (governing.build_cache, project.build_cache) {
         (None, project) => project,
         (global, None) => global,
@@ -718,6 +750,15 @@ fn push_unique(axes: &mut Vec<PathBuf>, root: PathBuf) {
     }
 }
 
+/// Whether `text` is a valid `dartq.yaml`: what [`load`] would accept.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] as [`load`] reports it.
+pub fn validate(text: &str) -> Result<(), ConfigError> {
+    parse(text).map(drop)
+}
+
 fn parse(text: &str) -> Result<DartqConfig, ConfigError> {
     let value: serde_yaml::Value = serde_yaml::from_str(text)
         .map_err(|error| ConfigError::Invalid(format!("invalid dartq.yaml: {error}")))?;
@@ -792,6 +833,7 @@ fn parse(text: &str) -> Result<DartqConfig, ConfigError> {
         analyzer: raw.analyzer,
         packages: raw.packages,
         build_cache: raw.build_cache,
+        ide: raw.ide,
     })
 }
 
@@ -807,6 +849,7 @@ struct RawConfig {
     analyzer: Option<AnalyzerConfig>,
     packages: Option<PackagesConfig>,
     build_cache: Option<BuildCacheConfig>,
+    ide: Option<IdeConfig>,
 }
 
 #[derive(Deserialize)]
@@ -1366,6 +1409,41 @@ mod tests {
                 "max_percent {bad} is a config error"
             );
         }
+    }
+
+    /// The `ide:` section: `enabled` merges key by key (project over
+    /// global), defaults to off, and a typo or a non-bool is loud.
+    #[test]
+    fn ide_section_merges_and_validates() {
+        let enabled = |project: &Path, home: &Path| {
+            discover_with(project, Some(home))
+                .expect("discover")
+                .is_some_and(|config| config.ide_enabled())
+        };
+        let (home, project) = tiered(Some("ide:\n  enabled: true\n"));
+        assert!(enabled(project.path(), home.path()), "the global tier");
+        write_config(project.path(), "version: 1\nide:\n  enabled: false\n");
+        assert!(!enabled(project.path(), home.path()), "the project wins");
+        write_config(project.path(), "version: 1\nide: {}\n");
+        assert!(
+            enabled(project.path(), home.path()),
+            "unset keeps the global"
+        );
+        let (home, project) = tiered(None);
+        assert!(!enabled(project.path(), home.path()), "off by default");
+
+        for bad in ["ide:\n  enabeld: true\n", "ide:\n  enabled: maybe\n"] {
+            write_config(project.path(), bad);
+            assert!(
+                matches!(
+                    discover_with(project.path(), Some(home.path())),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{bad}"
+            );
+            assert!(validate(bad).is_err(), "{bad}");
+        }
+        assert!(validate("version: 1\nide:\n  enabled: true\n").is_ok());
     }
 
     /// The `analyzer:` section: the engine choice and the official knobs

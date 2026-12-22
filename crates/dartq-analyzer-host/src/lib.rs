@@ -19,7 +19,9 @@
 //!   inside the machine's disk budget;
 //! * [`sidecar`] runs a workspace's analyzer plugins in a dartq-hosted
 //!   official plugin server over the analysis roots, beside a main
-//!   server whose options overlay switched them off.
+//!   server whose options overlay switched them off;
+//! * [`ide`] answers from the IDE's own language server when it can
+//!   prove the answer is `dart analyze`'s (opt-in, `DARTQ_IDE`).
 //!
 //! One daemon serves one key: the SDK (root and version), the dartq binary,
 //! the analysis roots and the package config override. Plugins are the
@@ -114,6 +116,7 @@ pub mod daemon;
 #[cfg(unix)]
 mod disk;
 pub mod face;
+pub mod ide;
 #[cfg(unix)]
 pub mod libcache;
 pub mod official_yaml;
@@ -282,13 +285,16 @@ impl Spec {
     /// bundled SDK (`<flutter>/bin/cache/dart-sdk`), else the SDK itself.
     #[must_use]
     pub fn sdk_home(&self) -> PathBuf {
-        let bundled = self
-            .sdk_root
-            .ends_with(Path::new("bin").join("cache").join("dart-sdk"));
-        match self.sdk_root.ancestors().nth(3) {
-            Some(flutter) if bundled => flutter.to_path_buf(),
-            _ => self.sdk_root.clone(),
-        }
+        sdk_home(&self.sdk_root)
+    }
+}
+
+/// [`Spec::sdk_home`] of an SDK root.
+pub(crate) fn sdk_home(sdk_root: &Path) -> PathBuf {
+    let bundled = sdk_root.ends_with(Path::new("bin").join("cache").join("dart-sdk"));
+    match sdk_root.ancestors().nth(3) {
+        Some(flutter) if bundled => flutter.to_path_buf(),
+        _ => sdk_root.to_path_buf(),
     }
 }
 

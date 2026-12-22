@@ -1,0 +1,11 @@
+name: offload_lints
+description: The plugin of the IDE plugin-offload live tests.
+publish_to: none
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  analysis_server_plugin: 0.3.14
+  analyzer: 12.1.0
+  analyzer_plugin: 0.14.8

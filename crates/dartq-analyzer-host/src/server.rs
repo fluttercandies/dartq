@@ -355,6 +355,9 @@ struct State {
     /// legs' `files`/`diagnostics` counts, read by the daemon right after
     /// the render it asked for (single-threaded asks, no interleaving).
     face_counts: Option<(u64, u64)>,
+    /// The IDE face's code table, fed by every pushed row
+    /// ([`crate::ide::rows::Learner`]).
+    codes: crate::ide::rows::Learner,
 }
 
 #[derive(Default)]
@@ -447,6 +450,7 @@ impl Server {
         mut brake: impl FnMut() -> bool,
     ) -> Result<Self, Fault> {
         let mut server = Self::spawn_and_connect(launch, budget)?;
+        server.arm_codes(roots);
         let settled = server.set_roots_initial(roots, overlay, protect, &mut brake);
         if let Err(fault) = settled {
             server.kill();
@@ -547,6 +551,7 @@ impl Server {
         // The standby's spawn was background warm work, not this ask's
         // wait — the adoption's own cost is the roots assignment below.
         standby.spawn_ms = 0;
+        standby.arm_codes(roots);
         let settled = standby.set_roots_initial(roots, overlay, protect, &mut brake);
         if let Err(fault) = settled {
             standby.kill();
@@ -554,6 +559,19 @@ impl Server {
         }
         standby.peak = standby.peak.max(tree_rss(standby.pid()));
         Ok(standby)
+    }
+
+    /// The IDE face's code table learns only while that face is on
+    /// ([`crate::ide::mode_for`]): with the integration off nothing is
+    /// written. Armed before the first roots, so every pushed row counts.
+    fn arm_codes(&self, roots: &[PathBuf]) {
+        if crate::ide::mode_for(roots) != crate::ide::Mode::Off {
+            self.shared
+                .state
+                .lock()
+                .codes
+                .arm(self.launch.sdk.version.to_string());
+        }
     }
 
     /// Waits for `server.connected` and gates its protocol version.
@@ -2053,6 +2071,7 @@ fn apply(state: &mut State, message: Message<'_>) {
                     // every row's `location.file` names the one path the
                     // map key already holds — shared, not duplicated.
                     let file: Arc<str> = file.into();
+                    state.codes.learn(&rows);
                     rows.shrink_to_fit();
                     for row in &mut rows {
                         row.location.file = Arc::clone(&file);

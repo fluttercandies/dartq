@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `dartq ide enable | disable | status`: `dartq analyze` can answer from the
+  analysis server a running VS Code-family or JetBrains IDE already has over
+  the workspace, when it can show the answer equals `dart analyze`'s (off
+  until `dartq ide enable`; `DARTQ_IDE=0|1|shadow` overrides). `enable`
+  edits one key in each VS Code-family `settings.json` that has the Dart
+  extension and adds one line to each JetBrains product's vmoptions file,
+  backing every file up; `disable` restores them byte for byte. `enable
+  --project` wires a repository instead, ready to commit: its own trampoline
+  and its `.vscode/settings.json` pointing at it by a relative path. The
+  IDE's server starts through a trampoline that `execv`s into the proxy (or
+  the stock server when no dartq passes its probe), so no extra Dart VM
+  stays resident.
+
+### Changed
+
+- The plugin sidecar and the IDE proxy (both protocols, plugin offload
+  included) now serve Dart 3.13 with `analysis_server_plugin` 0.3.26 and
+  0.3.27. Its
+  driver-based plugin server answers requests before it analyzes, so the
+  sidecar host waits on a completion barrier of its own (`dartq.settle`)
+  that also re-runs a library's plugin rules when an imported library's
+  API moved — which the plugin server itself skips. The IDE proxy also
+  answers on Dart 3.11 (plugin-free workspaces; no offload there), whose
+  server holds every fact the route rests on (`tools/ide-upstream`).
+- The sidecar's per-library plugin result cache is back on Dart 3.13
+  (`analysis_server_plugin` 0.3.26 and 0.3.27). A new host — a new IDE
+  session, a daemon's first start, a second worktree — pushes a stored
+  library's plugin diagnostics when the driver reports its errors,
+  without resolving the library or running a rule, when the library's
+  files, options and plugin configuration, and the process's recorded
+  inputs are as stored and the analyzer's own requirement check holds for
+  both the resolution and the rules (another worktree's results: when
+  every file the library reaches has the same content). On a generated
+  2,000-library workspace the first round drops from 10.1 s and 283 MiB
+  (byte store warm, cache off) to 1.6 s and 157 MiB. The host key no
+  longer depends on where a path plugin lives, so worktrees share the
+  host build, its byte store and the cache. `--stats` and `dartq ide
+  status` show the cache's verdict and its served and analyzed counts.
+
 ## [0.1.36] - 2026-12-14
 
 ### Fixed
