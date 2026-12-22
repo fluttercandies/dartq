@@ -514,10 +514,11 @@ fn ide_not_used(reason: &str, warm: bool) -> String {
 /// the session answers, refuses for another reason, or is gone.
 #[cfg(unix)]
 const FIRST_ANALYSIS_WAIT: Duration = Duration::from_mins(10);
-/// The same bound for runs without a terminal (agents, CI): below the
-/// two-minute timeout agents commonly give a command, so a run is not
-/// killed waiting, and short enough that a second cold analysis beside
-/// the IDE's costs less than the wait would.
+/// The same bound for runs without a terminal (agents, CI): the wait
+/// alone stays below the two-minute timeout agents commonly give a
+/// command, so a run that the IDE answers within it is not killed
+/// waiting; a run whose wait runs out still analyzes on its own after
+/// it, which can take that run past such a timeout.
 #[cfg(unix)]
 const UNATTENDED_WAIT: Duration = Duration::from_secs(90);
 /// How often the waiting run asks again.

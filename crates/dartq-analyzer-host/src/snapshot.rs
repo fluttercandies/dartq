@@ -166,9 +166,12 @@ pub struct Diff {
     /// Whether a non-Dart analyzer input appeared, vanished or changed —
     /// the `rebuild` share no watch event can carry.
     pub inputs: bool,
-    /// The `changed` Dart files that are another file than before (a new
-    /// `(dev, ino)`): deleted and created again, or replaced by a rename.
-    pub recreated: Vec<PathBuf>,
+    /// Those inputs, by path.
+    pub input_paths: Vec<PathBuf>,
+    /// Dart files whose stamp held while their status changed (ctime): a
+    /// chmod, or a file deleted and created again under a reused inode
+    /// with its size and mtime — a change no stamp sees.
+    pub touched: Vec<PathBuf>,
 }
 
 impl Diff {
@@ -177,17 +180,19 @@ impl Diff {
         self.changed.is_empty() && !self.rebuild
     }
 
-    /// Records a file whose stat moved from `old` to `new`: a `.dart`
-    /// file is a `changed` row (and `recreated` under a new identity), a
-    /// non-Dart analyzer input an input change.
+    /// Records a file whose stat went from `old` to `new`: a `.dart` file
+    /// whose stamp moved is a `changed` row (a `touched` one when only
+    /// its ctime did), a non-Dart analyzer input whose stamp moved an
+    /// input change.
     fn changed(&mut self, path: &Path, old: &Stat, new: &Stat) {
-        if is_dart(path) {
-            self.changed.push(path.to_path_buf());
-            if (old.dev, old.ino) != (new.dev, new.ino) {
-                self.recreated.push(path.to_path_buf());
+        if old == new {
+            if old.ctime_ns != new.ctime_ns && is_dart(path) {
+                self.touched.push(path.to_path_buf());
             }
+        } else if is_dart(path) {
+            self.changed.push(path.to_path_buf());
         } else if analyzer_input(path) {
-            self.input();
+            self.input(path);
         }
     }
 
@@ -198,9 +203,10 @@ impl Diff {
     }
 
     /// Records a non-Dart analyzer input that moved.
-    fn input(&mut self) {
+    fn input(&mut self, path: &Path) {
         self.rebuild = true;
         self.inputs = true;
+        self.input_paths.push(path.to_path_buf());
     }
 
     /// The appear/vanish arm shared by every diff site: a `.dart` file is
@@ -209,16 +215,18 @@ impl Diff {
         if is_dart(path) {
             self.moved(path);
         } else if analyzer_input(path) {
-            self.input();
+            self.input(path);
         }
     }
 }
 
 /// Whether a changed non-Dart file can change analysis results: every
 /// `.yaml`/`.yml` (options include chains, pubspec, data-driven fix
-/// files), the `package_config.json` a resolution depends on, and the
-/// files named `AndroidManifest.xml` the manifest checks read. Other
-/// `.json`/`.xml` — build output, assets, IDE state — are not inputs.
+/// files), the `package_config.json` a resolution depends on, the files
+/// named `AndroidManifest.xml` the manifest checks read, and the Blaze
+/// `BUILD` files whose change rebuilds the analysis server's contexts
+/// (`ContextManagerImpl._handleWatchEvent`). Other `.json`/`.xml` —
+/// build output, assets, IDE state — are not inputs.
 fn analyzer_input(path: &Path) -> bool {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("yaml" | "yml") => true,
@@ -228,7 +236,8 @@ fn analyzer_input(path: &Path) -> bool {
         Some("json") => path
             .file_name()
             .is_some_and(|name| name == "package_config.json"),
-        _ => false,
+        Some(_) => false,
+        None => path.file_name().is_some_and(|name| name == "BUILD"),
     }
 }
 
@@ -244,15 +253,25 @@ pub(crate) fn recorded(path: &Path) -> bool {
 }
 
 /// The snapshot entry a dirty path maps to: the path itself when its
-/// root-relative spelling holds no dot segment; the
-/// `<dir>/.dart_tool/package_config.json` the walk reads under a dot
+/// spelling relative to its root — or to the followed link's target it
+/// lies below, whose files the walk spells there — holds no dot segment;
+/// the `<dir>/.dart_tool/package_config.json` the walk reads under a dot
 /// prefix when the path names the config (or the `.dart_tool` dir
 /// itself — a created, removed or renamed tree moves as one event);
 /// `None` for every other dot path and for a path outside the walked
-/// set — the walk never reaches either.
+/// set and the link targets — the walk never reaches either.
 pub(crate) fn merge_target(plan: &WalkPlan, path: &Path) -> Option<PathBuf> {
-    let root = plan.walked.iter().find(|root| path.starts_with(root))?;
-    let rel = path.strip_prefix(root).expect("prefix checked");
+    // Below a followed link's target the walk spells what it reached
+    // through the link, dot segments of the target's own path included:
+    // the dot rule runs from the innermost such target, else the root.
+    let base = plan
+        .links
+        .iter()
+        .map(|(canonical, _)| canonical)
+        .filter(|canonical| path.starts_with(canonical))
+        .max_by_key(|canonical| canonical.as_os_str().len())
+        .or_else(|| plan.walked.iter().find(|root| path.starts_with(root)))?;
+    let rel = path.strip_prefix(base).expect("prefix checked");
     let mut rest = rel.components();
     while let Some(component) = rest.next() {
         let name = component.as_os_str();
@@ -603,6 +622,15 @@ impl Snapshot {
         fs::symlink_metadata(path).is_ok_and(|kind| kind.file_type().is_symlink())
     }
 
+    /// The entries anywhere below `dir`.
+    pub(crate) fn under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Path> {
+        let start = self.0.partition_point(|entry| entry.path.as_ref() < dir);
+        self.0[start..]
+            .iter()
+            .map(|entry| entry.path.as_ref())
+            .take_while(move |path| path.starts_with(dir))
+    }
+
     /// The entries directly inside `dir`.
     pub(crate) fn children<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Path> {
         let start = self.0.partition_point(|entry| entry.path.as_ref() < dir);
@@ -722,9 +750,7 @@ impl Snapshot {
                     let stat = Stat::of(&meta);
                     match self.index(&path) {
                         Ok(index) => {
-                            if self.0[index].stat != stat {
-                                diff.changed(&path, &self.0[index].stat, &stat);
-                            }
+                            diff.changed(&path, &self.0[index].stat, &stat);
                             // The ctime and link legs refresh even when
                             // the stamp holds.
                             self.0[index].stat = stat;
@@ -845,9 +871,7 @@ impl Snapshot {
         for entry in entries {
             match self.index(&entry.path) {
                 Ok(index) => {
-                    if self.0[index].stat != entry.stat {
-                        diff.changed(&entry.path, &self.0[index].stat, &entry.stat);
-                    }
+                    diff.changed(&entry.path, &self.0[index].stat, &entry.stat);
                     self.0[index].stat = entry.stat;
                 }
                 Err(index) => {
@@ -873,9 +897,7 @@ impl Snapshot {
             match order {
                 Ordering::Equal => {
                     let (a, b) = (old.next().expect("peeked"), new.next().expect("peeked"));
-                    if a.stat != b.stat {
-                        diff.changed(&b.path, &a.stat, &b.stat);
-                    }
+                    diff.changed(&b.path, &a.stat, &b.stat);
                 }
                 Ordering::Less => {
                     let gone = old.next().expect("peeked");
@@ -1411,27 +1433,30 @@ mod tests {
                 ..Diff::default()
             }
         );
-        // A file deleted and created again is another file: recreated
-        // (where the file system gives it another inode).
-        let inode = |path: &Path| stat(path).expect("a file").stamp().3;
-        let before = inode(&dep.join("lib/d.dart"));
-        fs::remove_file(dep.join("lib/d.dart")).expect("rm");
-        fs::write(dep.join("lib/d.dart"), "var ddd;").expect("write");
+        // A status change the stamp does not see (a chmod) is a touch.
+        let file = dep.join("lib/d.dart");
+        let mut mode = fs::metadata(&file).expect("meta").permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(&file, mode.clone()).expect("chmod");
         let again = take();
-        let renewed = inode(&dep.join("lib/d.dart")) != before;
         assert_eq!(
             edited.diff(&again),
             Diff {
-                changed: vec![dep.join("lib/d.dart")],
-                recreated: if renewed {
-                    vec![dep.join("lib/d.dart")]
-                } else {
-                    Vec::new()
-                },
+                touched: vec![file.clone()],
                 ..Diff::default()
             }
         );
-        let edited = again;
+        #[allow(clippy::permissions_set_readonly_false)]
+        mode.set_readonly(false);
+        fs::set_permissions(&file, mode).expect("chmod back");
+        let edited = take();
+
+        // A BUILD file is an input: the server rebuilds on its change.
+        fs::write(app.join("BUILD"), "").expect("write");
+        let built = take();
+        assert_eq!(edited.diff(&built).input_paths, vec![app.join("BUILD")]);
+        fs::remove_file(app.join("BUILD")).expect("rm");
+        let edited = take();
 
         fs::write(app.join("lib/b.dart"), "var b;").expect("write");
         let added = take();
@@ -1449,6 +1474,7 @@ mod tests {
         let diff = before.diff(&take());
         assert!(diff.rebuild, "a pubspec change rebuilds");
         assert!(diff.inputs && diff.moved.is_empty(), "as an input change");
+        assert_eq!(diff.input_paths, vec![app.join("pubspec.yaml")]);
 
         // A nested options file appearing or changing is an input change
         // too: the restart re-decides the plugin posture over it.

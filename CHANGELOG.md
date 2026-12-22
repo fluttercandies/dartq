@@ -12,10 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The IDE route survives new, deleted and renamed Dart files: a query pins
   each file that appeared or vanished since the IDE's analysis server took
   it in, adding it to its context itself instead of waiting on the server's
-  own file watcher, and answers again. Only a non-Dart analyzer input
-  (a YAML file, `package_config.json`, `AndroidManifest.xml`) changing still
-  refuses for the session's life; `dartq ide status` and `--stats` then say
-  to restart the IDE's analysis server.
+  own file watcher, and answers again. Only a non-Dart file the IDE
+  server or `dart analyze` reads changing still refuses for the session's
+  life — an `analysis_options.yaml`, `pubspec.yaml`,
+  `.dart_tool/package_config.json` or Blaze `BUILD` file, a data-driven fix
+  file, a file an options file includes, and an `AndroidManifest.xml` when
+  the options enable `chrome-os-manifest-checks` — and the refusal names
+  it; `dartq ide status` and `--stats` then say to restart the IDE's
+  analysis server. The YAML and manifest copies a build writes no longer
+  refuse, and an options include outside what dartq watches (and outside
+  the pub cache and the SDK) refuses from the start.
 - A run no longer waits for an IDE still in its first analysis when a
   resident daemon whose live analysis server holds its roots is up — its
   own or the pooled one: the daemon answers. Otherwise the runs of one IDE
@@ -27,12 +33,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that session analyze on their own at once.
 - The IDE route refuses for the session's life when the files
   `dart analyze` sees may differ from the IDE server's: a symbolic link to
-  a folder in the workspace, a Dart file that appears or vanishes as or
-  through a symbolic link, or a case-only rename on a case-insensitive
-  file system.
-- A Dart file deleted and created again is pinned only once the IDE
-  server's file watcher has had a second to apply the deletion, which
-  could otherwise drop the file from the answer.
+  a folder that holds a Dart file or an analyzer input, a Dart file that
+  appears or vanishes as, below or through a symbolic link, or a
+  case-only rename on a case-insensitive file system (or one between
+  Unicode normalizations). The refusal names the link or the file; only
+  the rename's suggests restarting the IDE's analysis server. Links into
+  trees of neither — a macOS build's framework `Versions/Current`,
+  CocoaPods headers, `node_modules` — and dangling links no longer refuse,
+  nor do two Dart files whose names differ only by case where the file
+  system holds both.
+- A Dart file deleted and created again, or replaced by a rename, is
+  pinned at once. On Linux, where the IDE server's watcher hands a lone
+  deletion on through a timer, a pin of a changed or moved file first
+  waits for one server round trip, past which that deletion is queued
+  ahead of the pin; macOS needs none. A file recreated under its old inode
+  with its size and mtime kept is pinned too (its ctime moved). The IDE
+  route refuses on platforms other than macOS and Linux, whose server
+  file watcher polls.
+- The IDE route rebuilds language-server diagnostics through a code table
+  generated from each Dart 3.11, 3.12 and 3.13 release's diagnostic
+  registries (`lsp-codes-gen`), so a code no resident analyzer has
+  reported yet no longer refuses the query, and no resident analyzer is
+  started to learn it.
 - Pins for many files at once are written in chunks, so the IDE's own
   messages are not held up behind them.
 - `dartq ide status`: the `shape_changed` field is now `inputs_changed`
@@ -48,6 +70,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time.
 - `dartq ide status` lists a `next` step for each refusal the user can act
   on, and `--stats` appends it to its `ide not used` line.
+
+### Fixed
+
+- Freshness: a file appearing below a followed symbolic link whose target
+  path holds a dot-named folder (pnpm's `node_modules/.pnpm`) is no longer
+  missed between full walks.
+- The daemon's `served.json` and the IDE session's shared first-analysis
+  wait record are written by rename, so a reader never sees half a file;
+  the wait record goes with its session's endpoint.
 
 ## [0.1.38] - 2026-12-22
 

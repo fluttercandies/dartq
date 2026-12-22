@@ -400,6 +400,28 @@ impl Wire for Legacy {
         settle(session, pins)
     }
 
+    fn barrier(session: &Session<Self>) -> Result<(), String> {
+        let id = session.next_id();
+        {
+            let mut writer = session.writer.lock();
+            let stdin = writer
+                .as_mut()
+                .ok_or("the analysis server's stdin is closed")?;
+            let line = json!({"id": id, "method": "server.getVersion"});
+            write(stdin, line.to_string().as_bytes())
+                .map_err(|error| format!("the analysis server took no request: {error}"))?;
+        }
+        let mut state = session.wait(Instant::now() + SETTLE, |state| {
+            state.wire.responses.contains_key(&id)
+        })?;
+        state
+            .wire
+            .responses
+            .remove(&id)
+            .expect("waited for")
+            .map(drop)
+    }
+
     fn offload_refusal(&self) -> Option<String> {
         None
     }
@@ -1656,11 +1678,43 @@ pub(super) mod tests {
         let answer = ask().expect("a new file answers");
         assert_eq!(answer, oracle());
 
-        // Deleted and created again at once: the pin waits out the
-        // watcher's late deletion, then answers.
+        // Deleted and created again at once: the deletion the server's
+        // watcher may take in alone is handled ahead of the pin, which
+        // adds the file back.
         remove("lib/c.dart");
         write("lib/c.dart", "int c = 'x'; String s = 1;\n");
+        let started = Instant::now();
         let answer = ask().expect("a recreated file answers");
+        eprintln!("delete and recreate answered in {:?}", started.elapsed());
+        assert_eq!(answer, oracle());
+
+        // Replaced by a rename (an editor's safe write, `sed -i`, a
+        // checkout): answered with no wait of its own.
+        for round in 0..3 {
+            let tmp = root.join(format!("lib/.c.dart.{round}.tmp"));
+            std::fs::write(&tmp, format!("int c = 'x'; String s{round} = {round};\n"))
+                .expect("write");
+            std::fs::rename(&tmp, root.join("lib/c.dart")).expect("replace");
+            let started = Instant::now();
+            let answer = ask().expect("a replaced file answers");
+            eprintln!("atomic replace answered in {:?}", started.elapsed());
+            assert_eq!(answer, oracle());
+        }
+
+        // Deleted and created again while the server analyzes other work.
+        std::fs::create_dir_all(root.join("lib/busy")).expect("dir");
+        for index in 0..80 {
+            write(
+                &format!("lib/busy/f{index}.dart"),
+                &format!("import '../c.dart';\nint f{index} = c;\n"),
+            );
+        }
+        remove("lib/c.dart");
+        write("lib/c.dart", "int c = 0;\n");
+        let answer = ask().expect("a file recreated under load answers");
+        assert_eq!(answer, oracle());
+        std::fs::remove_dir_all(root.join("lib/busy")).expect("rm");
+        let answer = ask().expect("the load gone answers");
         assert_eq!(answer, oracle());
 
         // More files than one pin chunk carries, in and out.
@@ -1720,6 +1774,16 @@ pub(super) mod tests {
             expected
         );
 
+        // Build output's YAML and manifests are read by no one.
+        std::fs::create_dir_all(root.join("build/app/intermediates")).expect("dir");
+        write(
+            "build/app/intermediates/AndroidManifest.xml",
+            "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"/>\n",
+        );
+        write("build/app/outputs.yaml", "built: true\n");
+        let answer = ask().expect("build output answers");
+        assert_eq!(answer, oracle());
+
         write(
             "pubspec.yaml",
             "name: fx\nenvironment:\n  sdk: ^3.8.0\n# changed\n",
@@ -1733,7 +1797,8 @@ pub(super) mod tests {
 
     /// The breaks of path identity [`path_identity_refuses`] walks, one
     /// per session: each sticks its session to refusal.
-    pub(in crate::ide) const PATH_BREAKS: [&str; 3] = ["case", "linked file", "linked folder"];
+    pub(in crate::ide) const PATH_BREAKS: [&str; 4] =
+        ["case", "linked file", "linked folder", "inert links"];
 
     /// One break of path identity (`paths`, of [`PATH_BREAKS`]) over a
     /// session that answers: the session refuses from then on, and
@@ -1780,6 +1845,32 @@ pub(super) mod tests {
                 std::os::unix::fs::symlink(&outside, root.join("lib/odir")).expect("link");
                 at("lib/odir/o.dart")
             }
+            "inert links" => {
+                // Links into trees of neither Dart files nor inputs — a
+                // macOS framework's, a pnpm `node_modules`', one that
+                // dangles — answer; a Dart file below one breaks.
+                let framework = root.join("build/macos/Build/X.framework");
+                std::fs::create_dir_all(framework.join("Versions/A/Headers")).expect("dir");
+                std::fs::write(framework.join("Versions/A/Headers/x.h"), "").expect("h");
+                std::os::unix::fs::symlink("A", framework.join("Versions/Current")).expect("link");
+                std::os::unix::fs::symlink("Versions/Current/Headers", framework.join("Headers"))
+                    .expect("link");
+                let store = root.join("node_modules/.pnpm/left-pad@1/node_modules/left-pad");
+                std::fs::create_dir_all(&store).expect("dir");
+                std::fs::write(store.join("package.json"), "{}").expect("write");
+                std::fs::write(store.join("action.yml"), "runs: {}\n").expect("write");
+                std::os::unix::fs::symlink(&store, root.join("node_modules/left-pad"))
+                    .expect("link");
+                std::os::unix::fs::symlink(root.join("gone"), root.join("lib/dangling"))
+                    .expect("link");
+                let expected = oracle();
+                assert_eq!(ask().expect("inert links answer"), expected);
+                std::fs::write(root.join("lib/inert.dart"), "int inert = 'i';\n").expect("write");
+                let expected = oracle();
+                assert_eq!(ask().expect("a move beside inert links answers"), expected);
+                std::fs::write(store.join("pad.dart"), "int pad = 'p';\n").expect("write");
+                at("node_modules/left-pad/pad.dart")
+            }
             other => panic!("no break {other}"),
         };
         let refused = ask().expect_err("a break of path identity refuses");
@@ -1799,6 +1890,9 @@ pub(super) mod tests {
             "case" => std::fs::rename(root.join("lib/Kase.dart"), root.join("lib/kase.dart"))
                 .expect("rename back"),
             "linked file" => std::fs::remove_file(root.join("lib/olink.dart")).expect("unlink"),
+            "inert links" => {
+                std::fs::remove_file(root.join("node_modules/left-pad/pad.dart")).expect("rm")
+            }
             _ => std::fs::remove_file(root.join("lib/odir")).expect("unlink"),
         }
         let refused = ask().expect_err("the session stays refused");

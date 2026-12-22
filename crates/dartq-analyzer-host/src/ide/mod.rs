@@ -52,9 +52,13 @@
 //!   walk, so no change slips between them). A file whose stat still
 //!   equals the baseline is analyzed with the bytes the baseline saw. A
 //!   file the watcher reports changed enters the uncertain set, a Dart
-//!   file that appeared or vanished the moved set (below); any non-Dart
-//!   input changing sticks the session to refusal (the server rebuilds
-//!   contexts off its own watcher, with no barrier to wait on). The IDE's
+//!   file that appeared or vanished the moved set (below); a non-Dart
+//!   file the server or `dart analyze` reads changing (`inputs`: the
+//!   files the server's watcher rebuilds its contexts on, the options
+//!   include chains, the manifests when a chain enables their checks)
+//!   sticks the session to refusal (the server rebuilds contexts off its
+//!   own watcher, with no barrier to wait on, or keeps what it read); the
+//!   copies a build directory writes count for nothing. The IDE's
 //!   documents — LSP open documents, classic overlays — are tracked edit
 //!   by edit exactly as the server applies them (`text`); any that
 //!   differs from its file refuses (`dart analyze` reads the disk, the
@@ -88,37 +92,59 @@
 //!   watcher's.
 //!
 //!   One `removeFile` is not of a file that is gone: a file deleted and
-//!   created again whose deletion reaches the watcher in a batch of its
-//!   own (`package:watcher` emits `REMOVE` for a lone delete event
-//!   without looking at the disk), so the driver drops a file that
-//!   exists — publishing it empty — until the `ADD` of the next batch.
-//!   An answer read in that window misses the file's rows. The walk sees
-//!   such a file as one with a new identity (`Diff::recreated`; off macOS,
-//!   where a new file may reuse the freed inode, any changed file), or as
-//!   a moved file that reappears after a pin found it gone; its pin waits
-//!   until a grace past the file's last status change
-//!   (`RECREATE_GRACE`, one second) so both batches are
-//!   queued at the server before the pin, whose handling — and the
-//!   settle after it — then follows them. That grace is the one
-//!   timing assumption of the proof: a server whose watcher delivers a
-//!   batch later than it could still drop the file in the window.
+//!   created again whose deletion the watcher takes in alone drops a file
+//!   that exists — published empty — until the `ADD` that follows. The pin
+//!   adds the file back, so the proof needs that deletion handled before
+//!   the pin, and it is (`package:watcher` at the `tools_rev` of 3.11.6,
+//!   3.12.2 and 3.13.7, which agree on all of it):
+//!   * macOS: a batch of FSEvents is collected by a zero-duration
+//!     `Timer.run` (`batchNearbyMicrotasksAndConvertEvents`); in its
+//!     callback `DirectoryTree._pollPathSegment` asks the disk
+//!     (`typeSync`) and emits `REMOVE` only for a path that does not
+//!     exist then — before the recreation the pin's read observed — and
+//!     the event reaches `MessageScheduler.add` through stream microtasks
+//!     alone (`ContextManagerImpl._scheduleWatchEvent`). The pin's
+//!     message, queued at the isolate after that read, is handled in a
+//!     later turn, so the scheduler (strictly first in, first out) holds
+//!     the deletion first.
+//!   * Linux: `_FileSystemWatcher` reads inotify until nothing is left
+//!     (`_eventsStreamFromSocket`), so a deletion read alone was read
+//!     before the recreation; `WatchTree` decides `REMOVE` from that
+//!     batch without asking the disk, but hands it on through the same
+//!     `Timer.run`, whose message (`_Timer._notifyZeroHandler`) is queued
+//!     only once the turn that read the event runs its microtasks — after
+//!     the read, possibly after the pin's message. So a round pinning a
+//!     file that changed or moved first sends a request and waits for
+//!     its response ([`proxy`]'s `Wire::barrier`), issued after the pin's
+//!     read: by then the turn that read the deletion has ended and its
+//!     timer's message is queued ahead of the pin's.
+//!
+//!   The walk names a file deleted and created again as changed — its
+//!   inode differs — or, under an inode the deletion freed with its size
+//!   and mtime kept, as touched (its ctime moved); both are pinned. Other
+//!   platforms run `package:watcher`'s polling watcher, which this does
+//!   not cover: every query there refuses.
 //!
 //!   All of this rests on **path identity**: the files the walk spells
 //!   are the files the server's watcher and `dart analyze` spell. Two
-//!   things break it, and each refuses for the session's life. A
-//!   symbolic link: the walk follows a linked folder and spells its files
-//!   under the link's target, where the analyzer spells them under the
-//!   link; and the server's watcher does not follow links, so a link
-//!   that appears or vanishes changes `dart analyze`'s files with no
-//!   event the server takes in — the session refuses once the walk
-//!   records a linked folder, or a moved file is a link, is reached
-//!   through one, or lies outside the walked roots. A spelling the file
-//!   system folds onto another (a case-only rename on APFS or HFS+):
-//!   the old name still opens the file, so the watcher reports no
-//!   `REMOVE` for it and the server keeps analyzing both names, while
-//!   the walk lists only the new one — the session refuses once a name
-//!   the walk holds in a moved file's folder opens though the folder no
-//!   longer lists it, or two moved files differ only by letter case.
+//!   things break it, and each refuses for the session's life, naming
+//!   what broke it. A symbolic link to a directory the walk follows into
+//!   a Dart file or an input: the walk spells what lies below under the
+//!   link's target, where the analyzer spells it under the link; and the
+//!   server's watcher does not follow links, so a link that appears or
+//!   vanishes changes `dart analyze`'s files with no event the server
+//!   takes in — the session refuses once a followed link's target holds a
+//!   Dart file or an input (`inputs`), or a moved file is a link, lies
+//!   below one or outside the walked roots. A link into a tree of neither
+//!   (a framework's `Versions/Current`, a CocoaPods header folder, a
+//!   `node_modules` package) or one that dangles changes nothing either
+//!   side analyzes. A spelling the file system folds onto another (a
+//!   case-only rename on APFS or HFS+, a rename between Unicode
+//!   normalizations): the old name still opens the file, so the watcher
+//!   reports no `REMOVE` for it and the server keeps analyzing both
+//!   names, while the walk lists only the new one — the session refuses
+//!   once a name the walk holds in a moved file's folder opens though the
+//!   folder no longer lists it.
 //! * **Pinned and settled.** A query pins every uncertain file the IDE
 //!   does not hold and every moved file, plus — when none of those is a
 //!   file the server reported on — one it did, so the pin always gives
@@ -193,6 +219,8 @@
 pub mod enable;
 #[cfg(unix)]
 mod glob;
+#[cfg(unix)]
+mod inputs;
 #[cfg(unix)]
 mod legacy;
 #[cfg(unix)]
@@ -314,7 +342,9 @@ pub fn next_step(reason: &str) -> Option<&'static str> {
              analyzer answers or --no-queue is given)",
         ),
         ("analyzer input", RESTART),
-        ("may see different files", RESTART),
+        // A case-only rename: the restarted server lists the new spelling
+        // alone. A symbolic link stays what it is across a restart.
+        ("the file system folds onto another", RESTART),
         ("workspace folders changed", RESTART),
         ("reported an error", RESTART),
         ("server.error", RESTART),
@@ -556,7 +586,7 @@ fn waiting_since_in(
                 since: millis(now),
             };
             // Unrecorded, the wait is this run's alone: still bounded.
-            let _ = std::fs::write(&path, serde_json::to_vec(&wait).expect("serializes"));
+            let _ = crate::write_replacing(&path, &serde_json::to_vec(&wait).expect("serializes"));
             wait.since
         }
     };
@@ -648,6 +678,7 @@ pub fn status() -> Vec<String> {
                 let _ = std::fs::remove_file(&endpoint.socket);
             }
             let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("wait"));
             line["removed"] = true.into();
         }
         if endpoint.alive() && !endpoint.socket.as_os_str().is_empty() {
@@ -804,13 +835,27 @@ mod tests {
         let step = |reason: &str| next_step(reason).unwrap_or_default();
         assert!(step(FIRST_ANALYSIS).starts_with("wait"));
         #[cfg(unix)]
-        assert!(step(proxy::INPUTS_CHANGED).starts_with("restart"));
+        assert!(step(&proxy::inputs_changed(Path::new("/w/pubspec.yaml"))).starts_with("restart"));
+        #[cfg(unix)]
+        assert!(step(&proxy::inputs_changed(Path::new(""))).starts_with("restart"));
         assert!(step("the IDE's workspace folders changed").starts_with("restart"));
         assert!(step("the IDE opened 2 workspace folders").starts_with("open one folder"));
         assert!(step("/w/lib/a.dart has unsaved edits in the IDE").starts_with("save"));
         assert!(step("the IDE runs Dart 3.12.2 at /sdk").contains("IDE's SDK"));
         #[cfg(unix)]
-        assert!(step(proxy::PATHS_DIFFER).starts_with("restart"));
+        {
+            let link = format!(
+                "/w/lib/l is a symbolic link to /o, which holds /o/a.dart: {}",
+                proxy::PATHS_DIFFER
+            );
+            assert_eq!(next_step(&link), None, "a restart keeps the link");
+            let folded = format!(
+                "/w/lib/a.dart was renamed {}: {}",
+                proxy::FOLDED,
+                proxy::PATHS_DIFFER
+            );
+            assert!(step(&folded).starts_with("restart"));
+        }
         assert!(step("Dart 3.10.1 is not a verified LSP server").contains("3.11, 3.12 or 3.13"));
         assert!(step("Dart 3.10.1 is not a verified legacy server").contains("3.11, 3.12"));
         // The sidecar's lines are not the proxy's: a 3.11 workspace with

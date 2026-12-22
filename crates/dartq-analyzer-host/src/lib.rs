@@ -298,6 +298,25 @@ pub(crate) fn sdk_home(sdk_root: &Path) -> PathBuf {
     }
 }
 
+/// Replaces `path`'s content through a rename of a sibling written first:
+/// a reader sees the old content or the new, never a part.
+pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(
+        ".{name}.{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// The length-prefixed hash leg the key derivations share ([`Spec`]'s
 /// daemon and cache keys, and the answered-turn record key #4278).
 pub(crate) fn add(hasher: &mut blake3::Hasher, bytes: &[u8]) {

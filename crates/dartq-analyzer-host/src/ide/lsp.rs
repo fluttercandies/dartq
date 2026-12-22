@@ -302,6 +302,24 @@ impl Wire for Lsp {
         settle(session, pins)
     }
 
+    fn barrier(session: &Session<Self>) -> Result<(), String> {
+        let id = session.next_id();
+        {
+            let mut writer = session.writer.lock();
+            let stdin = writer
+                .as_mut()
+                .ok_or("the language server's stdin is closed")?;
+            let echo = json!({"jsonrpc": "2.0", "id": id, "method": "experimental/echo",
+                "params": {"dartq": id}});
+            write(stdin, echo.to_string().as_bytes())
+                .map_err(|error| format!("the language server took no echo: {error}"))?;
+        }
+        let mut state = session.wait(Instant::now() + SETTLE, |state| {
+            state.wire.echoes.contains_key(&id)
+        })?;
+        state.wire.echoes.remove(&id).expect("waited for").map(drop)
+    }
+
     fn offload_refusal(&self) -> Option<String> {
         if !self.configures {
             return Some("the IDE answers no workspace/configuration".into());
@@ -1930,8 +1948,11 @@ mod tests {
 
         let (mut ide, proxy) = vscode(&dart, &root);
 
-        let expected = oracle();
+        // Nothing learned yet: the first answer rebuilds its rows through
+        // the version's seed table alone.
+        let _ = std::fs::remove_file(super::super::rows::codes_path(&sdk.version.to_string()));
         let first = crate::ide::legacy::tests::first_answer(ask);
+        let expected = oracle();
         assert_eq!(first.expect("the first idle answers"), expected);
 
         // A disk edit the IDE never saw: pinned, settled, answered.

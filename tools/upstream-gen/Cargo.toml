@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "linter-meta-gen"
 path = "src/linter_meta_gen.rs"
 
+[[bin]]
+name = "lsp-codes-gen"
+path = "src/lsp_codes_gen.rs"
+
 [dependencies]
 # messages.yaml class-group cross-checks (analyzer-codes-gen) and the linter
 # metadata fold (linter-meta-gen); the .g.dart / rule-file scans are plain

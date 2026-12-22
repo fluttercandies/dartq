@@ -415,6 +415,38 @@ fn includes(map: &Mapping, file: &Path, config: Option<&Path>) -> Result<Vec<Pat
         .collect()
 }
 
+/// The include chain of the options file `options`: the file itself, then
+/// every file its includes name ([`includes`]), each with its map — `None`
+/// for a file that does not exist (the analyzer merges nothing from it
+/// until it appears). An unreadable or unparsable file, an unresolvable
+/// `package:` include or a chain deeper than [`INCLUDE_DEPTH`] is an
+/// error.
+pub(crate) fn include_chain(options: &Path) -> Result<Vec<(PathBuf, Option<Mapping>)>, String> {
+    let config = package_config(options);
+    let mut chain: Vec<(PathBuf, Option<Mapping>)> = Vec::new();
+    let mut pending = vec![(options.to_path_buf(), 0)];
+    while let Some((file, depth)) = pending.pop() {
+        if chain.iter().any(|(done, _)| *done == file) {
+            continue;
+        }
+        if depth > INCLUDE_DEPTH {
+            return Err(format!("{}: include chain too deep", file.display()));
+        }
+        let map = match std::fs::read_to_string(&file) {
+            Ok(text) => Some(parse(&text, &file)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", file.display())),
+        };
+        if let Some(map) = &map {
+            for include in includes(map, &file, config.as_deref())? {
+                pending.push((include, depth + 1));
+            }
+        }
+        chain.push((file, map));
+    }
+    Ok(chain)
+}
+
 /// The nearest `.dart_tool/package_config.json` above an options file.
 fn package_config(options: &Path) -> Option<PathBuf> {
     options

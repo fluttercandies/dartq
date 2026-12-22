@@ -168,6 +168,8 @@ fn parse_entry(block: &str, line: usize) -> Result<Entry, String> {
         rest
     } else if let Some(rest) = after_const.strip_prefix("DiagnosticCode") {
         rest
+    } else if let Some(rest) = after_const.strip_prefix("LinterLintWithoutArguments") {
+        rest
     } else {
         return Err(err("unrecognized declared type"));
     };
@@ -201,6 +203,12 @@ fn parse_entry(block: &str, line: usize) -> Result<Entry, String> {
                 .collect::<String>()
         })
         .filter(|s| !s.is_empty())
+        // The linter's codes carry no `type:`: `LintCodeWithExpectedTypes`
+        // passes `DiagnosticType.LINT` itself.
+        .or_else(|| {
+            (body.contains("LinterLintTemplate(") || body.contains("LinterLintWithoutArguments("))
+                .then(|| "LINT".to_owned())
+        })
         .ok_or_else(|| err("missing type field"))?;
     if severity_of(&dtype).is_none() {
         return Err(err(&format!("unknown DiagnosticType `{dtype}`")));

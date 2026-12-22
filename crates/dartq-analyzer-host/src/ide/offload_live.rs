@@ -423,9 +423,9 @@ fn sidecar_pid(root: &Path) -> u32 {
 fn the_cli_answers_like_dart_analyze(dart: &Path, sdk: &Sdk, root: &Path, lsp: bool) {
     let aims = [Aim::Dir(root.to_path_buf())];
     if lsp {
-        // The LSP rows rebuild through the code table the resident
-        // server learns.
-        let _ = super::legacy::tests::oracle(sdk, root, &aims);
+        // The LSP rows rebuild through the version's seed table: nothing
+        // learned.
+        let _ = std::fs::remove_file(super::rows::codes_path(&sdk.version.to_string()));
     }
     let expected = dart_analyze(dart, root);
     assert!(

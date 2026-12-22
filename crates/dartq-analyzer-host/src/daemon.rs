@@ -995,7 +995,7 @@ impl Host {
         if self.server.is_some()
             && let Ok(roots) = serde_json::to_vec(&self.roots())
         {
-            let _ = std::fs::write(&self.files.served, roots);
+            let _ = crate::write_replacing(&self.files.served, &roots);
         }
     }
 
