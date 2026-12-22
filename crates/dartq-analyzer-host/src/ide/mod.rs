@@ -150,9 +150,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::report::{Report, Row};
+use crate::Aim;
+#[cfg(unix)]
+use crate::covered;
+#[cfg(unix)]
+use crate::report::Report;
+use crate::report::Row;
+#[cfg(unix)]
 use crate::support::Sdk;
-use crate::{Aim, covered};
 
 /// The trampoline's source: `dartq ide enable` writes it to
 /// `~/.dartq/ide/trampoline.dart`, `enable --project` into a repository.
@@ -265,6 +270,7 @@ impl Endpoint {
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
+    #[cfg(unix)]
     fn alive(&self) -> bool {
         dartq_toolchain::proc::is(self.pid, self.started)
     }
