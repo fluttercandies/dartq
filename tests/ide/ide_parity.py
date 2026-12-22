@@ -95,7 +95,13 @@ def fail(message):
 
 FILES = {
     'pubspec.yaml': 'name: idefx\nenvironment:\n  sdk: ^3.8.0\n',
-    'analysis_options.yaml': 'linter:\n  rules:\n    - avoid_print\n    - prefer_final_locals\n',
+    'analysis_options.yaml': (
+        'analyzer:\n  exclude:\n    - "lib/gen/**"\n'
+        'linter:\n  rules:\n    - avoid_print\n    - prefer_final_locals\n'
+    ),
+    # Excluded from the folder's analysis, analyzed by `dart analyze` when
+    # aimed at: the IDE never saw it.
+    'lib/gen/made.dart': 'int made = "not an int";\n',
     'lib/b.dart': 'int bValue() => 1;\nclass B {}\n',
     'lib/a.dart': (
         "import 'dart:async';\n"
@@ -461,8 +467,8 @@ def normalized(stdout):
     return sorted(json.dumps(row, sort_keys=True) for row in data.get('diagnostics', []))
 
 
-def oracle():
-    run = subprocess.run([DART, 'analyze', '--format=json', '.'], cwd=PKG,
+def oracle(aim='.'):
+    run = subprocess.run([DART, 'analyze', '--format=json', aim], cwd=PKG,
                          capture_output=True, text=True, env=ENV, timeout=300)
     return run.returncode, normalized(run.stdout), run.stdout
 
@@ -480,8 +486,8 @@ def stop_daemons():
     fail('a resident daemon outlived pkill')
 
 
-def dartq(env):
-    run = subprocess.run([DARTQ, 'analyze', '--format=json', '--stats', '.'],
+def dartq(env, aim='.'):
+    run = subprocess.run([DARTQ, 'analyze', '--format=json', '--stats', aim],
                          cwd=PKG, capture_output=True, text=True, env=env, timeout=300)
     return run.returncode, normalized(run.stdout), run.stderr
 
@@ -574,6 +580,41 @@ def scenario(kind, entry):
 
     write('lib/crlf.dart', read('lib/crlf.dart').replace('"s"', '"t"; int w = "u"'))
     step(kind, '09 CRLF edit', True)
+
+    # Aims the IDE's folder-wide analysis leaves out (an excluded folder,
+    # a file in it): `dart analyze` analyzes them when aimed at, so the
+    # IDE refuses and the answer is still the oracle's.
+    for aim in ('lib/gen', 'lib/gen/made.dart'):
+        want_rc, want_rows, _ = oracle(aim)
+        stop_daemons()
+        rc, rows, stderr = dartq(ROUTE_ENV, aim)
+        stop_daemons()
+        # The file aim is analyzed by `dart analyze` (an explicit include);
+        # under the folder aim the `lib/gen/**` glob still excludes every
+        # file, so the oracle may well be empty there — the refusal is the
+        # safe side either way.
+        analyzed = bool(want_rows) or not aim.endswith('.dart')
+        if rc == want_rc and rows == want_rows and not used_ide(stderr) and analyzed:
+            print('ok   %-9s 09c excluded aim %s (refused)' % (kind, aim), flush=True)
+        else:
+            fail('%s 09c %s: rc %d/%d rows %d/%d ide %s\n  %s' % (
+                kind, aim, rc, want_rc, len(rows or []), len(want_rows or []),
+                used_ide(stderr), stderr.strip()[-600:]))
+
+    if MODES.get(kind) != 'fallback':
+        # A resident daemon of the worktree is up (an earlier run without
+        # the IDE started it): the IDE still answers, and the daemon idles
+        # out rather than serve a second copy of the analysis.
+        want_rc, want_rows, _ = oracle()
+        subprocess.run([DARTQ, 'analyze', '--format=json', '.'], cwd=PKG, capture_output=True,
+                       text=True, env=dict(ROUTE_ENV, DARTQ_IDE='0'), timeout=300)
+        rc, rows, stderr = dartq(ROUTE_ENV)
+        stop_daemons()
+        if rc == want_rc and rows == want_rows and used_ide(stderr):
+            print('ok   %-9s 09b live daemon, IDE preferred' % kind, flush=True)
+        else:
+            fail('%s 09b: with a live daemon the IDE was not preferred (rc %d/%d, ide %s)\n  %s' % (
+                kind, rc, want_rc, used_ide(stderr), stderr.strip()[-600:]))
 
     if MODES.get(kind) == 'fallback':
         shadow = None

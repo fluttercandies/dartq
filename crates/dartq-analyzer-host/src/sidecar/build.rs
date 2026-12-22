@@ -307,6 +307,10 @@ const UNOBSERVABLE: &[(&str, bool)] = &[
     ("Socket", true),
     ("DateTime.now", false),
     ("Random", false),
+    ("Directory.current", false),
+    ("stdin", false),
+    ("Isolate.spawnUri", false),
+    ("dart:ffi", false),
 ];
 /// The artifact file saying whether its host serves the result cache:
 /// `on`, or `off: <reason>`.
@@ -1106,6 +1110,26 @@ fn unobservable(plan: &Plan, config: &Path) -> Option<String> {
             },
         }
     }
+    // Every other package the plugins pull in runs inside their rules
+    // too — but the analyzer's own: what `analysis_server_plugin`
+    // depends on is the analysis itself, pinned by the lock and keyed by
+    // the host, whose inputs the analyzer's own caches already assume
+    // deterministic.
+    match helper_packages(config) {
+        Ok(helpers) => {
+            for name in helpers {
+                if plan.plugins.iter().any(|plugin| plugin.name == name) {
+                    continue;
+                }
+                match super::package_root(config, &name) {
+                    Some((root, _)) if !packages.contains(&root) => packages.push(root),
+                    Some(_) => {}
+                    None => return Some(format!("{name} has no resolved root")),
+                }
+            }
+        }
+        Err(reason) => return Some(reason),
+    }
     for package in packages {
         let mut files = Vec::new();
         list_files(&package.join("lib"), &mut files);
@@ -1124,6 +1148,55 @@ fn unobservable(plan: &Plan, config: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// The resolved packages outside `analysis_server_plugin`'s own
+/// dependency closure and the entrypoint, from pub's package graph beside
+/// `config` (`.dart_tool/package_graph.json`). No graph: no way to tell,
+/// so the cache stays off.
+fn helper_packages(config: &Path) -> Result<Vec<String>, String> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct Graph {
+        roots: Vec<String>,
+        packages: Vec<Node>,
+    }
+    #[derive(Deserialize)]
+    struct Node {
+        name: String,
+        #[serde(default)]
+        dependencies: Vec<String>,
+    }
+    let path = config.with_file_name("package_graph.json");
+    let graph: Graph = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| format!("no readable package graph at {}", path.display()))?;
+    let edges: rustc_hash::FxHashMap<&str, &[String]> = graph
+        .packages
+        .iter()
+        .map(|node| (node.name.as_str(), node.dependencies.as_slice()))
+        .collect();
+    let mut analyzer = rustc_hash::FxHashSet::default();
+    let mut pending = vec!["analysis_server_plugin"];
+    while let Some(name) = pending.pop() {
+        if analyzer.insert(name) {
+            pending.extend(
+                edges
+                    .get(name)
+                    .into_iter()
+                    .flat_map(|deps| deps.iter().map(String::as_str)),
+            );
+        }
+    }
+    Ok(graph
+        .packages
+        .iter()
+        .map(|node| node.name.as_str())
+        .filter(|name| !analyzer.contains(name) && !graph.roots.iter().any(|root| root == name))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Whether `text` names `word` as an identifier (or, with `suffix`, as
@@ -1726,11 +1799,48 @@ mod tests {
             source: Source::Path(lints.clone()),
         }]);
         let config = dir.path().join("package_config.json");
+        assert!(
+            unobservable(&plan, &config).is_some_and(|reason| reason.contains("package graph")),
+            "no graph, no verdict"
+        );
+        // The analyzer's own dependency (`util`) may read the clock; a
+        // helper only the plugin pulls in (`helper`) may not.
+        let package = |name: &str, text: &str| {
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(root.join("lib")).expect("mkdir");
+            std::fs::write(root.join("lib/x.dart"), text).expect("write");
+            root
+        };
+        let util = package("util", "var t = DateTime.now();\n");
+        let helper = package("helper", "var n = 1;\n");
+        std::fs::write(
+            &config,
+            serde_json::json!({"packages": [
+                {"name": "util", "rootUri": format!("file://{}", util.display())},
+                {"name": "helper", "rootUri": format!("file://{}", helper.display())},
+            ]})
+            .to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("package_graph.json"),
+            r#"{"roots": ["plugin_entrypoint"], "packages": [
+                {"name": "plugin_entrypoint", "dependencies": ["analysis_server_plugin", "lints"]},
+                {"name": "analysis_server_plugin", "dependencies": ["util"]},
+                {"name": "util", "dependencies": []},
+                {"name": "lints", "dependencies": ["helper"]},
+                {"name": "helper", "dependencies": []}]}"#,
+        )
+        .expect("write");
         assert_eq!(
             unobservable(&plan, &config),
             None,
-            "file reads are recorded"
+            "file reads are recorded; the analyzer's own packages are not the plugin's"
         );
+        std::fs::write(helper.join("lib/x.dart"), "var r = Random();\n").expect("write");
+        let reason = unobservable(&plan, &config).expect("a helper's randomness");
+        assert!(reason.ends_with("x.dart uses Random"), "{reason}");
+        std::fs::write(helper.join("lib/x.dart"), "var n = 1;\n").expect("write");
         std::fs::write(
             lints.join("lib/src/clock.dart"),
             "var t = DateTime.now();\n",

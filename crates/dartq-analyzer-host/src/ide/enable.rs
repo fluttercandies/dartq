@@ -828,7 +828,7 @@ fn now_millis() -> u128 {
 /// is a whole settings file (tokens included, for some users), so the
 /// directory is the user's alone (0700) and each copy 0600.
 fn back_up(paths: &Paths, target: &Target, bytes: &[u8]) -> Result<PathBuf, String> {
-    private_dir(&paths.backups).map_err(|error| io_error(&paths.backups, &error))?;
+    super::private_dir(&paths.backups).map_err(|error| io_error(&paths.backups, &error))?;
     let name: String = target
         .name
         .chars()
@@ -869,24 +869,6 @@ fn back_up(paths: &Paths, target: &Target, bytes: &[u8]) -> Result<PathBuf, Stri
         }
     }
     unreachable!("the suffix range is unbounded")
-}
-
-/// Creates `dir` (and its parents), the user's alone where the platform
-/// has modes.
-fn private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
 }
 
 /// Writes one planned change: the backup and its record first, then the

@@ -212,6 +212,29 @@ pub(crate) fn root() -> PathBuf {
         .join("ide")
 }
 
+/// Creates `dir` (and its parents), the user's alone where the platform
+/// has modes.
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// A session's refusal while its first analysis runs. A query refused
+/// for this alone is worth waiting out ([`crate::client`]); joined with
+/// any other reason it is not.
+pub(crate) const FIRST_ANALYSIS: &str = "the IDE has not finished its first analysis";
+
 /// The 16-hex-digit key of a canonical workspace folder.
 fn key(folder: &Path) -> String {
     hex::encode(&blake3::hash(folder.as_os_str().as_encoded_bytes()).as_bytes()[..8])
@@ -449,6 +472,16 @@ pub fn status() -> Vec<String> {
         });
         if let Some(fault) = &endpoint.fault {
             line["fault"] = fault.as_str().into();
+        }
+        // A proxy killed outright leaves its endpoint behind: reported
+        // once, then removed (a pid without a start time cannot be told
+        // dead, and stays).
+        if endpoint.started != 0 && !endpoint.alive() {
+            if !endpoint.socket.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&endpoint.socket);
+            }
+            let _ = std::fs::remove_file(&path);
+            line["removed"] = true.into();
         }
         if endpoint.alive() && !endpoint.socket.as_os_str().is_empty() {
             let asked = call(

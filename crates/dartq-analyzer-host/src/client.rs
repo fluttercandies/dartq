@@ -213,8 +213,11 @@ pub fn analyze(request: &Request) -> Outcome {
                 }
             })
             .collect();
-        let outcome = resident(request, &spec, sdk, &aims);
-        if crate::ide::mode_for(&spec.roots) == crate::ide::Mode::Shadow {
+        // One read of the switch per run (the environment and up to two
+        // `dartq.yaml` files).
+        let ide = crate::ide::mode_for(&spec.roots);
+        let outcome = resident(request, &spec, sdk, &aims, ide);
+        if ide == crate::ide::Mode::Shadow {
             eprintln!(
                 "dartq: ide-shadow: {}",
                 shadow(request, &spec, &aims, &outcome)
@@ -232,12 +235,19 @@ pub fn analyze(request: &Request) -> Outcome {
     }
 }
 
-/// The resident path proper: the cold probe, the live daemon, the IDE
-/// (when the IDE face is on, only when no daemon of this worktree is up — a live
-/// one answers faster), then the daemon started — and the per-run arms
-/// past it.
+/// The resident path proper: the cold probe (no daemon up: an answer
+/// with no server at all), the IDE (when the IDE face is on — ahead of a
+/// live daemon, whose server then idles out instead of holding a second
+/// copy of the analysis the IDE already has), the live daemon, then the
+/// daemon started — and the per-run arms past it.
 #[cfg(unix)]
-fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Outcome {
+fn resident(
+    request: &Request,
+    spec: &Spec,
+    sdk: Sdk,
+    aims: &[crate::Aim],
+    ide: crate::ide::Mode,
+) -> Outcome {
     let face = request.face.clone();
     let metrics = request.metrics;
     let no_queue = request.no_queue;
@@ -245,6 +255,9 @@ fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Ou
         let mut own = spec.clone();
         own.pool = false;
         if up(&own.dir()) {
+            if let Some(outcome) = from_ide(request, spec, &sdk, aims, ide) {
+                return outcome;
+            }
             // A worktree the pool refused runs its own daemon, and
             // keeps it while it lives: re-asking the pool would queue
             // every request behind the pool's own work just to be
@@ -255,7 +268,7 @@ fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Ou
             // No daemon of either kind: the pooled daemon a join would
             // found would answer from its cold probe — answered here.
             Ok(answered)
-        } else if let Some(outcome) = from_ide(request, spec, &sdk, aims) {
+        } else if let Some(outcome) = from_ide(request, spec, &sdk, aims, ide) {
             return outcome;
         } else if no_queue && gate_waiting(&spec.dir()) {
             // As in `ask`: the run drives its own server rather than
@@ -293,7 +306,7 @@ fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Ou
         }
     } else if let Some(answered) = cold(spec, aims, face.as_ref(), request.renderer) {
         Ok(answered)
-    } else if let Some(outcome) = from_ide(request, spec, &sdk, aims) {
+    } else if let Some(outcome) = from_ide(request, spec, &sdk, aims, ide) {
         return outcome;
     } else {
         ask_gated(spec, aims, face.as_ref(), metrics, no_queue)
@@ -336,11 +349,29 @@ fn resident(request: &Request, spec: &Spec, sdk: Sdk, aims: &[crate::Aim]) -> Ou
 /// the IDE session proves it ([`crate::ide`]); `None` sends the run on
 /// its way, with the IDE's refusal on stderr under `--stats`.
 #[cfg(unix)]
-fn from_ide(request: &Request, spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Option<Outcome> {
-    if crate::ide::mode_for(&spec.roots) != crate::ide::Mode::On || up(&spec.dir()) {
+fn from_ide(
+    request: &Request,
+    spec: &Spec,
+    sdk: &Sdk,
+    aims: &[crate::Aim],
+    ide: crate::ide::Mode,
+) -> Option<Outcome> {
+    if ide != crate::ide::Mode::On {
         return None;
     }
-    match ide_report(spec, sdk, aims) {
+    // `--no-queue` waits for nothing, the IDE's first analysis included.
+    let answered = if request.no_queue {
+        ide_report(spec, sdk, aims)
+    } else {
+        settled_ide(
+            || ide_report(spec, sdk, aims),
+            |reason| {
+                eprintln!("dartq analyze: waiting for the IDE ({reason})");
+            },
+            std::thread::sleep,
+        )
+    };
+    match answered {
         Ok((report, plugins)) => Some(Outcome::Report {
             report,
             sdk: sdk.clone(),
@@ -355,6 +386,50 @@ fn from_ide(request: &Request, spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> O
             None
         }
     }
+}
+
+/// How long a run waits for an IDE session still in its first analysis:
+/// past a large workspace's warm open (about a minute), short of a cold
+/// one, whose run then starts its own server as before.
+#[cfg(unix)]
+const FIRST_ANALYSIS_WAIT: Duration = Duration::from_secs(150);
+/// How often the waiting run asks again.
+#[cfg(unix)]
+const FIRST_ANALYSIS_POLL: Duration = Duration::from_millis(500);
+
+/// The IDE's answer, waiting out a session that has not finished its
+/// first analysis: an IDE that just opened the workspace answers within
+/// the minute, where a run that starts its own server instead analyzes
+/// the same workspace a second time beside it, doubling the memory and
+/// the CPU while both run. `wait` sees the reason once, when the wait
+/// begins. Any other refusal returns at once.
+#[cfg(unix)]
+fn settled_ide<T>(
+    mut ask: impl FnMut() -> Result<T, String>,
+    wait: impl FnOnce(&str),
+    mut sleep: impl FnMut(Duration),
+) -> Result<T, String> {
+    let mut answer = ask();
+    let pending = |answer: &Result<T, String>| {
+        answer
+            .as_ref()
+            .is_err_and(|reason| reason == crate::ide::FIRST_ANALYSIS)
+    };
+    if !pending(&answer) {
+        return answer;
+    }
+    if let Err(reason) = &answer {
+        wait(reason);
+    }
+    let polls = FIRST_ANALYSIS_WAIT.as_millis() / FIRST_ANALYSIS_POLL.as_millis();
+    for _ in 0..polls {
+        sleep(FIRST_ANALYSIS_POLL);
+        answer = ask();
+        if !pending(&answer) {
+            break;
+        }
+    }
+    answer
 }
 
 /// The IDE's report over the run's one workspace root, with whether its
@@ -1049,9 +1124,11 @@ mod tests {
     use std::io::Cursor;
     use std::path::PathBuf;
 
+    use std::time::Duration;
+
     use super::{
-        MAX_FACE_BYTES, ask_line, compare, direct_lease_request, fallback_line, gate_waiting,
-        read_face, up,
+        FIRST_ANALYSIS_WAIT, MAX_FACE_BYTES, ask_line, compare, direct_lease_request,
+        fallback_line, gate_waiting, read_face, settled_ide, up,
     };
     use crate::Files;
     use crate::Spec;
@@ -1060,6 +1137,47 @@ mod tests {
     /// up — a live pid in its state and its socket file present. An
     /// idled-out daemon (no socket, no state) or a dead pid sends the next
     /// run back to the pool, whose refusal starts the daemon again.
+    /// A session still in its first analysis is waited out (the reason
+    /// said once); its answer, or any other refusal, returns as it comes,
+    /// and a session that never settles gives up past the bound.
+    #[test]
+    fn the_ide_is_waited_out_only_through_its_first_analysis() {
+        let pending = || Err::<u8, _>("the IDE has not finished its first analysis".to_owned());
+        let mut said = Vec::new();
+        let mut asks = 0;
+        let answer = settled_ide(
+            || {
+                asks += 1;
+                if asks < 4 { pending() } else { Ok(7) }
+            },
+            |reason| said.push(reason.to_owned()),
+            |_| {},
+        );
+        assert_eq!(answer, Ok(7));
+        assert_eq!(asks, 4);
+        assert_eq!(said.len(), 1, "the wait is said once");
+
+        let mut asks = 0;
+        let refused = settled_ide(
+            || {
+                asks += 1;
+                Err::<u8, _>("has unsaved edits in the IDE".to_owned())
+            },
+            |_| panic!("no wait for another refusal"),
+            |_| panic!("no sleep for another refusal"),
+        );
+        assert!(refused.is_err());
+        assert_eq!(asks, 1);
+
+        let mut slept = Duration::ZERO;
+        let stuck = settled_ide(pending, |_| {}, |pause| slept += pause);
+        assert!(stuck.is_err());
+        assert_eq!(
+            slept, FIRST_ANALYSIS_WAIT,
+            "the bound, then the run's own server"
+        );
+    }
+
     #[test]
     fn a_worktrees_own_daemon_is_up_only_while_it_lives() {
         let dir = tempfile::tempdir().expect("daemon dir");

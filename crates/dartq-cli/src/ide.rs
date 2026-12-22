@@ -96,6 +96,25 @@ enum IdeFace {
 /// <the IDE's arguments>` on the trampoline's own stdio.
 const CONTRACT: u32 = 1;
 
+/// Runs the trampoline's probe once: the first start of a freshly
+/// installed binary can take seconds (macOS scans it), past the 3 s the
+/// trampoline gives its probe — the IDE would then start the stock
+/// server without a word. The outcome is the trampoline's to judge.
+fn warm(dartq: &Path) {
+    let _ = std::process::Command::new(dartq)
+        .args([
+            "ide",
+            "proxy",
+            "--check",
+            "--contract",
+            &CONTRACT.to_string(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub(crate) fn run(args: &IdeArgs) -> u8 {
     match &args.cmd {
         IdeFace::Enable {
@@ -121,14 +140,18 @@ pub(crate) fn run(args: &IdeArgs) -> u8 {
             let validate = |text: &str| {
                 dartq_commands::config::validate(text).map_err(|error| error.to_string())
             };
-            enable::enable(
+            let report = enable::enable(
                 &Machine::current(home, os),
                 &dartq,
                 *force,
                 *dry_run,
                 &validate,
             )
-            .map_err(|error| refuse("enable", &error))
+            .map_err(|error| refuse("enable", &error))?;
+            if !*dry_run {
+                warm(&dartq);
+            }
+            Ok(report)
         }),
         IdeFace::Disable {
             project: Some(dir),

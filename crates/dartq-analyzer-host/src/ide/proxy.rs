@@ -299,7 +299,7 @@ impl<W: Wire> State<W> {
             Some(true) => {}
         }
         if self.first_idle.is_none() {
-            reasons.push("the IDE has not finished its first analysis".into());
+            reasons.push(super::FIRST_ANALYSIS.into());
         }
         if let Some(fault) = &self.offload_fault {
             reasons.push(format!("the plugin sidecar stopped: {fault}"));
@@ -1202,6 +1202,55 @@ fn options_globs(root: &Path, dir: &Path) -> Option<(PathBuf, Vec<super::glob::G
     Some((base, globs))
 }
 
+/// Why the IDE, which includes only `folder`, may leave `aim` unanalyzed
+/// where `dart analyze <aim>` analyzes it: `dart analyze` includes its aim
+/// explicitly, and an included path is analyzed whatever the exclude
+/// globs say about the path itself (`ContextRootImpl.isAnalyzed`: an
+/// explicitly included file is analyzed; `_isExcluded` skips a glob that
+/// matches an included folder), where the IDE's context leaves out every
+/// folder on the way that a glob or a leading dot excludes
+/// (`ContextLocator._createContextRootsIn`, `ContextRootImpl._isExcluded`).
+/// Below the aim both sides apply the same globs, so the aim and the
+/// folders between it and `folder` are all that differ.
+fn left_out(folder: &Path, aim: &Aim) -> Option<String> {
+    let path = match aim {
+        Aim::Dir(path) | Aim::File(path) => path,
+    };
+    let rest = path.strip_prefix(folder).ok()?;
+    if rest
+        .components()
+        .any(|part| part.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
+    {
+        return Some(format!(
+            "{} lies under a dot-named folder the IDE does not analyze",
+            path.display()
+        ));
+    }
+    path.ancestors()
+        .take_while(|step| *step != folder)
+        .find(|step| {
+            let globs = step
+                .parent()
+                .and_then(|parent| options_globs(folder, parent));
+            excluded_by(globs.as_ref(), step)
+        })
+        .map(|step| {
+            format!(
+                "{} is excluded by analyzer.exclude, which `dart analyze {}` overrides",
+                step.display(),
+                path.display()
+            )
+        })
+}
+
+/// Whether one of `globs` (relative to their options file's folder)
+/// matches `path`.
+fn excluded_by(globs: Option<&(PathBuf, Vec<super::glob::Glob>)>, path: &Path) -> bool {
+    globs.is_some_and(|(base, globs)| {
+        relative(base, path).is_some_and(|rel| globs.iter().any(|glob| glob.matches(&rel)))
+    })
+}
+
 /// `Folder.relativeIfContains`: `path` strictly inside `base`, spelled
 /// relative to it with `/`.
 fn relative(base: &Path, path: &Path) -> Option<String> {
@@ -1227,11 +1276,7 @@ fn holds_analyzed(path: &Path, globs: Option<&(PathBuf, Vec<super::glob::Glob>)>
             .iter()
             .any(|known| name == *known)
     }
-    let excluded = |path: &Path| {
-        globs.is_some_and(|(base, globs)| {
-            relative(base, path).is_some_and(|rel| globs.iter().any(|glob| glob.matches(&rel)))
-        })
-    };
+    let excluded = |path: &Path| excluded_by(globs, path);
     // A folder above `path` the globs match excludes all of it.
     if path.ancestors().skip(1).any(&excluded) {
         return false;
@@ -1283,17 +1328,9 @@ fn holds_analyzed(path: &Path, globs: Option<&(PathBuf, Vec<super::glob::Glob>)>
 /// with whether its options are plugin-free.
 fn register<W: Wire>(session: &Arc<Session<W>>, folders: &[(PathBuf, bool)], sdk: &Sdk) {
     let dir = super::root();
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        if std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .is_err()
-        {
-            session.refuse("cannot create the IDE endpoint directory");
-            return;
-        }
+    if super::private_dir(&dir).is_err() {
+        session.refuse("cannot create the IDE endpoint directory");
+        return;
     }
     linked_endpoints(session, folders, sdk);
     let ours: Vec<&(PathBuf, bool)> = folders
@@ -1469,8 +1506,16 @@ fn unregister<W: Wire>(session: &Session<W>) {
 }
 
 fn serve<W: Wire>(session: &Arc<Session<W>>, stream: UnixStream) {
+    // One request line, read within bounds: a client that stalls or
+    // streams without a newline holds no thread for long.
+    const REQUEST_LIMIT: u64 = 1 << 20;
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
     let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
+    if stream.set_read_timeout(Some(REQUEST_TIMEOUT)).is_err()
+        || BufReader::new(Read::take(&stream, REQUEST_LIMIT))
+            .read_line(&mut line)
+            .is_err()
+    {
         return;
     }
     let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
@@ -1605,6 +1650,9 @@ fn answer<W: Wire>(
         Aim::Dir(path) | Aim::File(path) => !path.starts_with(&query.folder),
     }) {
         return Err("an aim lies outside the workspace folder".into());
+    }
+    if let Some(reason) = aims.iter().find_map(|aim| left_out(&query.folder, aim)) {
+        return Err(reason);
     }
     let _serial = session.queries.lock();
     let refused = session.state.lock().refusals_for(&query.folder);
@@ -1861,6 +1909,59 @@ pub(super) mod tests {
             r#"{"method":"textDocument/didOpenX"}"#,
         ] {
             assert!(!wanted(body.as_bytes(), &names), "{body}");
+        }
+    }
+
+    /// `dart analyze <aim>` analyzes an aim the IDE's folder-wide context
+    /// leaves out — one an exclude glob matches, or on a dot-named path —
+    /// so such an aim refuses; aims the context reaches do not.
+    #[test]
+    fn aims_the_ides_context_leaves_out_refuse() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let folder = std::fs::canonicalize(tmp.path()).expect("real");
+        let write = |path: &str, text: &str| {
+            let path = folder.join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "analysis_options.yaml",
+            "analyzer:\n  exclude:\n    - \"**/*.g.dart\"\n    - example/**\n    - packages/legacy\n",
+        );
+        write("lib/a.dart", "");
+        write("lib/a.g.dart", "");
+        write("example/lib/main.dart", "");
+        write("example/analysis_options.yaml", "");
+        write("packages/legacy/lib/l.dart", "");
+        write("packages/ok/lib/o.dart", "");
+        write(
+            "packages/ok/analysis_options.yaml",
+            "analyzer:\n  exclude:\n    - gen/**\n",
+        );
+        write("packages/ok/gen/g.dart", "");
+        write(".github/x.dart", "");
+        let dir = |path: &str| Aim::Dir(folder.join(path));
+        let file = |path: &str| Aim::File(folder.join(path));
+        for reached in [
+            Aim::Dir(folder.clone()),
+            dir("lib"),
+            file("lib/a.dart"),
+            dir("packages/ok"),
+            file("packages/ok/lib/o.dart"),
+        ] {
+            assert_eq!(left_out(&folder, &reached), None, "{reached:?}");
+        }
+        for out in [
+            file("lib/a.g.dart"),
+            dir("example"),
+            dir("example/lib"),
+            dir("packages/legacy"),
+            file("packages/legacy/lib/l.dart"),
+            dir("packages/ok/gen"),
+            file(".github/x.dart"),
+            dir(".github"),
+        ] {
+            assert!(left_out(&folder, &out).is_some(), "{out:?}");
         }
     }
 

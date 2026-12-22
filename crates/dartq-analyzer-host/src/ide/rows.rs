@@ -52,6 +52,18 @@ pub struct CodeFacts {
     pub problem_newline_seen: bool,
 }
 
+/// Codes more than one diagnostic type reports under one name: a table
+/// that saw only one of them would rebuild the other with the wrong
+/// `type`, so these never rebuild. Read off every `diagnostic.g.dart` of
+/// analyzer 10.1.0 through 14.8.0 (two `name:`s with two
+/// `DiagnosticType`s each), plus the analyzer code a lint rule shares its
+/// name with (`unnecessary_final`, LINT beside the analyzer's own).
+const SHARED_NAMES: &[&str] = &[
+    "multiple_combinators",
+    "record_literal_one_positional_no_trailing_comma",
+    "unnecessary_final",
+];
+
 /// `code → facts`, one table per SDK version.
 pub type Codes = BTreeMap<String, CodeFacts>;
 
@@ -185,7 +197,7 @@ impl Learner {
 fn store(version: &str, codes: &Codes) -> std::io::Result<()> {
     let path = codes_path(version);
     let dir = path.parent().expect("a file has a parent");
-    std::fs::create_dir_all(dir)?;
+    super::private_dir(dir)?;
     let lock = std::fs::File::create(dir.join(format!("{version}.lock")))?;
     lock.lock()?;
     let mut merged = load(version);
@@ -248,6 +260,9 @@ pub(crate) fn rebuild(
         Some(3) => "INFO",
         _ => return Err(format!("{code}: no error/warning/info severity")),
     };
+    if SHARED_NAMES.contains(&code) {
+        return Err(format!("{code}: a name several diagnostic types share"));
+    }
     let facts = codes
         .get(code)
         .ok_or_else(|| format!("{code}: never seen from the resident server"))?;
@@ -455,6 +470,17 @@ mod tests {
             "no correction seen"
         );
         assert!(try_rebuild(&base(), &Codes::new()).is_err(), "unknown code");
+        for shared in SHARED_NAMES {
+            let mut named = base();
+            named["code"] = json!(shared);
+            let mut seen = facts(&["SYNTACTIC_ERROR"], true, false);
+            let facts = seen.remove("c").expect("facts");
+            let codes = Codes::from([((*shared).to_owned(), facts)]);
+            assert!(
+                try_rebuild(&named, &codes).is_err(),
+                "{shared}: a shared name"
+            );
+        }
         assert!(
             try_rebuild(&base(), &facts(&["HINT", "LINT"], true, false)).is_err(),
             "two types"
