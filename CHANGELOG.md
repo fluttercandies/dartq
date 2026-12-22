@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.37] - 2026-12-22
+
 ### Added
 
 - `dartq ide enable | disable | status`: `dartq analyze` can answer from the
@@ -21,6 +23,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IDE's server starts through a trampoline that `execv`s into the proxy (or
   the stock server when no dartq passes its probe), so no extra Dart VM
   stays resident.
+- With the IDE route on, `dartq analyze` asks the IDE right after the
+  daemon-less probe and ahead of a live resident daemon, which then idles
+  out instead of holding a second copy of the analysis; a run that finds
+  the IDE still in its first analysis waits for it (up to 150 s, not under
+  `--no-queue`) instead of analyzing the workspace a second time beside
+  it. Aims the IDE's folder-wide analysis leaves out (`analyzer.exclude`,
+  dot-named folders) take the usual route. Known limit: once a Dart file
+  appears or vanishes, the IDE session answers no more until the IDE
+  restarts its analysis server — the server picks such changes up through
+  its own watcher, with no barrier to wait on.
 
 ### Changed
 
