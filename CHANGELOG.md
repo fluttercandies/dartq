@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.38] - 2026-12-22
+
+### Fixed
+
+- The Windows build: the IDE route's endpoint liveness check is unix-only
+  like the rest of the route. 0.1.37 was tagged but never released; its
+  changes ship here.
+
 ## [0.1.37] - 2026-12-22
 
 ### Added
