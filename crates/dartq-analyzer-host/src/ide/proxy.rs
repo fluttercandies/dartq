@@ -218,6 +218,13 @@ pub(super) struct State<W> {
     /// them in: pinned like the uncertain ones, and added to their
     /// context by the pin.
     moved: BTreeSet<PathBuf>,
+    /// Dart files deleted and created again since the server last took
+    /// them in: the server's watcher may still apply the deletion
+    /// ([`super`]'s "Moved files"), so their pin waits it out.
+    recreated: BTreeSet<PathBuf>,
+    /// Moved files last pinned absent: one that appears again was
+    /// recreated.
+    gone: BTreeSet<PathBuf>,
     /// A non-Dart analyzer input appeared, vanished or changed: the
     /// server rebuilds its contexts off its own watcher, with no barrier
     /// to wait on — sticky.
@@ -260,6 +267,8 @@ impl<W: Default> Default for State<W> {
             unsettled: None,
             uncertain: BTreeSet::new(),
             moved: BTreeSet::new(),
+            recreated: BTreeSet::new(),
+            gone: BTreeSet::new(),
             inputs_changed: false,
             registered: BTreeMap::new(),
             linked: Vec::new(),
@@ -299,6 +308,18 @@ impl<W: Wire> State<W> {
         if diff.inputs {
             self.inputs_changed = true;
         }
+        for path in &diff.moved {
+            if self.gone.remove(path) {
+                self.recreated.insert(path.clone());
+            }
+        }
+        self.recreated.extend(diff.recreated);
+        // Elsewhere a file created again may take the inode its deletion
+        // freed (ext4 reuses them at once), so any change may be one; APFS
+        // hands out inode numbers in increasing order.
+        if !cfg!(target_os = "macos") {
+            self.recreated.extend(diff.changed.iter().cloned());
+        }
         self.uncertain.extend(diff.changed);
         self.moved.extend(diff.moved);
     }
@@ -333,6 +354,12 @@ impl<W: Wire> State<W> {
         reasons
     }
 }
+
+/// The refusal a break of path identity sticks the session to
+/// ([`super`]'s "Moved files").
+pub(super) const PATHS_DIFFER: &str = "a Dart file is reached through a symbolic link, or appeared, \
+     vanished or was renamed under a spelling the file system folds onto another (a case-only \
+     rename): the IDE's analysis server and dart analyze may see different files";
 
 /// The refusal a non-Dart input's change sticks the session to.
 pub(super) const INPUTS_CHANGED: &str = "a non-Dart analyzer input (a YAML file, package_config.json, AndroidManifest.xml) \
@@ -753,6 +780,9 @@ fn baseline<W: Wire>(
     if candidate || free.iter().any(|(_, free)| *free) {
         let mut freshness = Freshness::new(&roots, None, &crate::sdk_home(&sdk.root));
         let diff = freshness.check(&roots);
+        if !same_paths(&freshness, &diff.moved) {
+            session.refuse(PATHS_DIFFER);
+        }
         if candidate {
             match offload_for::<W>(session, &roots[0], &freshness, excluded, &sdk) {
                 Ok(Some(inject)) => {
@@ -1678,7 +1708,17 @@ fn answer<W: Wire>(
     if !refused.is_empty() && refused != [super::FIRST_ANALYSIS] {
         return Err(refused.join("; "));
     }
-    let _serial = session.queries.lock();
+    // The first analysis is asked about again and again by a waiting
+    // client: a query that would queue behind another's settle answers it
+    // at once instead.
+    let _serial = if refused == [super::FIRST_ANALYSIS] {
+        session
+            .queries
+            .try_lock()
+            .ok_or_else(|| super::FIRST_ANALYSIS.to_owned())?
+    } else {
+        session.queries.lock()
+    };
     let refused = session.state.lock().refusals_for(&query.folder);
     if refused == [super::FIRST_ANALYSIS] {
         // The client waits out the first analysis alone: a refusal the
@@ -1694,6 +1734,11 @@ fn answer<W: Wire>(
     }
     for _ in 0..ATTEMPTS {
         check(session)?;
+        let pause = recreation_pause(&session.state.lock());
+        if let Some(pause) = pause {
+            std::thread::sleep(pause);
+            check(session)?;
+        }
         let (edits, docs, uncertain, moved, reported) = {
             let state = session.state.lock();
             let reported: HashSet<PathBuf> = state.wire.reported().into_iter().collect();
@@ -1744,7 +1789,12 @@ fn answer<W: Wire>(
             let mut state = session.state.lock();
             for pin in &pins {
                 state.uncertain.remove(&pin.path);
-                state.moved.remove(&pin.path);
+                state.recreated.remove(&pin.path);
+                if state.moved.remove(&pin.path) && pin.text.is_none() {
+                    state.gone.insert(pin.path.clone());
+                } else {
+                    state.gone.remove(&pin.path);
+                }
             }
         }
         // The plugin sidecar takes appearances and vanishings as watch
@@ -1821,21 +1871,119 @@ fn plugin_rows<W: Wire>(
 /// The watcher's news into the uncertain set and the sidecar; whether
 /// anything moved.
 fn check<W: Wire>(session: &Arc<Session<W>>) -> Result<bool, String> {
-    let diff = {
+    let (diff, same) = {
         let mut fresh = session.fresh.lock();
         let (freshness, roots) = fresh.as_mut().ok_or("the freshness baseline is missing")?;
-        freshness.check(roots)
+        let diff = freshness.check(roots);
+        let same = same_paths(freshness, &diff.moved);
+        (diff, same)
     };
     let moved = !diff.is_empty();
     if moved {
         sync(session, &diff);
     }
     let mut state = session.state.lock();
+    let folds = folds_together(diff.moved.iter().chain(&state.moved));
     state.accumulate(diff);
+    if !same || folds {
+        state.refuse(PATHS_DIFFER);
+        return Err(PATHS_DIFFER.into());
+    }
     if state.inputs_changed {
         return Err(INPUTS_CHANGED.into());
     }
     Ok(moved)
+}
+
+/// How long a deletion the server's watcher may not have applied yet
+/// can trail the file's recreation: the watcher's batches reach the
+/// server within its file-event latency (FSEvents coalesces over a
+/// fraction of a second, inotify not at all), well inside this.
+const RECREATE_GRACE: Duration = Duration::from_secs(1);
+
+/// How long to wait before pinning a recreated file the IDE does not
+/// hold: until [`RECREATE_GRACE`] past its last status change (ctime) —
+/// its creation, or a later write — so the watcher's late `REMOVE` and
+/// the `ADD` after it are queued at the server ahead of the pin
+/// ([`super`]'s "Moved files"). `None` when nothing waits.
+fn recreation_pause<W: Wire>(state: &State<W>) -> Option<Duration> {
+    use std::os::unix::fs::MetadataExt as _;
+    let now = SystemTime::now();
+    state
+        .recreated
+        .iter()
+        .filter(|path| !state.open(path))
+        .filter_map(|path| {
+            let meta = std::fs::metadata(path).ok()?;
+            let changed = SystemTime::UNIX_EPOCH
+                + Duration::new(
+                    u64::try_from(meta.ctime()).ok()?,
+                    u32::try_from(meta.ctime_nsec()).ok()?,
+                );
+            (changed + RECREATE_GRACE).duration_since(now).ok()
+        })
+        .max()
+        .map(|pause| pause.min(RECREATE_GRACE))
+}
+
+/// Whether the walk's paths are provably the server's around the Dart
+/// files that appeared or vanished (`moved`) — [`super`]'s "Moved files"
+/// premise. Not when the walk followed a symbolic link to a directory
+/// (it spells the files under the link's target, the server under the
+/// link), when a moved file is a link or reached through one, or when a
+/// name the walk holds in a moved file's folder resolves though the
+/// folder does not list it: a case-only rename on a case-insensitive
+/// file system, whose old spelling still opens the file.
+fn same_paths(freshness: &Freshness, moved: &[PathBuf]) -> bool {
+    let plan = freshness.plan();
+    if !plan.links.is_empty() {
+        return false;
+    }
+    let mut folders: BTreeSet<&Path> = BTreeSet::new();
+    for path in moved {
+        if !plan.walked.iter().any(|root| path.starts_with(root))
+            || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return false;
+        }
+        if let Some(folder) = path.parent() {
+            folders.insert(folder);
+        }
+    }
+    folders.into_iter().all(|folder| {
+        // A folder that is gone holds nothing either side could open.
+        let Ok(listing) = std::fs::read_dir(folder) else {
+            return true;
+        };
+        if std::fs::canonicalize(folder).is_ok_and(|real| real != folder) {
+            return false;
+        }
+        let listed: HashSet<std::ffi::OsString> =
+            listing.flatten().map(|entry| entry.file_name()).collect();
+        freshness
+            .snapshot()
+            .children(folder)
+            .chain(
+                moved
+                    .iter()
+                    .map(PathBuf::as_path)
+                    .filter(|path| path.parent() == Some(folder)),
+            )
+            .all(|path| {
+                path.file_name().is_some_and(|name| listed.contains(name))
+                    || std::fs::symlink_metadata(path).is_err()
+            })
+    })
+}
+
+/// Whether two of `paths` differ only by letter case: two names a
+/// case-insensitive file system holds as one file.
+fn folds_together<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> bool {
+    let mut seen: HashMap<String, &PathBuf> = HashMap::default();
+    paths.into_iter().any(|path| {
+        let folded = path.to_string_lossy().to_lowercase();
+        seen.insert(folded, path).is_some_and(|other| other != path)
+    })
 }
 
 /// One pin: `path`'s bytes as UTF-8 under a stable stat, or — for a
@@ -1856,6 +2004,32 @@ fn pin(path: &Path, moved: bool) -> Result<Pin, String> {
         text,
         moved,
     })
+}
+
+/// How many pins, and how many bytes of their text, one write under the
+/// writer lock carries at most: the IDE's messages wait for the lock, so
+/// a large pin set (a branch switch, a code generator's output) goes in
+/// chunks with the IDE's traffic between them, and no pin is refused for
+/// the size of its set.
+const CHUNK_PINS: usize = 64;
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// `pins` in write chunks: at least one (empty when `pins` is), each
+/// within [`CHUNK_PINS`] and [`CHUNK_BYTES`] unless one pin alone is
+/// larger.
+pub(super) fn chunks(pins: &[Pin]) -> Vec<&[Pin]> {
+    let mut chunks = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (index, pin) in pins.iter().enumerate() {
+        let size = pin.text.as_ref().map_or(0, String::len);
+        if index > start && (index - start == CHUNK_PINS || bytes + size > CHUNK_BYTES) {
+            chunks.push(&pins[start..index]);
+            (start, bytes) = (index, 0);
+        }
+        bytes += size;
+    }
+    chunks.push(&pins[start..]);
+    chunks
 }
 
 /// The URI the server spells for `path` (`Uri.file`): unreserved bytes
@@ -2531,7 +2705,7 @@ pub(super) mod tests {
             changed: vec![PathBuf::from("/w/lib/a.dart")],
             rebuild: true,
             moved: vec![PathBuf::from("/w/lib/new.dart")],
-            inputs: false,
+            ..Diff::default()
         });
         assert_eq!(state.uncertain.len(), 1);
         assert_eq!(state.moved.len(), 1);
@@ -2552,6 +2726,134 @@ pub(super) mod tests {
         );
         state.accumulate(Diff::default());
         assert!(state.inputs_changed, "sticky");
+    }
+
+    /// A file that vanished and appears again, or comes back under a new
+    /// identity, waits out the watcher's late deletion; a pin clears it,
+    /// and a pin that finds a moved file absent remembers it.
+    #[test]
+    fn a_recreated_file_waits_for_its_grace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let file = tmp.path().join("a.dart");
+        let mut state = State::<Lsp>::default();
+        state.gone.insert(file.clone());
+        state.accumulate(Diff {
+            moved: vec![file.clone()],
+            rebuild: true,
+            ..Diff::default()
+        });
+        assert!(state.recreated.contains(&file), "reappeared");
+        assert!(state.gone.is_empty());
+        assert_eq!(
+            recreation_pause(&state),
+            None,
+            "absent: nothing to wait for"
+        );
+        std::fs::write(&file, "int a = 0;\n").expect("write");
+        let pause = recreation_pause(&state).expect("just created");
+        assert!(
+            pause <= RECREATE_GRACE && pause > Duration::ZERO,
+            "{pause:?}"
+        );
+
+        let mut state = State::<Lsp>::default();
+        state.accumulate(Diff {
+            changed: vec![file.clone()],
+            recreated: vec![file.clone()],
+            ..Diff::default()
+        });
+        assert!(recreation_pause(&state).is_some(), "a new identity");
+        std::thread::sleep(pause.max(RECREATE_GRACE));
+        assert_eq!(recreation_pause(&state), None, "past the grace");
+    }
+
+    /// Pins go in chunks of bounded count and bytes, every pin once, in
+    /// order; an oversized pin is a chunk of its own; no pins is one empty
+    /// chunk.
+    #[test]
+    fn pins_are_written_in_bounded_chunks() {
+        let pin = |size: usize| Pin {
+            path: PathBuf::from(format!("/w/{size}.dart")),
+            text: Some("x".repeat(size)),
+            moved: true,
+        };
+        let many: Vec<Pin> = (0..200).map(|_| pin(10)).collect();
+        let sizes: Vec<usize> = chunks(&many).iter().map(|chunk| chunk.len()).collect();
+        assert_eq!(
+            sizes,
+            [CHUNK_PINS, CHUNK_PINS, CHUNK_PINS, 200 - 3 * CHUNK_PINS]
+        );
+        let big = vec![pin(10), pin(CHUNK_BYTES + 1), pin(10)];
+        let sizes: Vec<usize> = chunks(&big).iter().map(|chunk| chunk.len()).collect();
+        assert_eq!(sizes, [1, 1, 1]);
+        let heavy: Vec<Pin> = (0..4).map(|_| pin(CHUNK_BYTES / 3)).collect();
+        let sizes: Vec<usize> = chunks(&heavy).iter().map(|chunk| chunk.len()).collect();
+        assert_eq!(sizes, [3, 1]);
+        assert_eq!(chunks(&[]).len(), 1);
+    }
+
+    /// Two moved files that differ only by letter case fold together;
+    /// one path twice, or distinct names, do not.
+    #[test]
+    fn case_only_spellings_fold_together() {
+        let paths = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        assert!(folds_together(
+            paths(&["/w/kase.dart", "/w/Kase.dart"]).iter()
+        ));
+        assert!(!folds_together(
+            paths(&["/w/kase.dart", "/w/kase.dart"]).iter()
+        ));
+        assert!(!folds_together(paths(&["/w/a.dart", "/w/b.dart"]).iter()));
+    }
+
+    /// The walk's paths are the server's around plain moves; not once a
+    /// moved file is a link, the walk follows a linked folder, or (on a
+    /// case-insensitive file system) a case-only rename leaves the old
+    /// spelling opening the file.
+    #[test]
+    fn path_identity_breaks_on_links_and_folded_names() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let base = std::fs::canonicalize(tmp.path()).expect("real");
+        let root = base.join("w");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("lib")).expect("lib");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(root.join("pubspec.yaml"), "name: w\n").expect("pubspec");
+        std::fs::write(root.join("lib/a.dart"), "int a = 0;\n").expect("a");
+        std::fs::write(outside.join("o.dart"), "int o = 0;\n").expect("o");
+        let roots = [root.clone()];
+        let mut freshness = Freshness::new(&roots, None, Path::new("/nonexistent-sdk"));
+        let _ = freshness.check(&roots);
+        let moved = |freshness: &mut Freshness| {
+            let diff = freshness.check(&roots);
+            same_paths(freshness, &diff.moved)
+        };
+
+        std::fs::write(root.join("lib/new.dart"), "int n = 0;\n").expect("new");
+        assert!(moved(&mut freshness), "a plain new file");
+        std::fs::remove_file(root.join("lib/new.dart")).expect("rm");
+        assert!(moved(&mut freshness), "a plain deletion");
+
+        let case_insensitive = std::fs::metadata(root.join("lib/A.dart")).is_ok();
+        if case_insensitive {
+            std::fs::rename(root.join("lib/a.dart"), root.join("lib/A.dart")).expect("mv");
+            assert!(!moved(&mut freshness), "a case-only rename");
+            std::fs::rename(root.join("lib/A.dart"), root.join("lib/a.dart")).expect("mv back");
+            let mut freshness = Freshness::new(&roots, None, Path::new("/nonexistent-sdk"));
+            let _ = freshness.check(&roots);
+            assert!(same_paths(&freshness, &[]));
+        }
+
+        std::os::unix::fs::symlink(outside.join("o.dart"), root.join("lib/olink.dart"))
+            .expect("file link");
+        assert!(!moved(&mut freshness), "a linked file");
+        std::fs::remove_file(root.join("lib/olink.dart")).expect("rm link");
+
+        let mut freshness = Freshness::new(&roots, None, Path::new("/nonexistent-sdk"));
+        let _ = freshness.check(&roots);
+        std::os::unix::fs::symlink(&outside, root.join("lib/odir")).expect("dir link");
+        let diff = freshness.check(&roots);
+        assert!(!same_paths(&freshness, &diff.moved), "a linked folder");
     }
 
     pub(in crate::ide) fn refusals<W: Wire>(state: &State<W>, folder: &str) -> Vec<String> {

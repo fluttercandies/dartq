@@ -332,6 +332,9 @@ pub(crate) struct Files {
     /// Touched by a run the IDE answered while this daemon was up: past
     /// its last answer, the daemon idles out sooner.
     pub ide_answered: PathBuf,
+    /// The roots the daemon's live server analyzes, as a JSON list;
+    /// absent while no server serves.
+    pub served: PathBuf,
 }
 
 impl Files {
@@ -347,6 +350,7 @@ impl Files {
             events: dir.join("events.log"),
             gate_wait: dir.join("gate-wait"),
             ide_answered: dir.join("ide-answered"),
+            served: dir.join("served.json"),
         }
     }
 

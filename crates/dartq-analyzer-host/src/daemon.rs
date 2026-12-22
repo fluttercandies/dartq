@@ -273,6 +273,14 @@ fn ide_window(window: Duration, ide_answered: Option<SystemTime>, last: SystemTi
     }
 }
 
+/// [`ide_window`] off the IDE marker the clients touch in `files`.
+fn marked_window(files: &Files, window: Duration, last: SystemTime) -> Duration {
+    let answered = std::fs::metadata(&files.ide_answered)
+        .and_then(|meta| meta.modified())
+        .ok();
+    ide_window(window, answered, last)
+}
+
 /// Runs the daemon over the spec in `dir` until it idles out, rendering
 /// face answers through `renderer` (the CLI's one writer). The return
 /// value is the process exit code.
@@ -342,6 +350,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         dartq_toolchain::proc::kill_tree(pid);
     }
     let _ = std::fs::remove_file(&files.server_pid);
+    let _ = std::fs::remove_file(&files.served);
     // A predecessor killed mid-wait left its gate-wait mark behind.
     let _ = std::fs::remove_file(&files.gate_wait);
 
@@ -375,10 +384,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         let window = if host.standby.is_some() {
             host.warm_ttl
         } else {
-            let answered = std::fs::metadata(&files.ide_answered)
-                .and_then(|meta| meta.modified())
-                .ok();
-            ide_window(pressure.idle_window(idle), answered, last_wall)
+            marked_window(&files, pressure.idle_window(idle), last_wall)
         };
         match rx.recv_timeout(
             OWNERSHIP_CHECK
@@ -730,6 +736,7 @@ impl Host {
         }
         self.lease = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
+        let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
     }
 
@@ -763,6 +770,7 @@ impl Host {
         }
         self.lease = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
+        let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
     }
 
@@ -930,6 +938,9 @@ impl Host {
                 Some(server) => server.set_roots(&roots, || sample(disk, brake)),
                 None => Ok(()),
             };
+            if outcome.is_ok() {
+                self.publish_served();
+            }
             if outcome.is_ok()
                 && let Some(server) = self.server.as_ref()
             {
@@ -975,6 +986,17 @@ impl Host {
             }
         }
         self.analyze_scoped(client, &ask.aims, &ask.roots, ask.face.as_ref())
+    }
+
+    /// Writes the roots the live server analyzes for the clients
+    /// (`Files::served`): a run whose roots a warm server holds does not
+    /// wait for the IDE ([`crate::client`]).
+    fn publish_served(&self) {
+        if self.server.is_some()
+            && let Ok(roots) = serde_json::to_vec(&self.roots())
+        {
+            let _ = std::fs::write(&self.files.served, roots);
+        }
     }
 
     /// The roots the server currently analyzes — the pooled `active` set
@@ -2058,6 +2080,7 @@ impl Host {
             lease
         });
         self.server = Some(server);
+        self.publish_served();
         Ok(())
     }
 
@@ -2100,6 +2123,7 @@ impl Host {
                     lease
                 });
                 self.server = Some(server);
+                self.publish_served();
                 Ok(())
             }
             // A budget or yield kill is the adoption's answer, exactly as
@@ -3334,6 +3358,26 @@ mod tests {
         assert_eq!(ide_window(window, Some(after), last), IDE_IDLE);
         let short = Duration::from_mins(2);
         assert_eq!(ide_window(short, Some(after), last), short, "never longer");
+    }
+
+    /// The serve loop's window reads the marker a client touched: none
+    /// leaves the window, one touched after the daemon's last answer cuts
+    /// it.
+    #[test]
+    fn the_idle_window_reads_the_ide_marker() {
+        let dir = tempfile::tempdir().expect("daemon dir");
+        let files = Files::of(dir.path());
+        let window = Duration::from_mins(30);
+        let last = SystemTime::now() - Duration::from_secs(5);
+        assert_eq!(marked_window(&files, window, last), window);
+        std::fs::write(&files.ide_answered, b"").expect("marker");
+        assert_eq!(marked_window(&files, window, last), IDE_IDLE);
+        let later = SystemTime::now() + Duration::from_secs(5);
+        assert_eq!(
+            marked_window(&files, window, later),
+            window,
+            "the daemon answered since"
+        );
     }
 
     /// The pooled admission: joins fill the capacity, evict

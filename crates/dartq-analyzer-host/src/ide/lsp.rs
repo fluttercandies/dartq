@@ -965,7 +965,15 @@ fn observe_server(state: &mut State<Lsp>, message: &Value) -> bool {
 /// * a moved file the IDE holds: `didOpen` over the IDE's document with
 ///   the marked text, then a `didChange` back to the IDE's own text, both
 ///   at the IDE's version — the server's document ends as the IDE's, and
-///   the file is added as above.
+///   the file is added as above. The IDE sees two side effects, both
+///   passing: an analysis the server ran over the marked text in between
+///   may push that text's diagnostics, outline, closing labels or Flutter
+///   outline before the restored text's replace them (a push names no
+///   document version, so no filter can tell the two apart), and the
+///   content change cancels a request the server was running on the
+///   document (a rename or refactoring answers `ContentModified`, which
+///   the IDE retries or reports). Only a file that appeared or vanished
+///   while the IDE held it takes this path, once.
 /// * any other file the IDE holds: nothing; its document is the server's.
 fn pin_frames(state: &mut State<Lsp>, pin: &Pin, round: &str) -> Result<Vec<Value>, String> {
     let marked = |text: &str| format!("{text}\n// {round}:{}\n", std::process::id());
@@ -1036,20 +1044,26 @@ fn settle(session: &Session<Lsp>, pins: &[Pin]) -> Result<(), String> {
     for round in 0..ATTEMPTS {
         drop(session.wait(deadline, quiet)?);
         let id = session.next_id();
-        {
+        // The writer lock is the IDE's too: many pins go in chunks, the
+        // IDE's messages between them, each chunk's frames built from the
+        // documents as they stand when it is written.
+        let chunks = proxy::chunks(pins);
+        for (index, chunk) in chunks.iter().enumerate() {
             let mut writer = session.writer.lock();
             let stdin = writer
                 .as_mut()
                 .ok_or("the language server's stdin is closed")?;
             let mut state = session.state.lock();
             let mut frames = Vec::new();
-            for pin in pins {
+            for pin in *chunk {
                 frames.extend(pin_frames(&mut state, pin, &id)?);
             }
-            frames.push(
-                json!({"jsonrpc": "2.0", "id": id, "method": "experimental/echo",
-                "params": {"dartq": id}}),
-            );
+            if index + 1 == chunks.len() {
+                frames.push(
+                    json!({"jsonrpc": "2.0", "id": id, "method": "experimental/echo",
+                    "params": {"dartq": id}}),
+                );
+            }
             drop(state);
             for frame in frames {
                 write(stdin, frame.to_string().as_bytes())
@@ -1823,6 +1837,77 @@ mod tests {
         }
     }
 
+    /// The resident path's report over `root`, once the code table it
+    /// teaches (the rebuild's) holds every code it reports.
+    fn taught(sdk: &crate::support::Sdk, root: &Path, aims: &[Aim]) -> crate::report::Report {
+        let report = crate::ide::legacy::tests::oracle(sdk, root, aims);
+        // The code table lands off the reader thread.
+        let codes = super::super::rows::codes_path(&sdk.version.to_string());
+        for _ in 0..100 {
+            let known = super::super::rows::load(&sdk.version.to_string());
+            if report.rows.iter().all(|row| known.contains_key(&row.code)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(codes.is_file(), "the code table was written");
+        report
+    }
+
+    /// A proxied language server over `root` with a fake VS Code in
+    /// front, initialized.
+    fn vscode(dart: &Path, root: &Path) -> (Ide, std::thread::JoinHandle<u8>) {
+        let (proxy_in, ide_out) = UnixStream::pair().expect("pair");
+        let (ide_in, proxy_out) = UnixStream::pair().expect("pair");
+        let proxy = {
+            let dart = dart.to_path_buf();
+            std::thread::spawn(move || {
+                run_with::<Lsp>(
+                    &dart,
+                    &["--lsp".into(), "--client-id=test".into()],
+                    proxy_in,
+                    proxy_out,
+                )
+            })
+        };
+        let mut ide = Ide::start(ide_out, ide_in);
+        let uri = file_uri(root);
+        ide.request(
+            "initialize",
+            json!({"processId": std::process::id(), "rootUri": uri,
+                "workspaceFolders": [{"uri": uri, "name": "fx"}],
+                "capabilities": {"window": {"workDoneProgress": true},
+                    "workspace": {"configuration": true, "workspaceFolders": true},
+                    "textDocument": {"publishDiagnostics": {"relatedInformation": true,
+                        "codeDescriptionSupport": true, "tagSupport": {"valueSet": [1, 2]}}}},
+                "initializationOptions": {"closingLabels": true, "outline": true, "flutterOutline": true}}),
+        );
+        ide.notify("initialized", json!({}));
+        (ide, proxy)
+    }
+
+    /// Each break of path identity refuses its LSP session for good
+    /// ([`crate::ide::legacy::tests::path_identity_refuses`]).
+    #[test]
+    #[ignore = "drives a Dart 3.12 or 3.13 language server; run with DARTQ_IDE=1 and XDG_CACHE_HOME set to a scratch dir"]
+    fn live_path_identity_breaks_refuse() {
+        for paths in crate::ide::legacy::tests::PATH_BREAKS {
+            let Some((dart, sdk, root)) = crate::ide::legacy::tests::live_fixture() else {
+                return;
+            };
+            let aims = [Aim::Dir(root.clone())];
+            let oracle = || taught(&sdk, &root, &aims);
+            let (mut ide, proxy) = vscode(&dart, &root);
+            let ask = || super::super::ask(&root, &aims, &sdk);
+            crate::ide::legacy::tests::first_answer(ask).expect("the first idle answers");
+            crate::ide::legacy::tests::path_identity_refuses(&root, paths, ask, oracle);
+            ide.request("shutdown", Value::Null);
+            ide.notify("exit", Value::Null);
+            let _ = ide.to.lock().shutdown(std::net::Shutdown::Write);
+            assert_eq!(proxy.join().expect("the proxy"), 0);
+        }
+    }
+
     /// The live round trip: a Dart 3.12 or 3.13 language server behind the
     /// proxy, a fake VS Code in front, and every answer checked against
     /// the resident path's report over the same tree.
@@ -1837,51 +1922,13 @@ mod tests {
             "run with DARTQ_IDE=1 (the resident server learns the code table)"
         );
         let aims = [Aim::Dir(root.clone())];
-        let oracle = || {
-            let report = crate::ide::legacy::tests::oracle(&sdk, &root, &aims);
-            // The code table lands off the reader thread.
-            let codes = super::super::rows::codes_path(&sdk.version.to_string());
-            for _ in 0..100 {
-                let known = super::super::rows::load(&sdk.version.to_string());
-                if report.rows.iter().all(|row| known.contains_key(&row.code)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            assert!(codes.is_file(), "the code table was written");
-            report
-        };
+        let oracle = || taught(&sdk, &root, &aims);
         let ask = || super::super::ask(&root, &aims, &sdk);
         let write_file = |path: &str, text: &str| {
             std::fs::write(root.join(path), text).expect("write");
         };
 
-        let (proxy_in, ide_out) = UnixStream::pair().expect("pair");
-        let (ide_in, proxy_out) = UnixStream::pair().expect("pair");
-        let proxy = {
-            let dart = dart.clone();
-            std::thread::spawn(move || {
-                run_with::<Lsp>(
-                    &dart,
-                    &["--lsp".into(), "--client-id=test".into()],
-                    proxy_in,
-                    proxy_out,
-                )
-            })
-        };
-        let mut ide = Ide::start(ide_out, ide_in);
-        let uri = file_uri(&root);
-        ide.request(
-            "initialize",
-            json!({"processId": std::process::id(), "rootUri": uri,
-                "workspaceFolders": [{"uri": uri, "name": "fx"}],
-                "capabilities": {"window": {"workDoneProgress": true},
-                    "workspace": {"configuration": true, "workspaceFolders": true},
-                    "textDocument": {"publishDiagnostics": {"relatedInformation": true,
-                        "codeDescriptionSupport": true, "tagSupport": {"valueSet": [1, 2]}}}},
-                "initializationOptions": {"closingLabels": true, "outline": true, "flutterOutline": true}}),
-        );
-        ide.notify("initialized", json!({}));
+        let (mut ide, proxy) = vscode(&dart, &root);
 
         let expected = oracle();
         let first = crate::ide::legacy::tests::first_answer(ask);

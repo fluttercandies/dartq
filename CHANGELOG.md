@@ -16,17 +16,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a YAML file, `package_config.json`, `AndroidManifest.xml`) changing still
   refuses for the session's life; `dartq ide status` and `--stats` then say
   to restart the IDE's analysis server.
-- A run no longer waits for an IDE still in its first analysis when its own
-  resident daemon is warm: the daemon answers. Without one, the run waits
-  up to 10 min (was 150 s) — saying so at the start and once a minute —
-  and stops waiting the moment the IDE answers, refuses for another reason
-  or goes away; past the bound it analyzes on its own.
+- A run no longer waits for an IDE still in its first analysis when a
+  resident daemon whose live analysis server holds its roots is up — its
+  own or the pooled one: the daemon answers. Otherwise the runs of one IDE
+  session share one wait of up to 10 min at a terminal and 90 s without
+  one (agents, CI; was 150 s per run) — said at the start and once a
+  minute, wall-clock, the IDE's answers included — and stop waiting the
+  moment the IDE answers, refuses for another reason or goes away. Once
+  the session's wait ran out, or a run waiting was killed, later runs of
+  that session analyze on their own at once.
+- The IDE route refuses for the session's life when the files
+  `dart analyze` sees may differ from the IDE server's: a symbolic link to
+  a folder in the workspace, a Dart file that appears or vanishes as or
+  through a symbolic link, or a case-only rename on a case-insensitive
+  file system.
+- A Dart file deleted and created again is pinned only once the IDE
+  server's file watcher has had a second to apply the deletion, which
+  could otherwise drop the file from the answer.
+- Pins for many files at once are written in chunks, so the IDE's own
+  messages are not held up behind them.
+- `dartq ide status`: the `shape_changed` field is now `inputs_changed`
+  (a non-Dart analyzer input changed), and `moved` counts the Dart files
+  that appeared or vanished and wait for their pin.
 - A refusal the query would meet after the first analysis (an unsaved edit,
   a changed analyzer input) is answered at once instead of after the wait,
-  and every refusal that holds whatever the query would pin is answered
-  without queuing behind another query's settle.
-- A resident daemon whose roots the IDE answered for since its last answer
-  idles out after 5 min instead of its configured idle time.
+  and every refusal that holds whatever the query would pin — the first
+  analysis included — is answered without queuing behind another query's
+  settle.
+- A resident daemon (pooled or not) whose roots the IDE answered for since
+  its last answer idles out after 5 min instead of its configured idle
+  time.
 - `dartq ide status` lists a `next` step for each refusal the user can act
   on, and `--stats` appends it to its `ide not used` line.
 

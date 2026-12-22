@@ -11,7 +11,7 @@
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Spec;
 use crate::face::{Face, FaceMeta};
@@ -349,9 +349,11 @@ fn resident(
 /// `DARTQ_IDE=1`) and the IDE session proves it ([`crate::ide`]); `None`
 /// sends the run on its way, with the IDE's refusal on stderr under
 /// `--stats`. A session still in its first analysis is waited out unless
-/// the run's own daemon is warm (it answers at once, and its server
-/// already holds the memory) or the run waits for nothing (`--no-queue`).
-/// An answer while the daemon is up marks it, so it idles out sooner
+/// a daemon whose live server holds these roots is up (the run's own or
+/// the pooled one: it answers at once, from memory it already holds),
+/// the run waits for nothing (`--no-queue`), or the session's shared
+/// wait ran out ([`first_analysis_deadline`]). An answer marks the
+/// daemons up over these roots, so they idle out sooner
 /// ([`crate::daemon`]).
 #[cfg(unix)]
 fn from_ide(
@@ -364,47 +366,46 @@ fn from_ide(
     if ide != crate::ide::Mode::On {
         return None;
     }
-    let mut own = spec.clone();
-    own.pool = false;
-    let own = own.dir();
-    let warm = hot(&own);
-    let answered = if request.no_queue || warm {
-        ide_report(spec, sdk, aims)
-    } else {
-        let answered = settled_ide(
-            || ide_report(spec, sdk, aims),
-            |waited| {
-                if waited.is_zero() {
-                    eprintln!(
-                        "dartq analyze: waiting for the IDE to finish its first analysis \
-                         (up to {} min; --no-queue skips the wait)",
-                        FIRST_ANALYSIS_WAIT.as_secs() / 60
-                    );
-                } else {
-                    eprintln!(
-                        "dartq analyze: still waiting for the IDE's first analysis ({} min)",
-                        waited.as_secs() / 60
-                    );
-                }
-            },
-            std::thread::sleep,
-        );
-        if answered
+    let dirs = daemon_dirs(spec);
+    let warm = dirs.iter().any(|dir| hot(dir, &spec.roots));
+    let waited = std::cell::Cell::new(false);
+    let deadline = || {
+        let deadline = wait_deadline(request.no_queue, warm, || {
+            let (folder, _) = crate::ide::serving_folder(aims)?;
+            first_analysis_deadline(
+                crate::ide::waiting_since(&folder)?,
+                std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            )
+        });
+        waited.set(deadline.is_some());
+        deadline
+    };
+    let answered = settled_ide(
+        deadline,
+        |timeout| ide_report(spec, sdk, aims, timeout),
+        |left| {
+            eprintln!(
+                "dartq analyze: waiting for the IDE to finish its first analysis \
+                 (up to {} more; --no-queue skips the wait)",
+                minutes(left)
+            );
+        },
+        Instant::now,
+        std::thread::sleep,
+    );
+    if waited.get()
+        && answered
             .as_ref()
             .is_err_and(|reason| reason == crate::ide::FIRST_ANALYSIS)
-        {
-            eprintln!(
-                "dartq analyze: the IDE's first analysis outlasted {} min — analyzing without it",
-                FIRST_ANALYSIS_WAIT.as_secs() / 60
-            );
-        }
-        answered
-    };
+    {
+        eprintln!(
+            "dartq analyze: the IDE's first analysis outlasted the wait — analyzing without it \
+             (later runs do not wait for this IDE session)"
+        );
+    }
     match answered {
         Ok((report, plugins)) => {
-            if up(&own) {
-                let _ = std::fs::write(Files::of(&own).ide_answered, b"");
-            }
+            mark_ide_answered(&dirs, &spec.roots);
             Some(Outcome::Report {
                 report,
                 sdk: sdk.clone(),
@@ -419,6 +420,68 @@ fn from_ide(
             }
             None
         }
+    }
+}
+
+/// The daemon directories that may serve `spec`'s roots: the run's own,
+/// then — pooled — the pool's.
+#[cfg(unix)]
+fn daemon_dirs(spec: &Spec) -> Vec<PathBuf> {
+    let mut own = spec.clone();
+    own.pool = false;
+    let mut dirs = vec![own.dir()];
+    if spec.pool {
+        dirs.push(spec.dir());
+    }
+    dirs
+}
+
+/// Touches the IDE marker of every daemon in `dirs` that is up with a
+/// server over `roots`, or up as the run's own (`dirs[0]`).
+#[cfg(unix)]
+fn mark_ide_answered(dirs: &[PathBuf], roots: &[PathBuf]) {
+    for (index, dir) in dirs.iter().enumerate() {
+        if up(dir) && (index == 0 || serves(dir, roots)) {
+            let _ = std::fs::write(Files::of(dir).ide_answered, b"");
+        }
+    }
+}
+
+/// When the wait for the IDE's first analysis ends: never begun under
+/// `--no-queue` or beside a warm daemon (`budget` not even asked, so no
+/// session wait starts), else `budget`'s.
+#[cfg(unix)]
+fn wait_deadline(
+    no_queue: bool,
+    warm: bool,
+    budget: impl FnOnce() -> Option<Instant>,
+) -> Option<Instant> {
+    if no_queue || warm { None } else { budget() }
+}
+
+/// The end of one IDE session's shared first-analysis wait begun at
+/// `since`, as an instant of this run, or `None` once it passed:
+/// [`FIRST_ANALYSIS_WAIT`] for a person at a terminal, who sees the
+/// notes, [`UNATTENDED_WAIT`] for an agent or a script.
+#[cfg(unix)]
+fn first_analysis_deadline(since: std::time::SystemTime, terminal: bool) -> Option<Instant> {
+    let bound = if terminal {
+        FIRST_ANALYSIS_WAIT
+    } else {
+        UNATTENDED_WAIT
+    };
+    let end = since + bound;
+    let left = end.duration_since(std::time::SystemTime::now()).ok()?;
+    (!left.is_zero()).then(|| Instant::now() + left)
+}
+
+/// `left` as the notes say it: whole minutes, or seconds under one.
+#[cfg(unix)]
+fn minutes(left: Duration) -> String {
+    if left >= Duration::from_mins(1) {
+        format!("{} min", left.as_secs().div_ceil(60))
+    } else {
+        format!("{} s", left.as_secs().max(1))
     }
 }
 
@@ -444,13 +507,19 @@ fn ide_not_used(reason: &str, warm: bool) -> String {
     line
 }
 
-/// How long a run waits for an IDE session still in its first analysis:
-/// past a large workspace's cold open (about four minutes), so a run
-/// never pays the wait and then a cold analysis of its own beside the
-/// IDE's. The wait ends early the moment the session answers, refuses
-/// for another reason, or is gone.
+/// How long the runs at a terminal wait, all told, for an IDE session
+/// still in its first analysis: past a large workspace's cold open
+/// (about four minutes), so a run does not pay the wait and then a cold
+/// analysis of its own beside the IDE's. The wait ends early the moment
+/// the session answers, refuses for another reason, or is gone.
 #[cfg(unix)]
 const FIRST_ANALYSIS_WAIT: Duration = Duration::from_mins(10);
+/// The same bound for runs without a terminal (agents, CI): below the
+/// two-minute timeout agents commonly give a command, so a run is not
+/// killed waiting, and short enough that a second cold analysis beside
+/// the IDE's costs less than the wait would.
+#[cfg(unix)]
+const UNATTENDED_WAIT: Duration = Duration::from_secs(90);
 /// How often the waiting run asks again.
 #[cfg(unix)]
 const FIRST_ANALYSIS_POLL: Duration = Duration::from_millis(500);
@@ -458,15 +527,21 @@ const FIRST_ANALYSIS_POLL: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const FIRST_ANALYSIS_NOTE: Duration = Duration::from_mins(1);
 
-/// The IDE's answer, waiting out a session that has not finished its
-/// first analysis: a run that starts its own server instead analyzes the
-/// same workspace a second time beside it, doubling the memory and the
-/// CPU while both run. `note` sees the time waited when the wait begins
-/// and once a minute after. Any other answer returns at once.
+/// The IDE's answer, waiting until `deadline` (`None`: not at all — asked
+/// only once the session says it is in its first analysis) for a
+/// session that has not finished its first analysis: a run that starts
+/// its own server instead analyzes the same workspace a second time
+/// beside it, doubling the memory and the CPU while both run. `ask`
+/// takes the longest it may wait for its answer: past the first ask,
+/// what is left before `deadline` — the bound is wall-clock, asks
+/// included. `note` sees the time left when the wait begins and once a
+/// minute after. Any other answer returns at once.
 #[cfg(unix)]
 fn settled_ide<T>(
-    mut ask: impl FnMut() -> Result<T, String>,
+    deadline: impl FnOnce() -> Option<Instant>,
+    mut ask: impl FnMut(Duration) -> Result<T, String>,
     mut note: impl FnMut(Duration),
+    now: impl Fn() -> Instant,
     mut sleep: impl FnMut(Duration),
 ) -> Result<T, String> {
     let pending = |answer: &Result<T, String>| {
@@ -474,18 +549,30 @@ fn settled_ide<T>(
             .as_ref()
             .is_err_and(|reason| reason == crate::ide::FIRST_ANALYSIS)
     };
-    let mut answer = ask();
-    let mut waited = Duration::ZERO;
-    while pending(&answer) && waited < FIRST_ANALYSIS_WAIT {
-        if waited
-            .as_millis()
-            .is_multiple_of(FIRST_ANALYSIS_NOTE.as_millis())
-        {
-            note(waited);
+    let mut answer = ask(crate::ide::ANSWER_TIMEOUT);
+    if !pending(&answer) {
+        return answer;
+    }
+    let Some(deadline) = deadline() else {
+        return answer;
+    };
+    let mut noted: Option<Instant> = None;
+    while pending(&answer) {
+        let at = now();
+        let left = deadline.saturating_duration_since(at);
+        if left.is_zero() {
+            break;
         }
-        sleep(FIRST_ANALYSIS_POLL);
-        waited += FIRST_ANALYSIS_POLL;
-        answer = ask();
+        if noted.is_none_or(|noted| at.duration_since(noted) >= FIRST_ANALYSIS_NOTE) {
+            note(left);
+            noted = Some(at);
+        }
+        sleep(FIRST_ANALYSIS_POLL.min(left));
+        let left = deadline.saturating_duration_since(now());
+        if left.is_zero() {
+            break;
+        }
+        answer = ask(left.min(crate::ide::ANSWER_TIMEOUT));
     }
     answer
 }
@@ -493,7 +580,12 @@ fn settled_ide<T>(
 /// The IDE's report over the run's one workspace root, with whether its
 /// plugin rows came from the session's plugin sidecar.
 #[cfg(unix)]
-fn ide_report(spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Result<(Report, bool), String> {
+fn ide_report(
+    spec: &Spec,
+    sdk: &Sdk,
+    aims: &[crate::Aim],
+    timeout: Duration,
+) -> Result<(Report, bool), String> {
     // The IDE route's floor: the first SDK whose server loads
     // `analysis_server_plugin` plugins (the proxy itself answers only for
     // the lines it was verified on).
@@ -515,7 +607,7 @@ fn ide_report(spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Result<(Report, bo
                 .map_or_else(String::new, |root| root.display().to_string())
         )
     })?;
-    crate::ide::ask_with_plugins(&folder, &aims, sdk)
+    crate::ide::ask_with_plugins(&folder, &aims, sdk, timeout)
 }
 
 /// The `DARTQ_IDE=shadow` verdict: the IDE's answer against the one this
@@ -525,27 +617,29 @@ fn ide_report(spec: &Spec, sdk: &Sdk, aims: &[crate::Aim]) -> Result<(Report, bo
 fn shadow(request: &Request, spec: &Spec, aims: &[crate::Aim], outcome: &Outcome) -> String {
     let verdict = match outcome {
         Outcome::Report { report, sdk, .. } => {
-            ide_report(spec, sdk, aims).map(|(ide, _)| compare(report, &ide))
+            ide_report(spec, sdk, aims, crate::ide::ANSWER_TIMEOUT)
+                .map(|(ide, _)| compare(report, &ide))
         }
         Outcome::Face { stdout, meta, sdk } => match (request.renderer, request.face.as_ref()) {
-            (Some(render), Some(face)) => ide_report(spec, sdk, aims).map(|(ide, _)| {
-                let rows: Vec<&crate::Row> = ide.rows.iter().collect();
-                let rendered = render(&rows, face);
-                if rendered.bytes != *stdout {
-                    Err(format!(
-                        "the rendered faces differ ({} official bytes, {} from the IDE)",
-                        stdout.len(),
-                        rendered.bytes.len()
-                    ))
-                } else if ide.priority_errors != meta.priority_errors as usize {
-                    Err(format!(
-                        "priority errors {} official, {} from the IDE",
-                        meta.priority_errors, ide.priority_errors
-                    ))
-                } else {
-                    Ok(())
-                }
-            }),
+            (Some(render), Some(face)) => ide_report(spec, sdk, aims, crate::ide::ANSWER_TIMEOUT)
+                .map(|(ide, _)| {
+                    let rows: Vec<&crate::Row> = ide.rows.iter().collect();
+                    let rendered = render(&rows, face);
+                    if rendered.bytes != *stdout {
+                        Err(format!(
+                            "the rendered faces differ ({} official bytes, {} from the IDE)",
+                            stdout.len(),
+                            rendered.bytes.len()
+                        ))
+                    } else if ide.priority_errors != meta.priority_errors as usize {
+                        Err(format!(
+                            "priority errors {} official, {} from the IDE",
+                            meta.priority_errors, ide.priority_errors
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }),
             _ => Err("no face writer renders the IDE's report".into()),
         },
         _ => Err("the official answer runs per run".into()),
@@ -818,15 +912,27 @@ fn up(dir: &Path) -> bool {
     crate::daemon_pid(dir).is_some() && Files::of(dir).socket.exists()
 }
 
-/// Whether the daemon of `dir` is up with its analysis server alive: an
-/// ask answers from memory the server already holds.
+/// Whether the daemon of `dir` is up with its analysis server alive over
+/// every one of `roots`: an ask answers from memory the server already
+/// holds.
 #[cfg(unix)]
-fn hot(dir: &Path) -> bool {
+fn hot(dir: &Path, roots: &[PathBuf]) -> bool {
     up(dir)
         && std::fs::read_to_string(Files::of(dir).server_pid)
             .ok()
             .and_then(|pid| pid.trim().parse().ok())
             .is_some_and(dartq_toolchain::proc::alive)
+        && serves(dir, roots)
+}
+
+/// Whether the daemon of `dir` published a live server over every one of
+/// `roots` (`Files::served`).
+#[cfg(unix)]
+fn serves(dir: &Path, roots: &[PathBuf]) -> bool {
+    std::fs::read(Files::of(dir).served)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<PathBuf>>(&bytes).ok())
+        .is_some_and(|served| roots.iter().all(|root| served.contains(root)))
 }
 
 #[cfg(unix)]
@@ -1195,37 +1301,63 @@ mod tests {
 
     use std::time::Duration;
 
+    use std::time::Instant;
+
     use super::{
-        FIRST_ANALYSIS_WAIT, MAX_FACE_BYTES, ask_line, compare, direct_lease_request,
-        fallback_line, gate_waiting, hot, ide_not_used, read_face, settled_ide, up,
+        FIRST_ANALYSIS_WAIT, MAX_FACE_BYTES, UNATTENDED_WAIT, ask_line, compare,
+        direct_lease_request, fallback_line, first_analysis_deadline, gate_waiting, hot,
+        ide_not_used, mark_ide_answered, minutes, read_face, settled_ide, up, wait_deadline,
     };
     use crate::Files;
     use crate::Spec;
 
+    /// A fake clock: sleeps and asks advance it, so the bound is checked
+    /// against wall-clock time, asks included.
+    struct Clock(std::cell::Cell<Instant>);
+
+    impl Clock {
+        fn new() -> Self {
+            Self(std::cell::Cell::new(Instant::now()))
+        }
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+        fn pass(&self, by: Duration) {
+            self.0.set(self.0.get() + by);
+        }
+    }
+
+    fn pending() -> Result<u8, String> {
+        Err(crate::ide::FIRST_ANALYSIS.to_owned())
+    }
+
     /// A session still in its first analysis is waited out, said at the
     /// start and once a minute; its answer, or any other refusal, returns
-    /// as it comes, and a session that never settles gives up past the
-    /// bound.
+    /// as it comes.
     #[test]
     fn the_ide_is_waited_out_only_through_its_first_analysis() {
-        let pending = || Err::<u8, _>("the IDE has not finished its first analysis".to_owned());
-        let mut said = Vec::new();
+        let clock = Clock::new();
+        let end = clock.now() + FIRST_ANALYSIS_WAIT;
         let mut asks = 0;
+        let mut said = Vec::new();
         let answer = settled_ide(
-            || {
+            || Some(end),
+            |_| {
                 asks += 1;
                 if asks < 4 { pending() } else { Ok(7) }
             },
-            |waited| said.push(waited),
-            |_| {},
+            |left| said.push(left),
+            || clock.now(),
+            |pause| clock.pass(pause),
         );
         assert_eq!(answer, Ok(7));
         assert_eq!(asks, 4);
-        assert_eq!(said, [Duration::ZERO], "the wait is said once");
+        assert_eq!(said, [FIRST_ANALYSIS_WAIT], "the wait is said once");
 
         let mut asks = 0;
         let refused = settled_ide(
-            || {
+            || Some(end),
+            |_| {
                 asks += 1;
                 if asks < 3 {
                     pending()
@@ -1234,7 +1366,8 @@ mod tests {
                 }
             },
             |_| {},
-            |_| {},
+            || clock.now(),
+            |pause| clock.pass(pause),
         );
         assert!(
             refused.is_err_and(|reason| reason.contains("gone")),
@@ -1243,27 +1376,91 @@ mod tests {
         assert_eq!(asks, 3);
 
         let refused = settled_ide(
-            || Err::<u8, _>("has unsaved edits in the IDE".to_owned()),
+            || panic!("no deadline for another refusal"),
+            |_| Err::<u8, _>("has unsaved edits in the IDE".to_owned()),
             |_| panic!("no wait for another refusal"),
+            || clock.now(),
             |_| panic!("no sleep for another refusal"),
         );
         assert!(refused.is_err());
+    }
 
-        let mut slept = Duration::ZERO;
+    /// The bound is wall-clock: asks that take time count, each ask is
+    /// given no more than the time left, and a stuck session gives up at
+    /// the deadline, not later. No deadline (a warm daemon, `--no-queue`,
+    /// a spent session wait) asks once.
+    #[test]
+    fn the_first_analysis_wait_is_a_wall_clock_bound() {
+        let clock = Clock::new();
+        let start = clock.now();
+        let end = start + FIRST_ANALYSIS_WAIT;
+        let mut timeouts = Vec::new();
         let mut said = Vec::new();
         let stuck = settled_ide(
-            pending,
-            |waited| said.push(waited.as_secs()),
-            |pause| {
-                slept += pause;
+            || Some(end),
+            |timeout| {
+                timeouts.push(timeout);
+                // Each ask takes 30 s: a lock wait, a barrier.
+                clock.pass(Duration::from_secs(30).min(timeout));
+                pending()
             },
+            |left| said.push(left.as_secs()),
+            || clock.now(),
+            |pause| clock.pass(pause),
         );
         assert!(stuck.is_err());
-        assert_eq!(
-            slept, FIRST_ANALYSIS_WAIT,
-            "the bound, then the run's own server"
+        assert_eq!(clock.now(), end, "given up at the deadline");
+        assert_eq!(timeouts[0], crate::ide::ANSWER_TIMEOUT);
+        assert!(
+            timeouts[1..]
+                .iter()
+                .all(|timeout| *timeout <= crate::ide::ANSWER_TIMEOUT),
+            "{timeouts:?}"
         );
-        assert_eq!(said, (0..10).map(|minute| minute * 60).collect::<Vec<_>>());
+        assert!(timeouts.len() < 25, "asks counted: {}", timeouts.len());
+        assert!(said.len() >= 9 && said.len() <= 10, "{said:?}");
+
+        let mut asks = 0;
+        let once = settled_ide(
+            || None,
+            |_| {
+                asks += 1;
+                pending()
+            },
+            |_| panic!("no wait"),
+            || clock.now(),
+            |_| panic!("no sleep"),
+        );
+        assert!(once.is_err());
+        assert_eq!(asks, 1);
+    }
+
+    /// A warm daemon or `--no-queue` waits for nothing and starts no
+    /// session wait; otherwise the session's budget decides.
+    #[test]
+    fn a_warm_daemon_skips_the_wait() {
+        let budget = || Some(Instant::now() + Duration::from_secs(1));
+        assert!(wait_deadline(false, true, || panic!("no session wait")).is_none());
+        assert!(wait_deadline(true, false, || panic!("no session wait")).is_none());
+        assert!(wait_deadline(false, false, budget).is_some());
+    }
+
+    /// The session's shared wait: a terminal waits the long bound, an
+    /// unattended run the short one, and a spent wait none at all.
+    #[test]
+    fn the_session_wait_is_shared_and_spent_once() {
+        let now = std::time::SystemTime::now();
+        let left = |terminal| {
+            first_analysis_deadline(now, terminal)
+                .map(|end| end.saturating_duration_since(Instant::now()))
+        };
+        assert!(left(true).is_some_and(|left| left > UNATTENDED_WAIT));
+        assert!(left(false).is_some_and(|left| left <= UNATTENDED_WAIT));
+        let spent = now - FIRST_ANALYSIS_WAIT;
+        assert!(first_analysis_deadline(spent, true).is_none());
+        assert!(first_analysis_deadline(now - UNATTENDED_WAIT, false).is_none());
+        assert_eq!(minutes(Duration::from_secs(90)), "2 min");
+        assert_eq!(minutes(Duration::from_secs(20)), "20 s");
     }
 
     /// `--stats` says why the IDE did not answer and what to do; a warm
@@ -1289,20 +1486,69 @@ mod tests {
         );
     }
 
-    /// A daemon is warm while it is up and its server's pid lives.
-    #[test]
-    fn a_daemon_is_warm_only_with_its_server_alive() {
+    /// One daemon dir, up (this process's pid, a socket file), with a
+    /// server pid and its served roots.
+    fn daemon(server: Option<u32>, served: &[&str]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("daemon dir");
         let files = Files::of(dir.path());
         std::fs::write(&files.state, std::process::id().to_string()).expect("state");
         std::fs::write(&files.socket, b"").expect("socket file");
-        assert!(!hot(dir.path()), "no server");
-        std::fs::write(&files.server_pid, "999999999").expect("dead server");
-        assert!(!hot(dir.path()), "a dead server");
-        std::fs::write(&files.server_pid, std::process::id().to_string()).expect("server");
-        assert!(hot(dir.path()));
-        std::fs::remove_file(&files.socket).expect("idled out");
-        assert!(!hot(dir.path()));
+        if let Some(pid) = server {
+            std::fs::write(&files.server_pid, pid.to_string()).expect("server");
+        }
+        let served: Vec<PathBuf> = served.iter().map(PathBuf::from).collect();
+        std::fs::write(&files.served, serde_json::to_vec(&served).expect("json")).expect("served");
+        dir
+    }
+
+    /// A daemon is warm for some roots while it is up, its server's pid
+    /// lives and the server holds every one of them — a pooled daemon
+    /// over other worktrees is not warm for these.
+    #[test]
+    fn a_daemon_is_warm_only_with_its_server_over_the_roots() {
+        let roots = [PathBuf::from("/w")];
+        let me = std::process::id();
+        assert!(!hot(daemon(None, &["/w"]).path(), &roots), "no server");
+        assert!(
+            !hot(daemon(Some(999_999_999), &["/w"]).path(), &roots),
+            "a dead server"
+        );
+        assert!(hot(daemon(Some(me), &["/w"]).path(), &roots));
+        assert!(
+            hot(daemon(Some(me), &["/other", "/w"]).path(), &roots),
+            "a pool over these roots and others"
+        );
+        assert!(
+            !hot(daemon(Some(me), &["/other"]).path(), &roots),
+            "a pool over other roots"
+        );
+        let standby = daemon(Some(me), &[]);
+        std::fs::remove_file(Files::of(standby.path()).served).expect("no server serves");
+        assert!(!hot(standby.path(), &roots), "a rootless standby");
+        let idled = daemon(Some(me), &["/w"]);
+        std::fs::remove_file(Files::of(idled.path()).socket).expect("idled out");
+        assert!(!hot(idled.path(), &roots));
+    }
+
+    /// An IDE answer marks the run's own daemon when it is up, and the
+    /// pool only while it serves these roots.
+    #[test]
+    fn an_ide_answer_marks_the_daemons_over_its_roots() {
+        let roots = [PathBuf::from("/w")];
+        let me = std::process::id();
+        let own = daemon(None, &[]);
+        let pool = daemon(Some(me), &["/w"]);
+        let other = daemon(Some(me), &["/other"]);
+        mark_ide_answered(&[own.path().into(), pool.path().into()], &roots);
+        assert!(Files::of(own.path()).ide_answered.exists());
+        assert!(Files::of(pool.path()).ide_answered.exists());
+        let down = tempfile::tempdir().expect("down");
+        mark_ide_answered(&[down.path().into(), other.path().into()], &roots);
+        assert!(!Files::of(down.path()).ide_answered.exists(), "not up");
+        assert!(
+            !Files::of(other.path()).ide_answered.exists(),
+            "a pool over other roots"
+        );
     }
 
     /// A refused worktree keeps its own daemon only while that daemon is

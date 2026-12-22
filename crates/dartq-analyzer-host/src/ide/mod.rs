@@ -72,17 +72,53 @@
 //!   naming the proxy and the round appended (a text no file or earlier
 //!   overlay held), and — when the IDE holds the file — reopens the
 //!   IDE's document so, then changes it back to the IDE's text at the
-//!   IDE's version. A vanished file is pinned empty; it stays added, and
+//!   IDE's version (the IDE may then see the marked text's pushes —
+//!   diagnostics, outlines — before the restored text's, and a request
+//!   in flight on that document, a rename or refactoring, answers
+//!   `ContentModified`: `lsp`'s `pin_frames`). A vanished file is pinned empty; it stays added, and
 //!   a file that does not exist yields no diagnostic (`LibraryAnalyzer`
 //!   skips lints there, an empty unit has nothing else to report). What
 //!   the watcher does later only re-reads the same disk: an `addFile` of
-//!   an added file, a `changeFile`, a `removeFile` of a vanished one
+//!   an added file, a `changeFile`, a `removeFile` of a file that is gone
 //!   (whose `applyFileRemoved` publishes the empty list the pin already
 //!   led to); an event arriving while the pin's overlay stands is
 //!   dropped (`hasOverlay`), the pin having done its work. A nested
 //!   context root excludes its folder from the outer one
 //!   (`ContextLocator`), so the one driver the pin adds to is the
 //!   watcher's.
+//!
+//!   One `removeFile` is not of a file that is gone: a file deleted and
+//!   created again whose deletion reaches the watcher in a batch of its
+//!   own (`package:watcher` emits `REMOVE` for a lone delete event
+//!   without looking at the disk), so the driver drops a file that
+//!   exists — publishing it empty — until the `ADD` of the next batch.
+//!   An answer read in that window misses the file's rows. The walk sees
+//!   such a file as one with a new identity (`Diff::recreated`; off macOS,
+//!   where a new file may reuse the freed inode, any changed file), or as
+//!   a moved file that reappears after a pin found it gone; its pin waits
+//!   until a grace past the file's last status change
+//!   (`RECREATE_GRACE`, one second) so both batches are
+//!   queued at the server before the pin, whose handling — and the
+//!   settle after it — then follows them. That grace is the one
+//!   timing assumption of the proof: a server whose watcher delivers a
+//!   batch later than it could still drop the file in the window.
+//!
+//!   All of this rests on **path identity**: the files the walk spells
+//!   are the files the server's watcher and `dart analyze` spell. Two
+//!   things break it, and each refuses for the session's life. A
+//!   symbolic link: the walk follows a linked folder and spells its files
+//!   under the link's target, where the analyzer spells them under the
+//!   link; and the server's watcher does not follow links, so a link
+//!   that appears or vanishes changes `dart analyze`'s files with no
+//!   event the server takes in — the session refuses once the walk
+//!   records a linked folder, or a moved file is a link, is reached
+//!   through one, or lies outside the walked roots. A spelling the file
+//!   system folds onto another (a case-only rename on APFS or HFS+):
+//!   the old name still opens the file, so the watcher reports no
+//!   `REMOVE` for it and the server keeps analyzing both names, while
+//!   the walk lists only the new one — the session refuses once a name
+//!   the walk holds in a moved file's folder opens though the folder no
+//!   longer lists it, or two moved files differ only by letter case.
 //! * **Pinned and settled.** A query pins every uncertain file the IDE
 //!   does not hold and every moved file, plus — when none of those is a
 //!   file the server reported on — one it did, so the pin always gives
@@ -271,13 +307,14 @@ pub(crate) const FIRST_ANALYSIS: &str = "the IDE has not finished its first anal
 pub fn next_step(reason: &str) -> Option<&'static str> {
     const RESTART: &str = "restart the IDE's analysis server (VS Code: \"Dart: Restart Analysis \
                            Server\"; JetBrains: the restart button of the Dart Analysis tool window)";
-    let steps: [(&str, &str); 11] = [
+    let steps: [(&str, &str); 14] = [
         (
             FIRST_ANALYSIS,
             "wait for the IDE's analysis (dartq analyze waits for it unless a warm resident \
              analyzer answers or --no-queue is given)",
         ),
         ("analyzer input", RESTART),
+        ("may see different files", RESTART),
         ("workspace folders changed", RESTART),
         ("reported an error", RESTART),
         ("server.error", RESTART),
@@ -285,8 +322,16 @@ pub fn next_step(reason: &str) -> Option<&'static str> {
         ("unsaved edits", "save the file in the IDE"),
         ("workspace folders", "open one folder per IDE window"),
         (
-            "is not a verified",
+            "is not a verified LSP server",
             "run the IDE on Dart 3.11, 3.12 or 3.13",
+        ),
+        (
+            "is not a verified legacy server",
+            "run the IDE on Dart 3.11, 3.12 or 3.13",
+        ),
+        (
+            "is not a verified SDK line",
+            "run the IDE on Dart 3.12 or 3.13 (the plugin sidecar's lines)",
         ),
         (
             "the IDE runs Dart",
@@ -422,7 +467,7 @@ pub(crate) struct Answer {
 /// How long the client waits for the IDE: past the proxy's own settle
 /// bound (120 s).
 #[cfg(unix)]
-const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
+pub(crate) const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(130);
 
 /// How long `dartq ide status` waits for one session: a status answer
 /// reads the session's state and never waits on the server.
@@ -460,16 +505,72 @@ fn call(
 /// IDE cannot give it.
 #[cfg(unix)]
 pub(crate) fn ask(folder: &Path, aims: &[Aim], sdk: &Sdk) -> Result<Report, String> {
-    ask_with_plugins(folder, aims, sdk).map(|(report, _)| report)
+    ask_with_plugins(folder, aims, sdk, ANSWER_TIMEOUT).map(|(report, _)| report)
+}
+
+/// When runs began waiting for the first analysis of the IDE session
+/// that serves `folder` — now, when none did — recorded beside its
+/// endpoint (`<key>.wait`) for that session alone: every run of the
+/// session shares one wait, so no run waits again once it ran out,
+/// even a run killed before its own bound. `None` without a session.
+#[cfg(unix)]
+pub(crate) fn waiting_since(folder: &Path) -> Option<std::time::SystemTime> {
+    waiting_since_in(&root(), folder, std::time::SystemTime::now())
+}
+
+/// The first analysis' shared wait start of one session.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Wait {
+    pid: u32,
+    started: u64,
+    /// Milliseconds since the Unix epoch.
+    since: u64,
+}
+
+/// [`waiting_since`] over the endpoints under `endpoints`, `now` the
+/// start a first waiter records.
+#[cfg(unix)]
+fn waiting_since_in(
+    endpoints: &Path,
+    folder: &Path,
+    now: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    let endpoint = Endpoint::read(&endpoints.join(format!("{}.json", key(folder))))
+        .filter(|endpoint| endpoint.folder == folder)?;
+    let path = endpoints.join(format!("{}.wait", key(folder)));
+    let millis = |at: std::time::SystemTime| {
+        at.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+    };
+    let recorded = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Wait>(&bytes).ok())
+        .filter(|wait| wait.pid == endpoint.pid && wait.started == endpoint.started);
+    let since = match recorded {
+        Some(wait) => wait.since,
+        None => {
+            let wait = Wait {
+                pid: endpoint.pid,
+                started: endpoint.started,
+                since: millis(now),
+            };
+            // Unrecorded, the wait is this run's alone: still bounded.
+            let _ = std::fs::write(&path, serde_json::to_vec(&wait).expect("serializes"));
+            wait.since
+        }
+    };
+    Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(since))
 }
 
 /// [`ask`], with whether the plugin rows came from the IDE session's
-/// plugin sidecar.
+/// plugin sidecar, waiting at most `timeout` for the answer.
 #[cfg(unix)]
 pub(crate) fn ask_with_plugins(
     folder: &Path,
     aims: &[Aim],
     sdk: &Sdk,
+    timeout: std::time::Duration,
 ) -> Result<(Report, bool), String> {
     let endpoint = Endpoint::read(&endpoint_path(folder))
         .filter(|endpoint| endpoint.folder == folder)
@@ -495,7 +596,7 @@ pub(crate) fn ask_with_plugins(
         sdk_root: sdk.root.clone(),
         sdk_version: sdk.version.to_string(),
     };
-    let answer: Answer = serde_json::from_value(call(&endpoint.socket, &query, ANSWER_TIMEOUT)?)
+    let answer: Answer = serde_json::from_value(call(&endpoint.socket, &query, timeout)?)
         .map_err(|_| "the IDE session answered garbage".to_owned())?;
     if !answer.ok {
         return Err(answer.reason.unwrap_or_else(|| "refused".into()));
@@ -708,7 +809,71 @@ mod tests {
         assert!(step("the IDE opened 2 workspace folders").starts_with("open one folder"));
         assert!(step("/w/lib/a.dart has unsaved edits in the IDE").starts_with("save"));
         assert!(step("the IDE runs Dart 3.12.2 at /sdk").contains("IDE's SDK"));
+        #[cfg(unix)]
+        assert!(step(proxy::PATHS_DIFFER).starts_with("restart"));
+        assert!(step("Dart 3.10.1 is not a verified LSP server").contains("3.11, 3.12 or 3.13"));
+        assert!(step("Dart 3.10.1 is not a verified legacy server").contains("3.11, 3.12"));
+        // The sidecar's lines are not the proxy's: a 3.11 workspace with
+        // plugins is not told to run the IDE on 3.11.
+        let sidecar = step(
+            "the workspace configures analyzer plugins (Dart 3.11.6 is not a verified SDK line)",
+        );
+        assert!(
+            sidecar.contains("3.12 or 3.13") && !sidecar.contains("3.11"),
+            "{sidecar}"
+        );
+        assert_eq!(
+            next_step(
+                "the workspace configures analyzer plugins (analysis_server_plugin 0.3.1 on \
+                 Dart 3.12.2 is not a verified pair)"
+            ),
+            None
+        );
         assert_eq!(next_step("the workspace configures analyzer plugins"), None);
+    }
+
+    /// The first analysis' wait starts once per session: later runs of
+    /// the session share its start, a new session (another pid or start
+    /// time) starts its own, and no session has none.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_analysis_wait_is_shared_per_session() {
+        let endpoints = tempfile::tempdir().expect("endpoints");
+        let folder = Path::new("/w");
+        let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        assert_eq!(waiting_since_in(endpoints.path(), folder, at(100)), None);
+        let session = |pid| Endpoint {
+            pid,
+            started: 7,
+            folder: folder.to_path_buf(),
+            sdk_root: PathBuf::from("/sdk"),
+            sdk_version: "3.12.2".into(),
+            socket: PathBuf::from("/s"),
+            fault: None,
+        };
+        let register = |endpoint: &Endpoint| {
+            std::fs::write(
+                endpoints.path().join(format!("{}.json", key(folder))),
+                serde_json::to_vec(endpoint).expect("json"),
+            )
+            .expect("endpoint");
+        };
+        register(&session(1));
+        assert_eq!(
+            waiting_since_in(endpoints.path(), folder, at(100)),
+            Some(at(100))
+        );
+        assert_eq!(
+            waiting_since_in(endpoints.path(), folder, at(400)),
+            Some(at(100)),
+            "a later run shares the wait"
+        );
+        register(&session(2));
+        assert_eq!(
+            waiting_since_in(endpoints.path(), folder, at(500)),
+            Some(at(500)),
+            "a new session waits anew"
+        );
     }
 
     #[test]

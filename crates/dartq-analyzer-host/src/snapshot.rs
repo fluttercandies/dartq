@@ -166,12 +166,29 @@ pub struct Diff {
     /// Whether a non-Dart analyzer input appeared, vanished or changed —
     /// the `rebuild` share no watch event can carry.
     pub inputs: bool,
+    /// The `changed` Dart files that are another file than before (a new
+    /// `(dev, ino)`): deleted and created again, or replaced by a rename.
+    pub recreated: Vec<PathBuf>,
 }
 
 impl Diff {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.changed.is_empty() && !self.rebuild
+    }
+
+    /// Records a file whose stat moved from `old` to `new`: a `.dart`
+    /// file is a `changed` row (and `recreated` under a new identity), a
+    /// non-Dart analyzer input an input change.
+    fn changed(&mut self, path: &Path, old: &Stat, new: &Stat) {
+        if is_dart(path) {
+            self.changed.push(path.to_path_buf());
+            if (old.dev, old.ino) != (new.dev, new.ino) {
+                self.recreated.push(path.to_path_buf());
+            }
+        } else if analyzer_input(path) {
+            self.input();
+        }
     }
 
     /// Records a Dart file that appeared or vanished.
@@ -525,11 +542,12 @@ impl Snapshot {
         // Any dirty path outside a watched tree (a watcher that never
         // armed or an out-of-tree event) cannot be trusted to a
         // per-path re-stat — the walk decides. A path spelled through
-        // a link's lexical alias or naming a symlinked directory falls
-        // back too: the walk emits link trees under the canonical
-        // spelling, so the take is the truth for anything whose
-        // reachability runs through a link. Dot-paths stay: their
-        // merge mirrors the walk's own `.dart_tool` rule.
+        // a link's lexical alias or naming a symlink falls back too: the
+        // walk emits link trees under the canonical spelling and a linked
+        // file under its own, where the merge would canonicalize it to
+        // its target, so the take is the truth for anything whose
+        // reachability runs through a link. Dot-paths stay: their merge
+        // mirrors the walk's own `.dart_tool` rule.
         let safe = watcher_armed
             && dirty.iter().all(|path| {
                 plan.walked.iter().any(|root| path.starts_with(root))
@@ -537,7 +555,7 @@ impl Snapshot {
                         .links
                         .iter()
                         .any(|(_, lexical)| path.starts_with(lexical))
-                    && !Self::is_linked_dir(path)
+                    && !Self::is_link(path)
             });
         if !safe {
             return (self.retake(plan), Vec::new());
@@ -576,14 +594,23 @@ impl Snapshot {
         self.merge_dirty(plan, dirty, unwatched)
     }
 
-    /// Whether `path` is a symlink to a directory — a dirty path whose
-    /// merge would walk it under its lexical spelling while the full
-    /// take may dedup it under another. Falls back to the take.
-    fn is_linked_dir(path: &Path) -> bool {
-        let Ok(kind) = fs::symlink_metadata(path) else {
-            return false;
-        };
-        kind.file_type().is_symlink() && fs::metadata(path).is_ok_and(|m| m.is_dir())
+    /// Whether `path` is a symlink — a dirty path whose merge would
+    /// spell it differently from the full take: a linked directory walked
+    /// under its lexical spelling where the take may dedup it under
+    /// another, a linked file canonicalized to its target where the take
+    /// emits the link's own path. Falls back to the take.
+    fn is_link(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|kind| kind.file_type().is_symlink())
+    }
+
+    /// The entries directly inside `dir`.
+    pub(crate) fn children<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Path> {
+        let start = self.0.partition_point(|entry| entry.path.as_ref() < dir);
+        self.0[start..]
+            .iter()
+            .map(|entry| entry.path.as_ref())
+            .take_while(move |path| path.starts_with(dir))
+            .filter(move |path| path.parent() == Some(dir))
     }
 
     /// `path` resolved to the snapshot's canonical spelling: canonicalize
@@ -696,7 +723,7 @@ impl Snapshot {
                     match self.index(&path) {
                         Ok(index) => {
                             if self.0[index].stat != stat {
-                                Self::classify(&mut diff, &path);
+                                diff.changed(&path, &self.0[index].stat, &stat);
                             }
                             // The ctime and link legs refresh even when
                             // the stamp holds.
@@ -720,20 +747,6 @@ impl Snapshot {
             }
         }
         (diff, merged_dirs)
-    }
-
-    /// The diff classification of a touched path: a `.dart` file whose
-    /// stat moved is a `changed` row; a non-Dart analyzer input moves
-    /// the `rebuild` flag. Appearances and vanishings mark `rebuild` on
-    /// either kind (the walk's add/remove arms both do), and a `.dart`
-    /// path that is not a file (a directory took its name) counts as a
-    /// vanishing — the walk emits no file there.
-    fn classify(diff: &mut Diff, path: &Path) {
-        if is_dart(path) {
-            diff.changed.push(path.to_path_buf());
-        } else if analyzer_input(path) {
-            diff.input();
-        }
     }
 
     /// The diff classification of a vanished path: the walk's add/remove
@@ -833,7 +846,7 @@ impl Snapshot {
             match self.index(&entry.path) {
                 Ok(index) => {
                     if self.0[index].stat != entry.stat {
-                        Self::classify(diff, &entry.path);
+                        diff.changed(&entry.path, &self.0[index].stat, &entry.stat);
                     }
                     self.0[index].stat = entry.stat;
                 }
@@ -861,11 +874,7 @@ impl Snapshot {
                 Ordering::Equal => {
                     let (a, b) = (old.next().expect("peeked"), new.next().expect("peeked"));
                     if a.stat != b.stat {
-                        if is_dart(&b.path) {
-                            diff.changed.push(b.path.to_path_buf());
-                        } else if analyzer_input(&b.path) {
-                            diff.input();
-                        }
+                        diff.changed(&b.path, &a.stat, &b.stat);
                     }
                 }
                 Ordering::Less => {
@@ -1402,6 +1411,27 @@ mod tests {
                 ..Diff::default()
             }
         );
+        // A file deleted and created again is another file: recreated
+        // (where the file system gives it another inode).
+        let inode = |path: &Path| stat(path).expect("a file").stamp().3;
+        let before = inode(&dep.join("lib/d.dart"));
+        fs::remove_file(dep.join("lib/d.dart")).expect("rm");
+        fs::write(dep.join("lib/d.dart"), "var ddd;").expect("write");
+        let again = take();
+        let renewed = inode(&dep.join("lib/d.dart")) != before;
+        assert_eq!(
+            edited.diff(&again),
+            Diff {
+                changed: vec![dep.join("lib/d.dart")],
+                recreated: if renewed {
+                    vec![dep.join("lib/d.dart")]
+                } else {
+                    Vec::new()
+                },
+                ..Diff::default()
+            }
+        );
+        let edited = again;
 
         fs::write(app.join("lib/b.dart"), "var b;").expect("write");
         let added = take();

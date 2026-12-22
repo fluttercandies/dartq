@@ -885,8 +885,11 @@ fn observe_server(state: &mut State<Legacy>, message: &Value) -> bool {
 /// the remove's response.
 fn settle(session: &Session<Legacy>, pins: &[Pin]) -> Result<(), String> {
     let deadline = Instant::now() + SETTLE;
-    let (add, remove) = (session.next_id(), session.next_id());
-    {
+    // The writer lock is the IDE's too: many pins go in chunks, the IDE's
+    // messages between them, each chunk filtered by the overlays as they
+    // stand when it is written.
+    let mut sent = Vec::new();
+    for chunk in proxy::chunks(pins) {
         let mut writer = session.writer.lock();
         let stdin = writer
             .as_mut()
@@ -896,9 +899,9 @@ fn settle(session: &Session<Legacy>, pins: &[Pin]) -> Result<(), String> {
         // since the query chose its pins is not pinned. (Its overlay
         // added the file to its context: `updateContent` adds every file
         // it touches, `addFile`, so a moved file needs no pin of ours.)
-        let pins: Vec<&Pin> = pins.iter().filter(|pin| !state.open(&pin.path)).collect();
+        let pins: Vec<&Pin> = chunk.iter().filter(|pin| !state.open(&pin.path)).collect();
         if pins.is_empty() {
-            return Err("the IDE took over every file to pin".into());
+            continue;
         }
         // A file that vanished is added empty, then re-read: absent.
         let files = |change: &dyn Fn(&str) -> Value| -> serde_json::Map<String, Value> {
@@ -914,20 +917,33 @@ fn settle(session: &Session<Legacy>, pins: &[Pin]) -> Result<(), String> {
         let added = files(&|text| json!({"type": "add", "content": text}));
         let removed = files(&|_| json!({"type": "remove"}));
         drop(state);
+        let (add, remove) = (session.next_id(), session.next_id());
         for (id, files) in [(&add, added), (&remove, removed)] {
             let line = json!({"id": id, "method": "analysis.updateContent",
                 "params": {"files": files}});
             write(stdin, line.to_string().as_bytes())
                 .map_err(|error| format!("the analysis server took no pin: {error}"))?;
         }
+        sent.push((add, remove));
     }
+    if sent.is_empty() {
+        return Err("the IDE took over every file to pin".into());
+    }
+    // The server answers in order: the last remove's response follows
+    // every pin.
     let mark = {
-        let mut state =
-            session.wait(deadline, |state| state.wire.responses.contains_key(&remove))?;
-        let added = state.wire.responses.remove(&add);
-        let removed = state.wire.responses.remove(&remove).expect("waited for");
-        added.ok_or("the pin's add went unanswered")??;
-        removed?
+        let mut state = session.wait(deadline, |state| {
+            sent.iter()
+                .all(|(_, remove)| state.wire.responses.contains_key(remove))
+        })?;
+        let mut mark = None;
+        for (add, remove) in &sent {
+            let added = state.wire.responses.remove(add);
+            let removed = state.wire.responses.remove(remove).expect("waited for");
+            added.ok_or("the pin's add went unanswered")??;
+            mark = Some(removed?);
+        }
+        mark.expect("one chunk sent")
     };
     // The change gives the scheduler work: a server idle at the response
     // turns busy within its event-loop latency, or something is off.
@@ -1599,14 +1615,19 @@ pub(super) mod tests {
         report
     }
 
-    /// The first answer once the IDE's first analysis is done.
+    /// The first answer once the session registered and the IDE's first
+    /// analysis is done.
     pub(in crate::ide) fn first_answer(
         ask: impl Fn() -> Result<Report, String>,
     ) -> Result<Report, String> {
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
             match ask() {
-                Err(reason) if reason.contains("first analysis") && Instant::now() < deadline => {
+                Err(reason)
+                    if (reason.contains("first analysis")
+                        || reason.starts_with("no IDE session"))
+                        && Instant::now() < deadline =>
+                {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 other => return other,
@@ -1633,6 +1654,24 @@ pub(super) mod tests {
         // after the oracle's run or a pause, the watcher came first.
         write("lib/c.dart", "int c = 'x';\n");
         let answer = ask().expect("a new file answers");
+        assert_eq!(answer, oracle());
+
+        // Deleted and created again at once: the pin waits out the
+        // watcher's late deletion, then answers.
+        remove("lib/c.dart");
+        write("lib/c.dart", "int c = 'x'; String s = 1;\n");
+        let answer = ask().expect("a recreated file answers");
+        assert_eq!(answer, oracle());
+
+        // More files than one pin chunk carries, in and out.
+        std::fs::create_dir_all(root.join("lib/bulk")).expect("dir");
+        for index in 0..150 {
+            write(&format!("lib/bulk/f{index}.dart"), "int f = 'f';\n");
+        }
+        let answer = ask().expect("a bulk of new files answers");
+        assert_eq!(answer, oracle());
+        std::fs::remove_dir_all(root.join("lib/bulk")).expect("rm");
+        let answer = ask().expect("a bulk of vanished files answers");
         assert_eq!(answer, oracle());
 
         write("lib/d.dart", "import 'e.dart';\nint d = e;\n");
@@ -1688,6 +1727,83 @@ pub(super) mod tests {
         let refused = ask().expect_err("a changed input refuses");
         assert!(
             refused.contains(crate::ide::proxy::INPUTS_CHANGED),
+            "{refused}"
+        );
+    }
+
+    /// The breaks of path identity [`path_identity_refuses`] walks, one
+    /// per session: each sticks its session to refusal.
+    pub(in crate::ide) const PATH_BREAKS: [&str; 3] = ["case", "linked file", "linked folder"];
+
+    /// One break of path identity (`paths`, of [`PATH_BREAKS`]) over a
+    /// session that answers: the session refuses from then on, and
+    /// `oracle` — the answer the run falls back to — holds the files
+    /// `dart analyze` sees through it.
+    pub(in crate::ide) fn path_identity_refuses(
+        root: &Path,
+        paths: &str,
+        ask: impl Fn() -> Result<Report, String>,
+        oracle: impl Fn() -> Report,
+    ) {
+        let outside = root.parent().expect("a parent").join("outside");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("o.dart"), "int o = 'out';\n").expect("write");
+        let files = |report: &Report| -> Vec<String> {
+            let mut files: Vec<String> = report
+                .rows
+                .iter()
+                .map(|row| row.location.file.to_string())
+                .collect();
+            files.dedup();
+            files
+        };
+        let at = |path: &str| root.join(path).display().to_string();
+        let expect = match paths {
+            "case" => {
+                std::fs::write(root.join("lib/kase.dart"), "int kase = 'k';\n").expect("write");
+                let expected = oracle();
+                assert_eq!(ask().expect("a new file answers"), expected);
+                if std::fs::metadata(root.join("lib/KASE.dart")).is_err() {
+                    eprintln!("skipped: a case-sensitive file system");
+                    return;
+                }
+                std::fs::rename(root.join("lib/kase.dart"), root.join("lib/Kase.dart"))
+                    .expect("rename");
+                at("lib/Kase.dart")
+            }
+            "linked file" => {
+                std::os::unix::fs::symlink(outside.join("o.dart"), root.join("lib/olink.dart"))
+                    .expect("link");
+                at("lib/olink.dart")
+            }
+            "linked folder" => {
+                std::os::unix::fs::symlink(&outside, root.join("lib/odir")).expect("link");
+                at("lib/odir/o.dart")
+            }
+            other => panic!("no break {other}"),
+        };
+        let refused = ask().expect_err("a break of path identity refuses");
+        assert!(
+            refused.contains(crate::ide::proxy::PATHS_DIFFER),
+            "{paths}: {refused}"
+        );
+        let fallback = files(&oracle());
+        assert!(fallback.contains(&expect), "{paths}: {fallback:?}");
+        assert!(
+            !fallback.contains(&at("lib/kase.dart")),
+            "{paths}: {fallback:?}"
+        );
+        // Undone, the session still refuses: the server's view is not
+        // proven to have followed.
+        match paths {
+            "case" => std::fs::rename(root.join("lib/Kase.dart"), root.join("lib/kase.dart"))
+                .expect("rename back"),
+            "linked file" => std::fs::remove_file(root.join("lib/olink.dart")).expect("unlink"),
+            _ => std::fs::remove_file(root.join("lib/odir")).expect("unlink"),
+        }
+        let refused = ask().expect_err("the session stays refused");
+        assert!(
+            refused.contains(crate::ide::proxy::PATHS_DIFFER),
             "{refused}"
         );
     }
@@ -1755,6 +1871,74 @@ pub(super) mod tests {
         }
     }
 
+    /// A proxied server over `root` with a fake JetBrains in front, past
+    /// its opening sequence (version, status, capabilities with URIs,
+    /// roots with `.idea` excluded, priority files, subscriptions).
+    fn jetbrains(dart: &Path, root: &Path) -> (JetBrains, std::thread::JoinHandle<u8>) {
+        let (proxy_in, ide_out) = UnixStream::pair().expect("pair");
+        let (ide_in, proxy_out) = UnixStream::pair().expect("pair");
+        let args: Vec<String> = [
+            "language-server",
+            "--client-id=IntelliJ-IDEA",
+            "--client-version=2025.1",
+            "--protocol=analyzer",
+            "--suppress-analytics",
+        ]
+        .map(String::from)
+        .into();
+        let proxy = {
+            let dart = dart.to_path_buf();
+            std::thread::spawn(move || run_with::<Legacy>(&dart, &args, proxy_in, proxy_out))
+        };
+        let mut ide = JetBrains::start(ide_out, ide_in);
+        let version = ide.request("server.getVersion", json!({}));
+        let version = version["result"]["version"].as_str().expect("a version");
+        assert!(version.starts_with("1."), "{version}");
+        ide.request(
+            "server.setSubscriptions",
+            json!({"subscriptions": ["STATUS"]}),
+        );
+        ide.request(
+            "server.setClientCapabilities",
+            json!({"requests": ["openUrlRequest", "showMessageRequest"], "supportsUris": true}),
+        );
+        let uri = |path: &str| file_uri(&root.join(path));
+        ide.request(
+            "analysis.setAnalysisRoots",
+            json!({"included": [file_uri(root)], "excluded": [uri(".idea"), uri(".dart_tool")]}),
+        );
+        ide.request(
+            "analysis.setPriorityFiles",
+            json!({"files": [uri("lib/a.dart")]}),
+        );
+        ide.request(
+            "analysis.setSubscriptions",
+            json!({"subscriptions": {"NAVIGATION": [uri("lib/a.dart")],
+                "HIGHLIGHTS": [uri("lib/a.dart")], "OUTLINE": [uri("lib/a.dart")]}}),
+        );
+        (ide, proxy)
+    }
+
+    /// Each break of path identity — a case-only rename, a linked file, a
+    /// linked folder — refuses its session for good, and the answer the
+    /// run falls back to holds the files `dart analyze` sees.
+    #[test]
+    #[ignore = "drives a Dart 3.12 or 3.13 analysis server; run with XDG_CACHE_HOME set to a scratch dir"]
+    fn live_path_identity_breaks_refuse() {
+        for paths in PATH_BREAKS {
+            let Some((dart, sdk, root)) = live_fixture() else {
+                return;
+            };
+            let aims = [Aim::Dir(root.clone())];
+            let (mut ide, proxy) = jetbrains(&dart, &root);
+            let ask = || super::super::ask(&root, &aims, &sdk);
+            first_answer(ask).expect("the first idle answers");
+            path_identity_refuses(&root, paths, ask, || oracle(&sdk, &root, &aims));
+            ide.request("server.shutdown", json!({}));
+            assert_eq!(proxy.join().expect("the proxy"), 0);
+        }
+    }
+
     /// The live round trip: a Dart 3.12 or 3.13 server behind the proxy, a fake
     /// JetBrains in front (its own message sequence: version, status,
     /// capabilities with URIs, roots with `.idea` excluded, priority files,
@@ -1782,47 +1966,8 @@ pub(super) mod tests {
             std::fs::write(root.join(path), text).expect("write");
         };
 
-        let (proxy_in, ide_out) = UnixStream::pair().expect("pair");
-        let (ide_in, proxy_out) = UnixStream::pair().expect("pair");
-        let args: Vec<String> = [
-            "language-server",
-            "--client-id=IntelliJ-IDEA",
-            "--client-version=2025.1",
-            "--protocol=analyzer",
-            "--suppress-analytics",
-        ]
-        .map(String::from)
-        .into();
-        let proxy = {
-            let dart = dart.clone();
-            std::thread::spawn(move || run_with::<Legacy>(&dart, &args, proxy_in, proxy_out))
-        };
-        let mut ide = JetBrains::start(ide_out, ide_in);
-        let version = ide.request("server.getVersion", json!({}));
-        let version = version["result"]["version"].as_str().expect("a version");
-        assert!(version.starts_with("1."), "{version}");
-        ide.request(
-            "server.setSubscriptions",
-            json!({"subscriptions": ["STATUS"]}),
-        );
-        ide.request(
-            "server.setClientCapabilities",
-            json!({"requests": ["openUrlRequest", "showMessageRequest"], "supportsUris": true}),
-        );
+        let (mut ide, proxy) = jetbrains(&dart, &root);
         let uri = |path: &str| file_uri(&root.join(path));
-        ide.request(
-            "analysis.setAnalysisRoots",
-            json!({"included": [file_uri(&root)], "excluded": [uri(".idea"), uri(".dart_tool")]}),
-        );
-        ide.request(
-            "analysis.setPriorityFiles",
-            json!({"files": [uri("lib/a.dart")]}),
-        );
-        ide.request(
-            "analysis.setSubscriptions",
-            json!({"subscriptions": {"NAVIGATION": [uri("lib/a.dart")],
-                "HIGHLIGHTS": [uri("lib/a.dart")], "OUTLINE": [uri("lib/a.dart")]}}),
-        );
 
         let expected = oracle(&sdk, &root, &aims);
         assert!(!expected.rows.is_empty());

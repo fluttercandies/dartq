@@ -39,6 +39,12 @@ const QUIET: Duration = Duration::from_secs(5);
 /// plugin, or `None` (skipped).
 fn fixture() -> Option<(PathBuf, Sdk, PathBuf)> {
     let (dart, sdk, _) = super::legacy::tests::live_fixture()?;
+    // The proxy's lines are not all the sidecar's: elsewhere the session
+    // refuses the plugins ([`super::offload::admit`]), never settling.
+    if !crate::sidecar::build::verified_sdk(&sdk.version.to_string()) {
+        eprintln!("skipped: Dart {} is not a plugin sidecar line", sdk.version);
+        return None;
+    }
     let base = std::fs::canonicalize(tempfile::tempdir().expect("tmp").keep()).expect("real");
     let (name, pubspec, main) = if (sdk.version.0, sdk.version.1) == (3, 12) {
         (
@@ -428,7 +434,7 @@ fn the_cli_answers_like_dart_analyze(dart: &Path, sdk: &Sdk, root: &Path, lsp: b
     );
     let deadline = Instant::now() + SETTLE;
     let (report, plugins) = loop {
-        match super::ask_with_plugins(root, &aims, sdk) {
+        match super::ask_with_plugins(root, &aims, sdk, super::ANSWER_TIMEOUT) {
             Err(reason) if Instant::now() < deadline && reason.contains("first analysis") => {
                 std::thread::sleep(Duration::from_millis(500));
             }
