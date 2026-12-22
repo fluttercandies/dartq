@@ -329,6 +329,9 @@ pub(crate) struct Files {
     /// Present while the daemon's ask waits at the job gate: a
     /// `--no-queue` run does not queue behind it.
     pub gate_wait: PathBuf,
+    /// Touched by a run the IDE answered while this daemon was up: past
+    /// its last answer, the daemon idles out sooner.
+    pub ide_answered: PathBuf,
 }
 
 impl Files {
@@ -343,6 +346,7 @@ impl Files {
             server_pid: dir.join("server.pid"),
             events: dir.join("events.log"),
             gate_wait: dir.join("gate-wait"),
+            ide_answered: dir.join("ide-answered"),
         }
     }
 

@@ -70,7 +70,8 @@ enum IdeFace {
     /// JSON lines: the wiring (switch, trampoline, dartq), one line per IDE
     /// found (`configured`, `not configured` or `skipped` with the reason,
     /// and `next` when there is something to do), then one line per live
-    /// IDE session: whether it can answer `dartq analyze`, and why not.
+    /// IDE session: whether it can answer `dartq analyze`, why not, and
+    /// `next`: what to do about it.
     Status,
     /// Run the language server between the IDE and `--dart`'s SDK — the
     /// trampoline's command, not a user face.

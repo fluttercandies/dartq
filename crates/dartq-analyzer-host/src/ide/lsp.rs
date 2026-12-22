@@ -949,6 +949,76 @@ fn observe_server(state: &mut State<Lsp>, message: &Value) -> bool {
     true
 }
 
+/// The frames of one pin, written under the writer lock, so the IDE's
+/// documents are the ones the server holds:
+/// * a file the IDE does not hold: `didOpen` with its bytes, then
+///   `didClose`, which re-reads the disk (`onOverlayDestroyed`: a
+///   `changeFile` in every driver). A moved file opens with a comment
+///   appended that names this round, a text no file and no earlier
+///   overlay held: `onOverlayCreated` finds the content updated, so it
+///   also adds the file to the driver whose root analyzes it (`addFile`,
+///   the call the server's own watcher makes for a new file, maybe not
+///   yet). A file that vanished opens empty: its close re-reads its
+///   absence for every importer, and its own analysis has nothing to
+///   report (`LibraryAnalyzer` runs no lint on a file that does not
+///   exist).
+/// * a moved file the IDE holds: `didOpen` over the IDE's document with
+///   the marked text, then a `didChange` back to the IDE's own text, both
+///   at the IDE's version — the server's document ends as the IDE's, and
+///   the file is added as above.
+/// * any other file the IDE holds: nothing; its document is the server's.
+fn pin_frames(state: &mut State<Lsp>, pin: &Pin, round: &str) -> Result<Vec<Value>, String> {
+    let marked = |text: &str| format!("{text}\n// {round}:{}\n", std::process::id());
+    let open = |uri: &str, version: &Value, text: String| {
+        json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "dart",
+                                        "version": version, "text": text}}})
+    };
+    let held: Vec<&String> = state
+        .docs
+        .iter()
+        .filter(|(_, doc)| doc.path.as_deref() == Some(pin.path.as_path()))
+        .map(|(uri, _)| uri)
+        .collect();
+    match held.as_slice() {
+        [] => {
+            let text = match &pin.text {
+                Some(text) if pin.moved => marked(text),
+                Some(text) => text.clone(),
+                None => String::new(),
+            };
+            let uri = proxy::file_uri(&pin.path);
+            state.wire.synthetic.insert(pin.path.clone());
+            Ok(vec![
+                open(&uri, &json!(0), text),
+                json!({"jsonrpc": "2.0", "method": "textDocument/didClose",
+                    "params": {"textDocument": {"uri": uri}}}),
+            ])
+        }
+        _ if !pin.moved => Ok(Vec::new()),
+        [uri] => {
+            let text = String::from_utf16(&state.docs[*uri].text)
+                .map_err(|_| format!("{} is not plain UTF-16 in the IDE", pin.path.display()))?;
+            let version = state
+                .wire
+                .versions
+                .get(*uri)
+                .filter(|version| version.is_i64())
+                .ok_or_else(|| format!("{} has no version in the IDE", pin.path.display()))?;
+            Ok(vec![
+                open(uri, version, marked(&text)),
+                json!({"jsonrpc": "2.0", "method": "textDocument/didChange",
+                    "params": {"textDocument": {"uri": uri, "version": version},
+                        "contentChanges": [{"text": text}]}}),
+            ])
+        }
+        _ => Err(format!(
+            "{} is open in the IDE under two names",
+            pin.path.display()
+        )),
+    }
+}
+
 /// Pins `pins` and waits for an analysis cycle created after the first
 /// pin's echo response, then for the server to be between cycles.
 ///
@@ -973,17 +1043,8 @@ fn settle(session: &Session<Lsp>, pins: &[Pin]) -> Result<(), String> {
                 .ok_or("the language server's stdin is closed")?;
             let mut state = session.state.lock();
             let mut frames = Vec::new();
-            for (path, text) in pins {
-                if state.open(path) {
-                    continue;
-                }
-                state.wire.synthetic.insert(path.clone());
-                let uri = proxy::file_uri(path);
-                frames.push(json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
-                    "params": {"textDocument": {"uri": uri, "languageId": "dart",
-                                                "version": 0, "text": text}}}));
-                frames.push(json!({"jsonrpc": "2.0", "method": "textDocument/didClose",
-                    "params": {"textDocument": {"uri": uri}}}));
+            for pin in pins {
+                frames.extend(pin_frames(&mut state, pin, &id)?);
             }
             frames.push(
                 json!({"jsonrpc": "2.0", "id": id, "method": "experimental/echo",
@@ -1408,6 +1469,83 @@ mod tests {
         assert!(state.refusals.is_empty());
     }
 
+    /// A pin opens and closes a file the IDE does not hold — a moved one
+    /// with a text no file holds, so the server adds it; a vanished one
+    /// empty. A moved file the IDE holds is re-opened marked at the IDE's
+    /// version and changed back to the IDE's text; any other held file is
+    /// left alone.
+    #[test]
+    fn pins_add_moved_files_and_leave_the_ides_documents_as_they_were() {
+        let mut state = initialized();
+        let pin = |path: &str, text: Option<&str>, moved: bool| Pin {
+            path: PathBuf::from(path),
+            text: text.map(str::to_owned),
+            moved,
+        };
+        let text = |frame: &Value| frame["params"]["textDocument"]["text"].clone();
+
+        let frames = pin_frames(&mut state, &pin("/w/a.dart", Some("int a;\n"), false), "r")
+            .expect("frames");
+        assert_eq!(frames.len(), 2);
+        assert_eq!(text(&frames[0]), "int a;\n");
+        assert_eq!(frames[1]["method"], "textDocument/didClose");
+        assert!(state.wire.synthetic.contains(Path::new("/w/a.dart")));
+
+        let frames = pin_frames(&mut state, &pin("/w/n.dart", Some("int n;\n"), true), "r1")
+            .expect("frames");
+        let opened = text(&frames[0]);
+        let opened = opened.as_str().expect("a text");
+        assert!(
+            opened.starts_with("int n;\n") && opened.contains("r1:"),
+            "{opened}"
+        );
+        assert_eq!(frames[1]["method"], "textDocument/didClose");
+
+        let frames = pin_frames(&mut state, &pin("/w/gone.dart", None, true), "r").expect("frames");
+        assert_eq!(text(&frames[0]), "");
+        assert_eq!(frames[1]["method"], "textDocument/didClose");
+
+        observe_ide(
+            &mut state,
+            &json!({"method": "textDocument/didOpen", "params": {"textDocument":
+            {"uri": "file:///w/h.dart", "languageId": "dart", "version": 7, "text": "int h;\n"}}}),
+        );
+        let held = pin("/w/h.dart", Some("int h;\n"), false);
+        assert!(
+            pin_frames(&mut state, &held, "r")
+                .expect("frames")
+                .is_empty()
+        );
+        let held = pin("/w/h.dart", Some("int h;\n"), true);
+        let frames = pin_frames(&mut state, &held, "r2").expect("frames");
+        assert_eq!(frames[0]["method"], "textDocument/didOpen");
+        assert_eq!(
+            frames[0]["params"]["textDocument"]["uri"],
+            "file:///w/h.dart"
+        );
+        assert_eq!(frames[0]["params"]["textDocument"]["version"], 7);
+        assert!(text(&frames[0]).as_str().expect("a text").contains("r2:"));
+        assert_eq!(frames[1]["method"], "textDocument/didChange");
+        assert_eq!(frames[1]["params"]["textDocument"]["version"], 7);
+        assert_eq!(
+            frames[1]["params"]["contentChanges"],
+            json!([{"text": "int h;\n"}])
+        );
+        assert!(!state.wire.synthetic.contains(Path::new("/w/h.dart")));
+
+        state.docs.insert(
+            "file:///w/H.dart".into(),
+            Doc {
+                path: Some(PathBuf::from("/w/h.dart")),
+                text: "int h;\n".encode_utf16().collect(),
+            },
+        );
+        assert!(
+            pin_frames(&mut state, &held, "r").is_err(),
+            "two names, no guess"
+        );
+    }
+
     /// An offloaded session over `root`: initialized, its options file
     /// the sidecar's.
     fn offloaded(root: &Path) -> State<Lsp> {
@@ -1783,10 +1921,23 @@ mod tests {
         );
         assert_eq!(ask().expect("a reverted document answers"), expected);
 
-        // A new file is a shape change: refused for the session's life.
-        write_file("lib/c.dart", "int c = 0;\n");
-        let added = ask().expect_err("a new file refuses");
-        assert!(added.contains("appeared or vanished"), "{added}");
+        // Files that appear or vanish: pinned, added to (or re-read by)
+        // their context, answered; a non-Dart input sticks to refusal.
+        crate::ide::legacy::tests::moved_files_answer(&root, ask, oracle, |path| {
+            let text = std::fs::read_to_string(root.join(path)).expect("read");
+            let uri = file_uri(&root.join(path));
+            ide.notify(
+                "textDocument/didOpen",
+                json!({"textDocument":
+                {"uri": uri, "languageId": "dart", "version": 1, "text": text}}),
+            );
+            let answer = ask();
+            ide.notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": uri}}),
+            );
+            answer
+        });
 
         ide.request("shutdown", Value::Null);
         ide.notify("exit", Value::Null);

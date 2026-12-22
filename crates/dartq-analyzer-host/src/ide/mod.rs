@@ -51,16 +51,42 @@
 //!   its baseline (`crate::watch`'s `Freshness`: watcher first, then the
 //!   walk, so no change slips between them). A file whose stat still
 //!   equals the baseline is analyzed with the bytes the baseline saw. A
-//!   file the watcher reports changed enters the uncertain set; a file
-//!   appearing, vanishing, or any non-Dart input changing sticks the
-//!   session to refusal (the server rebuilds contexts off its own
-//!   watcher, with no barrier to wait on). The IDE's documents — LSP
-//!   open documents, classic overlays — are tracked edit by edit exactly
-//!   as the server applies them (`text`); any that differs from its file
-//!   refuses (`dart analyze` reads the disk, the server the buffer).
+//!   file the watcher reports changed enters the uncertain set, a Dart
+//!   file that appeared or vanished the moved set (below); any non-Dart
+//!   input changing sticks the session to refusal (the server rebuilds
+//!   contexts off its own watcher, with no barrier to wait on). The IDE's
+//!   documents — LSP open documents, classic overlays — are tracked edit
+//!   by edit exactly as the server applies them (`text`); any that
+//!   differs from its file refuses (`dart analyze` reads the disk, the
+//!   server the buffer).
+//! * **Moved files.** A Dart file that appears after the server built
+//!   its contexts is analyzed once its driver adds it (`addFile`); one
+//!   that vanishes changes its importers once a driver re-reads it
+//!   (`changeFile`). The server's own watcher does both
+//!   (`ContextManagerImpl._handleWatchEvent`), at a time no message
+//!   orders, so the pin does them itself, before the settle: classic
+//!   `analysis.updateContent` adds every file it touches to the driver
+//!   whose root analyzes it and changes it in every driver; LSP
+//!   `onOverlayCreated` adds it only when the content differs from what
+//!   the driver last read, so a moved file's pin opens with a comment
+//!   naming the proxy and the round appended (a text no file or earlier
+//!   overlay held), and — when the IDE holds the file — reopens the
+//!   IDE's document so, then changes it back to the IDE's text at the
+//!   IDE's version. A vanished file is pinned empty; it stays added, and
+//!   a file that does not exist yields no diagnostic (`LibraryAnalyzer`
+//!   skips lints there, an empty unit has nothing else to report). What
+//!   the watcher does later only re-reads the same disk: an `addFile` of
+//!   an added file, a `changeFile`, a `removeFile` of a vanished one
+//!   (whose `applyFileRemoved` publishes the empty list the pin already
+//!   led to); an event arriving while the pin's overlay stands is
+//!   dropped (`hasOverlay`), the pin having done its work. A nested
+//!   context root excludes its folder from the outer one
+//!   (`ContextLocator`), so the one driver the pin adds to is the
+//!   watcher's.
 //! * **Pinned and settled.** A query pins every uncertain file the IDE
-//!   does not hold, plus — when none of those is a file the server
-//!   reported on — one it did, so the pin always gives the server work;
+//!   does not hold and every moved file, plus — when none of those is a
+//!   file the server reported on — one it did, so the pin always gives
+//!   the server work;
 //!   its bytes are read under a stable stat. Then it waits for an
 //!   analysis that provably postdates the pin, so every answer stands
 //!   behind an idle that follows everything the IDE sent:
@@ -239,6 +265,40 @@ pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
 /// for this alone is worth waiting out ([`crate::client`]); joined with
 /// any other reason it is not.
 pub(crate) const FIRST_ANALYSIS: &str = "the IDE has not finished its first analysis";
+
+/// What the user can do about one refusal `reason`, when anything.
+#[must_use]
+pub fn next_step(reason: &str) -> Option<&'static str> {
+    const RESTART: &str = "restart the IDE's analysis server (VS Code: \"Dart: Restart Analysis \
+                           Server\"; JetBrains: the restart button of the Dart Analysis tool window)";
+    let steps: [(&str, &str); 11] = [
+        (
+            FIRST_ANALYSIS,
+            "wait for the IDE's analysis (dartq analyze waits for it unless a warm resident \
+             analyzer answers or --no-queue is given)",
+        ),
+        ("analyzer input", RESTART),
+        ("workspace folders changed", RESTART),
+        ("reported an error", RESTART),
+        ("server.error", RESTART),
+        ("internal fault", RESTART),
+        ("unsaved edits", "save the file in the IDE"),
+        ("workspace folders", "open one folder per IDE window"),
+        (
+            "is not a verified",
+            "run the IDE on Dart 3.11, 3.12 or 3.13",
+        ),
+        (
+            "the IDE runs Dart",
+            "run dartq analyze on the IDE's SDK (or point the IDE at this one)",
+        ),
+        ("settle timed out recently", "retry in a minute"),
+    ];
+    steps
+        .iter()
+        .find(|(cause, _)| reason.contains(cause))
+        .map(|(_, step)| *step)
+}
 
 /// The 16-hex-digit key of a canonical workspace folder.
 fn key(folder: &Path) -> String {
@@ -498,6 +558,17 @@ pub fn status() -> Vec<String> {
             match asked {
                 Ok(serde_json::Value::Object(session)) => {
                     line.as_object_mut().expect("an object").extend(session);
+                    let mut next: Vec<&str> = line["reasons"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|reason| next_step(reason.as_str()?))
+                        .collect();
+                    next.sort_unstable();
+                    next.dedup();
+                    if !next.is_empty() {
+                        line["next"] = next.into();
+                    }
                 }
                 Ok(_) => line["error"] = "the IDE session answered garbage".into(),
                 Err(error) => line["error"] = error.into(),
@@ -623,6 +694,21 @@ mod tests {
             None,
             "an aim that does not exist"
         );
+    }
+
+    /// Each refusal the user can act on names its step; a sticky input
+    /// change asks for the analysis server's restart.
+    #[test]
+    fn refusals_name_their_next_step() {
+        let step = |reason: &str| next_step(reason).unwrap_or_default();
+        assert!(step(FIRST_ANALYSIS).starts_with("wait"));
+        #[cfg(unix)]
+        assert!(step(proxy::INPUTS_CHANGED).starts_with("restart"));
+        assert!(step("the IDE's workspace folders changed").starts_with("restart"));
+        assert!(step("the IDE opened 2 workspace folders").starts_with("open one folder"));
+        assert!(step("/w/lib/a.dart has unsaved edits in the IDE").starts_with("save"));
+        assert!(step("the IDE runs Dart 3.12.2 at /sdk").contains("IDE's SDK"));
+        assert_eq!(next_step("the workspace configures analyzer plugins"), None);
     }
 
     #[test]

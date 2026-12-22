@@ -237,9 +237,10 @@ pub fn analyze(request: &Request) -> Outcome {
 
 /// The resident path proper: the cold probe (no daemon up: an answer
 /// with no server at all), the IDE (when the IDE face is on — ahead of a
-/// live daemon, whose server then idles out instead of holding a second
-/// copy of the analysis the IDE already has), the live daemon, then the
-/// daemon started — and the per-run arms past it.
+/// live daemon, whose server then idles out sooner instead of holding a
+/// second copy of the analysis the IDE already has; [`from_ide`] says
+/// when the IDE's first analysis is waited for), the live daemon, then
+/// the daemon started — and the per-run arms past it.
 #[cfg(unix)]
 fn resident(
     request: &Request,
@@ -345,9 +346,13 @@ fn resident(
 }
 
 /// The IDE's report when the IDE face is on (`dartq ide enable`, or
-/// `DARTQ_IDE=1`), no daemon of `spec` is up, and
-/// the IDE session proves it ([`crate::ide`]); `None` sends the run on
-/// its way, with the IDE's refusal on stderr under `--stats`.
+/// `DARTQ_IDE=1`) and the IDE session proves it ([`crate::ide`]); `None`
+/// sends the run on its way, with the IDE's refusal on stderr under
+/// `--stats`. A session still in its first analysis is waited out unless
+/// the run's own daemon is warm (it answers at once, and its server
+/// already holds the memory) or the run waits for nothing (`--no-queue`).
+/// An answer while the daemon is up marks it, so it idles out sooner
+/// ([`crate::daemon`]).
 #[cfg(unix)]
 fn from_ide(
     request: &Request,
@@ -359,75 +364,128 @@ fn from_ide(
     if ide != crate::ide::Mode::On {
         return None;
     }
-    // `--no-queue` waits for nothing, the IDE's first analysis included.
-    let answered = if request.no_queue {
+    let mut own = spec.clone();
+    own.pool = false;
+    let own = own.dir();
+    let warm = hot(&own);
+    let answered = if request.no_queue || warm {
         ide_report(spec, sdk, aims)
     } else {
-        settled_ide(
+        let answered = settled_ide(
             || ide_report(spec, sdk, aims),
-            |reason| {
-                eprintln!("dartq analyze: waiting for the IDE ({reason})");
+            |waited| {
+                if waited.is_zero() {
+                    eprintln!(
+                        "dartq analyze: waiting for the IDE to finish its first analysis \
+                         (up to {} min; --no-queue skips the wait)",
+                        FIRST_ANALYSIS_WAIT.as_secs() / 60
+                    );
+                } else {
+                    eprintln!(
+                        "dartq analyze: still waiting for the IDE's first analysis ({} min)",
+                        waited.as_secs() / 60
+                    );
+                }
             },
             std::thread::sleep,
-        )
+        );
+        if answered
+            .as_ref()
+            .is_err_and(|reason| reason == crate::ide::FIRST_ANALYSIS)
+        {
+            eprintln!(
+                "dartq analyze: the IDE's first analysis outlasted {} min — analyzing without it",
+                FIRST_ANALYSIS_WAIT.as_secs() / 60
+            );
+        }
+        answered
     };
     match answered {
-        Ok((report, plugins)) => Some(Outcome::Report {
-            report,
-            sdk: sdk.clone(),
-            legs: None,
-            drive: false,
-            ide: Some(if plugins { "ide+plugins" } else { "ide" }),
-        }),
+        Ok((report, plugins)) => {
+            if up(&own) {
+                let _ = std::fs::write(Files::of(&own).ide_answered, b"");
+            }
+            Some(Outcome::Report {
+                report,
+                sdk: sdk.clone(),
+                legs: None,
+                drive: false,
+                ide: Some(if plugins { "ide+plugins" } else { "ide" }),
+            })
+        }
         Err(reason) => {
             if request.stats {
-                eprintln!("dartq analyze: ide not used: {reason}");
+                eprintln!("dartq analyze: {}", ide_not_used(&reason, warm));
             }
             None
         }
     }
 }
 
-/// How long a run waits for an IDE session still in its first analysis:
-/// past a large workspace's warm open (about a minute), short of a cold
-/// one, whose run then starts its own server as before.
+/// The `--stats` line of a run the IDE did not answer: why, and what to
+/// do about it.
 #[cfg(unix)]
-const FIRST_ANALYSIS_WAIT: Duration = Duration::from_secs(150);
+fn ide_not_used(reason: &str, warm: bool) -> String {
+    let mut line = format!("ide not used: {reason}");
+    if warm && reason == crate::ide::FIRST_ANALYSIS {
+        line.push_str(" (the warm resident analyzer answers instead)");
+        return line;
+    }
+    let mut steps: Vec<&str> = reason
+        .split("; ")
+        .filter_map(crate::ide::next_step)
+        .collect();
+    steps.sort_unstable();
+    steps.dedup();
+    if !steps.is_empty() {
+        line.push_str(" — next: ");
+        line.push_str(&steps.join("; "));
+    }
+    line
+}
+
+/// How long a run waits for an IDE session still in its first analysis:
+/// past a large workspace's cold open (about four minutes), so a run
+/// never pays the wait and then a cold analysis of its own beside the
+/// IDE's. The wait ends early the moment the session answers, refuses
+/// for another reason, or is gone.
+#[cfg(unix)]
+const FIRST_ANALYSIS_WAIT: Duration = Duration::from_mins(10);
 /// How often the waiting run asks again.
 #[cfg(unix)]
 const FIRST_ANALYSIS_POLL: Duration = Duration::from_millis(500);
+/// How often the waiting run says it still waits.
+#[cfg(unix)]
+const FIRST_ANALYSIS_NOTE: Duration = Duration::from_mins(1);
 
 /// The IDE's answer, waiting out a session that has not finished its
-/// first analysis: an IDE that just opened the workspace answers within
-/// the minute, where a run that starts its own server instead analyzes
-/// the same workspace a second time beside it, doubling the memory and
-/// the CPU while both run. `wait` sees the reason once, when the wait
-/// begins. Any other refusal returns at once.
+/// first analysis: a run that starts its own server instead analyzes the
+/// same workspace a second time beside it, doubling the memory and the
+/// CPU while both run. `note` sees the time waited when the wait begins
+/// and once a minute after. Any other answer returns at once.
 #[cfg(unix)]
 fn settled_ide<T>(
     mut ask: impl FnMut() -> Result<T, String>,
-    wait: impl FnOnce(&str),
+    mut note: impl FnMut(Duration),
     mut sleep: impl FnMut(Duration),
 ) -> Result<T, String> {
-    let mut answer = ask();
     let pending = |answer: &Result<T, String>| {
         answer
             .as_ref()
             .is_err_and(|reason| reason == crate::ide::FIRST_ANALYSIS)
     };
-    if !pending(&answer) {
-        return answer;
-    }
-    if let Err(reason) = &answer {
-        wait(reason);
-    }
-    let polls = FIRST_ANALYSIS_WAIT.as_millis() / FIRST_ANALYSIS_POLL.as_millis();
-    for _ in 0..polls {
-        sleep(FIRST_ANALYSIS_POLL);
-        answer = ask();
-        if !pending(&answer) {
-            break;
+    let mut answer = ask();
+    let mut waited = Duration::ZERO;
+    while pending(&answer) && waited < FIRST_ANALYSIS_WAIT {
+        if waited
+            .as_millis()
+            .is_multiple_of(FIRST_ANALYSIS_NOTE.as_millis())
+        {
+            note(waited);
         }
+        sleep(FIRST_ANALYSIS_POLL);
+        waited += FIRST_ANALYSIS_POLL;
+        answer = ask();
     }
     answer
 }
@@ -758,6 +816,17 @@ fn fallback_line(daemon_fault: Option<String>, drive_fault: Option<String>) -> O
 #[cfg(unix)]
 fn up(dir: &Path) -> bool {
     crate::daemon_pid(dir).is_some() && Files::of(dir).socket.exists()
+}
+
+/// Whether the daemon of `dir` is up with its analysis server alive: an
+/// ask answers from memory the server already holds.
+#[cfg(unix)]
+fn hot(dir: &Path) -> bool {
+    up(dir)
+        && std::fs::read_to_string(Files::of(dir).server_pid)
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok())
+            .is_some_and(dartq_toolchain::proc::alive)
 }
 
 #[cfg(unix)]
@@ -1128,18 +1197,15 @@ mod tests {
 
     use super::{
         FIRST_ANALYSIS_WAIT, MAX_FACE_BYTES, ask_line, compare, direct_lease_request,
-        fallback_line, gate_waiting, read_face, settled_ide, up,
+        fallback_line, gate_waiting, hot, ide_not_used, read_face, settled_ide, up,
     };
     use crate::Files;
     use crate::Spec;
 
-    /// A refused worktree keeps its own daemon only while that daemon is
-    /// up — a live pid in its state and its socket file present. An
-    /// idled-out daemon (no socket, no state) or a dead pid sends the next
-    /// run back to the pool, whose refusal starts the daemon again.
-    /// A session still in its first analysis is waited out (the reason
-    /// said once); its answer, or any other refusal, returns as it comes,
-    /// and a session that never settles gives up past the bound.
+    /// A session still in its first analysis is waited out, said at the
+    /// start and once a minute; its answer, or any other refusal, returns
+    /// as it comes, and a session that never settles gives up past the
+    /// bound.
     #[test]
     fn the_ide_is_waited_out_only_through_its_first_analysis() {
         let pending = || Err::<u8, _>("the IDE has not finished its first analysis".to_owned());
@@ -1150,34 +1216,99 @@ mod tests {
                 asks += 1;
                 if asks < 4 { pending() } else { Ok(7) }
             },
-            |reason| said.push(reason.to_owned()),
+            |waited| said.push(waited),
             |_| {},
         );
         assert_eq!(answer, Ok(7));
         assert_eq!(asks, 4);
-        assert_eq!(said.len(), 1, "the wait is said once");
+        assert_eq!(said, [Duration::ZERO], "the wait is said once");
 
         let mut asks = 0;
         let refused = settled_ide(
             || {
                 asks += 1;
-                Err::<u8, _>("has unsaved edits in the IDE".to_owned())
+                if asks < 3 {
+                    pending()
+                } else {
+                    Err::<u8, _>("the IDE session that served this workspace is gone".to_owned())
+                }
             },
+            |_| {},
+            |_| {},
+        );
+        assert!(
+            refused.is_err_and(|reason| reason.contains("gone")),
+            "a dead IDE ends the wait"
+        );
+        assert_eq!(asks, 3);
+
+        let refused = settled_ide(
+            || Err::<u8, _>("has unsaved edits in the IDE".to_owned()),
             |_| panic!("no wait for another refusal"),
             |_| panic!("no sleep for another refusal"),
         );
         assert!(refused.is_err());
-        assert_eq!(asks, 1);
 
         let mut slept = Duration::ZERO;
-        let stuck = settled_ide(pending, |_| {}, |pause| slept += pause);
+        let mut said = Vec::new();
+        let stuck = settled_ide(
+            pending,
+            |waited| said.push(waited.as_secs()),
+            |pause| {
+                slept += pause;
+            },
+        );
         assert!(stuck.is_err());
         assert_eq!(
             slept, FIRST_ANALYSIS_WAIT,
             "the bound, then the run's own server"
         );
+        assert_eq!(said, (0..10).map(|minute| minute * 60).collect::<Vec<_>>());
     }
 
+    /// `--stats` says why the IDE did not answer and what to do; a warm
+    /// daemon answering over the IDE's first analysis is said as such.
+    #[test]
+    fn the_stats_line_names_the_next_step() {
+        let first = crate::ide::FIRST_ANALYSIS;
+        assert!(
+            ide_not_used(first, true).ends_with("(the warm resident analyzer answers instead)")
+        );
+        assert!(ide_not_used(first, false).contains("next: wait"));
+        let line = ide_not_used(
+            &format!("/w/a.dart has unsaved edits in the IDE; {first}"),
+            false,
+        );
+        assert!(
+            line.contains("save the file in the IDE") && line.contains("wait"),
+            "{line}"
+        );
+        assert_eq!(
+            ide_not_used("the workspace configures analyzer plugins", false),
+            "ide not used: the workspace configures analyzer plugins"
+        );
+    }
+
+    /// A daemon is warm while it is up and its server's pid lives.
+    #[test]
+    fn a_daemon_is_warm_only_with_its_server_alive() {
+        let dir = tempfile::tempdir().expect("daemon dir");
+        let files = Files::of(dir.path());
+        std::fs::write(&files.state, std::process::id().to_string()).expect("state");
+        std::fs::write(&files.socket, b"").expect("socket file");
+        assert!(!hot(dir.path()), "no server");
+        std::fs::write(&files.server_pid, "999999999").expect("dead server");
+        assert!(!hot(dir.path()), "a dead server");
+        std::fs::write(&files.server_pid, std::process::id().to_string()).expect("server");
+        assert!(hot(dir.path()));
+        std::fs::remove_file(&files.socket).expect("idled out");
+        assert!(!hot(dir.path()));
+    }
+
+    /// A refused worktree keeps its own daemon only while that daemon is
+    /// up — a live pid in its state and its socket file present. An
+    /// idled-out daemon (no socket, no state) or a dead pid sends the next
+    /// run back to the pool, whose refusal starts the daemon again.
     #[test]
     fn a_worktrees_own_daemon_is_up_only_while_it_lives() {
         let dir = tempfile::tempdir().expect("daemon dir");

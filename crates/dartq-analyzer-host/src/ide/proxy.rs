@@ -187,8 +187,15 @@ pub(super) enum Effect {
     },
 }
 
-/// One pin: a file and its bytes as UTF-8, read under a stable stat.
-pub(super) type Pin = (PathBuf, String);
+/// One pin: a file and its bytes as UTF-8, read under a stable stat
+/// (`None`: the file is gone), and whether the file appeared or vanished
+/// since the server last took it in — such a pin must also add the file
+/// to its context ([`super`]'s "Moved files").
+pub(super) struct Pin {
+    pub path: PathBuf,
+    pub text: Option<String>,
+    pub moved: bool,
+}
 
 /// One document the IDE holds: an open LSP document or a legacy overlay.
 pub(super) struct Doc {
@@ -207,7 +214,14 @@ pub(super) struct State<W> {
     /// When a query last gave up waiting for the server to settle.
     unsettled: Option<Instant>,
     uncertain: BTreeSet<PathBuf>,
-    shape_changed: bool,
+    /// Dart files that appeared or vanished since the server last took
+    /// them in: pinned like the uncertain ones, and added to their
+    /// context by the pin.
+    moved: BTreeSet<PathBuf>,
+    /// A non-Dart analyzer input appeared, vanished or changed: the
+    /// server rebuilds its contexts off its own watcher, with no barrier
+    /// to wait on — sticky.
+    inputs_changed: bool,
     /// Registered folders, with whether their options are plugin-free
     /// (or their plugins moved to the sidecar).
     registered: BTreeMap<PathBuf, bool>,
@@ -245,7 +259,8 @@ impl<W: Default> Default for State<W> {
             first_idle: None,
             unsettled: None,
             uncertain: BTreeSet::new(),
-            shape_changed: false,
+            moved: BTreeSet::new(),
+            inputs_changed: false,
             registered: BTreeMap::new(),
             linked: Vec::new(),
             closed: false,
@@ -281,10 +296,11 @@ impl<W: Wire> State<W> {
     }
 
     fn accumulate(&mut self, diff: Diff) {
-        if diff.rebuild {
-            self.shape_changed = true;
+        if diff.inputs {
+            self.inputs_changed = true;
         }
         self.uncertain.extend(diff.changed);
+        self.moved.extend(diff.moved);
     }
 
     /// Every reason a query over `folder` would refuse before it pins.
@@ -311,15 +327,16 @@ impl<W: Wire> State<W> {
             reasons.push("IDE settle timed out recently".into());
         }
         self.wire.refusals(&mut reasons);
-        if self.shape_changed {
-            reasons.push(
-                "a file appeared or vanished, or a non-Dart input changed, since the IDE started"
-                    .into(),
-            );
+        if self.inputs_changed {
+            reasons.push(INPUTS_CHANGED.into());
         }
         reasons
     }
 }
+
+/// The refusal a non-Dart input's change sticks the session to.
+pub(super) const INPUTS_CHANGED: &str = "a non-Dart analyzer input (a YAML file, package_config.json, AndroidManifest.xml) \
+     appeared, vanished or changed since the IDE's analysis server started";
 
 pub(super) struct Session<W> {
     pub state: Mutex<State<W>>,
@@ -1571,8 +1588,9 @@ fn status<W: Wire>(session: &Session<W>, folder: &Path) -> Value {
         "reasons": reasons,
         "first_idle": state.first_idle,
         "uncertain": state.uncertain.len(),
+        "moved": state.moved.len(),
         "open": state.docs.len(),
-        "shape_changed": state.shape_changed,
+        "inputs_changed": state.inputs_changed,
     });
     if let Some(offload) = &state.offload {
         view["plugins"] = json!({
@@ -1654,20 +1672,36 @@ fn answer<W: Wire>(
     if let Some(reason) = aims.iter().find_map(|aim| left_out(&query.folder, aim)) {
         return Err(reason);
     }
+    // A refusal that holds whatever the query would pin answers without
+    // waiting for the query lock, which a settle may hold for long.
+    let refused = session.state.lock().refusals_for(&query.folder);
+    if !refused.is_empty() && refused != [super::FIRST_ANALYSIS] {
+        return Err(refused.join("; "));
+    }
     let _serial = session.queries.lock();
     let refused = session.state.lock().refusals_for(&query.folder);
+    if refused == [super::FIRST_ANALYSIS] {
+        // The client waits out the first analysis alone: a refusal the
+        // query would meet once it ends is said now, and the wait skipped.
+        check(session)?;
+        let docs = documents(&session.state.lock());
+        if let Some(reason) = docs.iter().find_map(|(path, text)| mismatch(path, text)) {
+            return Err(format!("{reason}; {}", super::FIRST_ANALYSIS));
+        }
+    }
     if !refused.is_empty() {
         return Err(refused.join("; "));
     }
     for _ in 0..ATTEMPTS {
         check(session)?;
-        let (edits, docs, uncertain, reported) = {
+        let (edits, docs, uncertain, moved, reported) = {
             let state = session.state.lock();
             let reported: HashSet<PathBuf> = state.wire.reported().into_iter().collect();
             (
                 state.edits,
                 documents(&state),
                 state.uncertain.clone(),
+                state.moved.clone(),
                 reported,
             )
         };
@@ -1676,15 +1710,24 @@ fn answer<W: Wire>(
         }
         let open: HashSet<&PathBuf> = docs.iter().map(|(path, _)| path).collect();
         let mut pins = Vec::new();
-        for path in uncertain.iter().filter(|path| !open.contains(path)) {
-            pins.push(pin(path)?);
+        // A moved file is pinned even while the IDE holds it: the IDE's
+        // own open may not have added it to its context (the wire pins it
+        // under the IDE's document).
+        for path in uncertain.union(&moved) {
+            let moved = moved.contains(path);
+            if moved || !open.contains(path) {
+                pins.push(pin(path, moved)?);
+            }
         }
-        // Every round pins one file the server analyzes, so the change
-        // starts an analysis whose end the settle can wait for.
-        if !pins.iter().any(|(path, _)| reported.contains(path)) {
+        // Every round pins one file that is there, the server analyzes and
+        // the IDE does not hold, so the change starts an analysis whose
+        // end the settle can wait for.
+        if !pins.iter().any(|pin| {
+            reported.contains(&pin.path) && !open.contains(&pin.path) && pin.text.is_some()
+        }) {
             let anchor = anchor(session, &query.folder, &open, &reported)?;
-            if !pins.iter().any(|(path, _)| *path == anchor) {
-                pins.push(pin(&anchor)?);
+            if !pins.iter().any(|pin| pin.path == anchor) {
+                pins.push(pin(&anchor, false)?);
             }
         }
         if let Err(error) = W::settle(session, &pins) {
@@ -1699,18 +1742,27 @@ fn answer<W: Wire>(
         }
         {
             let mut state = session.state.lock();
-            for (path, _) in &pins {
-                state.uncertain.remove(path);
+            for pin in &pins {
+                state.uncertain.remove(&pin.path);
+                state.moved.remove(&pin.path);
             }
         }
-        let pinned: Vec<PathBuf> = pins.iter().map(|(path, _)| path.clone()).collect();
+        // The plugin sidecar takes appearances and vanishings as watch
+        // events ([`sync`]); it re-reads the files that are there.
+        let pinned: Vec<PathBuf> = pins
+            .iter()
+            .filter(|pin| pin.text.is_some())
+            .map(|pin| pin.path.clone())
+            .collect();
         // The offsets come from the texts this round proved: the open
         // documents compared to disk, the pins the server re-read.
         let mut texts: HashMap<PathBuf, Vec<u16>> = docs.into_iter().collect();
-        for (path, text) in pins {
-            texts
-                .entry(path)
-                .or_insert_with(|| text.encode_utf16().collect());
+        for Pin { path, text, .. } in pins {
+            if let Some(text) = text {
+                texts
+                    .entry(path)
+                    .or_insert_with(|| text.encode_utf16().collect());
+            }
         }
         let mut files = W::collect(&session.state, &sdk.version, &aims, &texts)?;
         let offload = session.state.lock().offload.clone();
@@ -1780,21 +1832,30 @@ fn check<W: Wire>(session: &Arc<Session<W>>) -> Result<bool, String> {
     }
     let mut state = session.state.lock();
     state.accumulate(diff);
-    if state.shape_changed {
-        return Err(
-            "a file appeared or vanished, or a non-Dart input changed, since the IDE started"
-                .into(),
-        );
+    if state.inputs_changed {
+        return Err(INPUTS_CHANGED.into());
     }
     Ok(moved)
 }
 
-/// One pin: `path`'s bytes as UTF-8 under a stable stat.
-fn pin(path: &Path) -> Result<Pin, String> {
-    let bytes = read_stable(path).ok_or_else(|| format!("{} is changing", path.display()))?;
-    text::decode(&bytes).ok_or_else(|| format!("{} is not plain UTF-8", path.display()))?;
-    let text = String::from_utf8(bytes).expect("decoded above");
-    Ok((path.to_path_buf(), text))
+/// One pin: `path`'s bytes as UTF-8 under a stable stat, or — for a
+/// `moved` file that is not there — none.
+fn pin(path: &Path, moved: bool) -> Result<Pin, String> {
+    let gone = moved
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let text = if gone {
+        None
+    } else {
+        let bytes = read_stable(path).ok_or_else(|| format!("{} is changing", path.display()))?;
+        text::decode(&bytes).ok_or_else(|| format!("{} is not plain UTF-8", path.display()))?;
+        Some(String::from_utf8(bytes).expect("decoded above"))
+    };
+    Ok(Pin {
+        path: path.to_path_buf(),
+        text,
+        moved,
+    })
 }
 
 /// The URI the server spells for `path` (`Uri.file`): unreserved bytes
@@ -2449,7 +2510,7 @@ pub(super) mod tests {
                 }),
             ),
             ("first idle", Box::new(|s| s.first_idle = None)),
-            ("shape", Box::new(|s| s.shape_changed = true)),
+            ("inputs", Box::new(|s| s.inputs_changed = true)),
             ("sticky", Box::new(|s| s.refuse("no"))),
         ]
     }
@@ -2457,6 +2518,40 @@ pub(super) mod tests {
     /// Marks `folder` registered and plugin-free, as the baseline does.
     pub(in crate::ide) fn register_folder<W: Wire>(state: &mut State<W>, folder: &str) {
         state.registered.insert(PathBuf::from(folder), true);
+    }
+
+    /// A Dart file that appears or vanishes waits for its pin; a non-Dart
+    /// input that moves refuses the session for good.
+    #[test]
+    fn only_a_moved_input_sticks() {
+        let mut state = State::<Lsp>::default();
+        register_folder(&mut state, "/w");
+        state.first_idle = Some(1);
+        state.accumulate(Diff {
+            changed: vec![PathBuf::from("/w/lib/a.dart")],
+            rebuild: true,
+            moved: vec![PathBuf::from("/w/lib/new.dart")],
+            inputs: false,
+        });
+        assert_eq!(state.uncertain.len(), 1);
+        assert_eq!(state.moved.len(), 1);
+        let reasons = refusals(&state, "/w");
+        assert!(
+            !reasons.iter().any(|reason| reason == INPUTS_CHANGED),
+            "{reasons:?}"
+        );
+        state.accumulate(Diff {
+            rebuild: true,
+            inputs: true,
+            ..Diff::default()
+        });
+        assert!(
+            refusals(&state, "/w")
+                .iter()
+                .any(|reason| reason == INPUTS_CHANGED)
+        );
+        state.accumulate(Diff::default());
+        assert!(state.inputs_changed, "sticky");
     }
 
     pub(in crate::ide) fn refusals<W: Wire>(state: &State<W>, folder: &str) -> Vec<String> {

@@ -630,11 +630,18 @@ def scenario(kind, entry):
     else:
         print('ok   %-9s 10 shadow match' % kind, flush=True)
 
+    # A Dart file that appears or vanishes is pinned and answered; a
+    # non-Dart input that changes refuses for the session's life.
     write('lib/c.dart', 'int c = "added";\n')
-    step(kind, '11 file added (refused)', False)
+    step(kind, '11 file added', True)
 
     os.remove(os.path.join(PKG, 'lib/c.dart'))
-    step(kind, '12 file removed (refused)', False)
+    step(kind, '12 file removed', True)
+
+    with open(os.path.join(PKG, 'pubspec.yaml')) as handle:
+        pubspec = handle.read()
+    write('pubspec.yaml', pubspec + '# changed\n')
+    step(kind, '13 input changed (refused)', False)
 
     ide.stop()
     ide.transparency_report()

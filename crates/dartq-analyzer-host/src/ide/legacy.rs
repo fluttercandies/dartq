@@ -893,14 +893,22 @@ fn settle(session: &Session<Legacy>, pins: &[Pin]) -> Result<(), String> {
             .ok_or("the analysis server's stdin is closed")?;
         let state = session.state.lock();
         // The IDE's own overlays are its to keep: a file it took over
-        // since the query chose its pins is not pinned.
-        let pins: Vec<&Pin> = pins.iter().filter(|(path, _)| !state.open(path)).collect();
+        // since the query chose its pins is not pinned. (Its overlay
+        // added the file to its context: `updateContent` adds every file
+        // it touches, `addFile`, so a moved file needs no pin of ours.)
+        let pins: Vec<&Pin> = pins.iter().filter(|pin| !state.open(&pin.path)).collect();
         if pins.is_empty() {
             return Err("the IDE took over every file to pin".into());
         }
+        // A file that vanished is added empty, then re-read: absent.
         let files = |change: &dyn Fn(&str) -> Value| -> serde_json::Map<String, Value> {
             pins.iter()
-                .map(|(path, text)| (state.wire.spell(path), change(text)))
+                .map(|pin| {
+                    (
+                        state.wire.spell(&pin.path),
+                        change(pin.text.as_deref().unwrap_or_default()),
+                    )
+                })
                 .collect()
         };
         let added = files(&|text| json!({"type": "add", "content": text}));
@@ -1606,6 +1614,84 @@ pub(super) mod tests {
         }
     }
 
+    /// The live walk over files that appear and vanish, both protocols:
+    /// each step's answer is what `oracle` reports over the tree; `held`
+    /// asks while the IDE holds the file it names.
+    pub(in crate::ide) fn moved_files_answer(
+        root: &Path,
+        ask: impl Fn() -> Result<Report, String>,
+        oracle: impl Fn() -> Report,
+        held: impl FnOnce(&str) -> Result<Report, String>,
+    ) {
+        let write = |path: &str, text: &str| std::fs::write(root.join(path), text).expect("write");
+        let remove = |path: &str| std::fs::remove_file(root.join(path)).expect("remove");
+        let codes = |report: &Report| -> Vec<String> {
+            report.rows.iter().map(|row| row.code.clone()).collect()
+        };
+
+        // Asked at once, the pin outruns the server's own watcher; asked
+        // after the oracle's run or a pause, the watcher came first.
+        write("lib/c.dart", "int c = 'x';\n");
+        let answer = ask().expect("a new file answers");
+        assert_eq!(answer, oracle());
+
+        write("lib/d.dart", "import 'e.dart';\nint d = e;\n");
+        let missing = oracle();
+        assert!(
+            codes(&missing)
+                .iter()
+                .any(|code| code == "uri_does_not_exist"),
+            "{:?}",
+            codes(&missing)
+        );
+        assert_eq!(
+            ask().expect("an importer of a missing file answers"),
+            missing
+        );
+        write("lib/e.dart", "int e = 0;\n");
+        let answer = ask().expect("the imported file's arrival answers");
+        let found = oracle();
+        assert_ne!(found, missing);
+        assert_eq!(answer, found);
+
+        remove("lib/c.dart");
+        let answer = ask().expect("a vanished file answers");
+        assert_eq!(answer, oracle());
+        remove("lib/e.dart");
+        let gone = oracle();
+        assert!(codes(&gone).iter().any(|code| code == "uri_does_not_exist"));
+        // The server's own watcher has taken the removal in first.
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(ask().expect("a vanished import answers"), gone);
+
+        write("lib/e.dart", "int e = 'z';\n");
+        std::thread::sleep(Duration::from_secs(1));
+        let back = oracle();
+        assert_ne!(back, gone);
+        assert_eq!(ask().expect("a file the watcher added first answers"), back);
+
+        write("lib/f.dart", "int f = 'y';\n");
+        let expected = oracle();
+        assert_eq!(
+            held("lib/f.dart").expect("a new file the IDE holds answers"),
+            expected
+        );
+        assert_eq!(
+            ask().expect("the new file the IDE let go answers"),
+            expected
+        );
+
+        write(
+            "pubspec.yaml",
+            "name: fx\nenvironment:\n  sdk: ^3.8.0\n# changed\n",
+        );
+        let refused = ask().expect_err("a changed input refuses");
+        assert!(
+            refused.contains(crate::ide::proxy::INPUTS_CHANGED),
+            "{refused}"
+        );
+    }
+
     /// The fake JetBrains client: one JSON line per message, string ids,
     /// every line it reads kept.
     struct JetBrains {
@@ -1779,10 +1865,32 @@ pub(super) mod tests {
         );
         assert_eq!(ask().expect("a saved file answers"), expected);
 
-        // A new file is a shape change: refused for the session's life.
-        write_file("lib/c.dart", "int c = 0;\n");
-        let added = ask().expect_err("a new file refuses");
-        assert!(added.contains("appeared or vanished"), "{added}");
+        // Files that appear or vanish: pinned, added to (or re-read by)
+        // their context, answered; a non-Dart input sticks to refusal.
+        let mut open = |path: &str, text: Option<String>| {
+            let change = match text {
+                Some(text) => json!({"type": "add", "content": text}),
+                None => json!({"type": "remove"}),
+            };
+            ide.request(
+                "analysis.updateContent",
+                json!({"files": {uri(path): change}}),
+            );
+        };
+        moved_files_answer(
+            &root,
+            ask,
+            || oracle(&sdk, &root, &aims),
+            |path| {
+                open(
+                    path,
+                    Some(std::fs::read_to_string(root.join(path)).expect("read")),
+                );
+                let answer = ask();
+                open(path, None);
+                answer
+            },
+        );
 
         let shutdown = Instant::now();
         ide.request("server.shutdown", json!({}));

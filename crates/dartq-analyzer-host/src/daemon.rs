@@ -62,7 +62,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -255,6 +255,24 @@ impl Inode {
     }
 }
 
+/// How long an idle daemon stays once the IDE answered a run over its
+/// roots ([`crate::ide`]): its server holds a second copy of the
+/// analysis the IDE has, and the runs go to the IDE while it answers. Not
+/// at once: a run the IDE refuses (an unsaved edit, a settle) still finds
+/// the daemon warm for a while, and one it answered — a later IDE
+/// answer — keeps the window from growing back.
+const IDE_IDLE: Duration = Duration::from_mins(5);
+
+/// The idle window: `window`, cut to [`IDE_IDLE`] when the IDE answered
+/// (`ide_answered`, the marker's mtime) after the daemon's last answer.
+fn ide_window(window: Duration, ide_answered: Option<SystemTime>, last: SystemTime) -> Duration {
+    if ide_answered.is_some_and(|at| at > last) {
+        window.min(IDE_IDLE)
+    } else {
+        window
+    }
+}
+
 /// Runs the daemon over the spec in `dir` until it idles out, rendering
 /// face answers through `renderer` (the CLI's one writer). The return
 /// value is the process exit code.
@@ -343,6 +361,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     // client is the standby's first borrower (a PerRun SDK never primes).
     host.prime();
     let mut last = Instant::now();
+    let mut last_wall = SystemTime::now();
     // The shared pressure monitor: while this daemon is idle it samples
     // host memory once per tick through the ledger's one policy — a
     // sustained shortfall or critical pressure releases every idle
@@ -356,7 +375,10 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         let window = if host.standby.is_some() {
             host.warm_ttl
         } else {
-            pressure.idle_window(idle)
+            let answered = std::fs::metadata(&files.ide_answered)
+                .and_then(|meta| meta.modified())
+                .ok();
+            ide_window(pressure.idle_window(idle), answered, last_wall)
         };
         match rx.recv_timeout(
             OWNERSHIP_CHECK
@@ -366,6 +388,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
             Ok(stream) => {
                 host.answer(stream);
                 last = Instant::now();
+                last_wall = SystemTime::now();
                 pressure.reset();
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -3297,6 +3320,21 @@ fn records_enabled_with(env: Option<&str>, global: Option<&str>, project: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The IDE's answer after the daemon's last one cuts its idle window;
+    /// one before it, or none, leaves the window as configured.
+    #[test]
+    fn an_ide_answer_shortens_the_idle_window() {
+        let last = SystemTime::now();
+        let window = Duration::from_mins(30);
+        assert_eq!(ide_window(window, None, last), window);
+        let before = last - Duration::from_secs(1);
+        assert_eq!(ide_window(window, Some(before), last), window);
+        let after = last + Duration::from_secs(1);
+        assert_eq!(ide_window(window, Some(after), last), IDE_IDLE);
+        let short = Duration::from_mins(2);
+        assert_eq!(ide_window(short, Some(after), last), short, "never longer");
+    }
 
     /// The pooled admission: joins fill the capacity, evict
     /// least-recently-used cold non-primary roots (the founding root never

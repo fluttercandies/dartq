@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The IDE route survives new, deleted and renamed Dart files: a query pins
+  each file that appeared or vanished since the IDE's analysis server took
+  it in, adding it to its context itself instead of waiting on the server's
+  own file watcher, and answers again. Only a non-Dart analyzer input
+  (a YAML file, `package_config.json`, `AndroidManifest.xml`) changing still
+  refuses for the session's life; `dartq ide status` and `--stats` then say
+  to restart the IDE's analysis server.
+- A run no longer waits for an IDE still in its first analysis when its own
+  resident daemon is warm: the daemon answers. Without one, the run waits
+  up to 10 min (was 150 s) — saying so at the start and once a minute —
+  and stops waiting the moment the IDE answers, refuses for another reason
+  or goes away; past the bound it analyzes on its own.
+- A refusal the query would meet after the first analysis (an unsaved edit,
+  a changed analyzer input) is answered at once instead of after the wait,
+  and every refusal that holds whatever the query would pin is answered
+  without queuing behind another query's settle.
+- A resident daemon whose roots the IDE answered for since its last answer
+  idles out after 5 min instead of its configured idle time.
+- `dartq ide status` lists a `next` step for each refusal the user can act
+  on, and `--stats` appends it to its `ide not used` line.
+
 ## [0.1.38] - 2026-12-22
 
 ### Fixed
