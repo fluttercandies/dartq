@@ -1963,7 +1963,11 @@ fn official_face(
         let root = analysis_root(&resolved, &mut roots);
         let dart = dartq_toolchain::find_dart(None);
         let out = &mut BufWriter::new(io::stdout().lock());
-        let err = &mut io::stderr().lock();
+        // Stderr is locked per write, never for the run: an `eprintln!`
+        // on a rayon worker of the analysis below (a `rayon::join` from
+        // this thread runs both halves on workers) would block on a lock
+        // this thread holds while it waits for them.
+        let err = &mut io::stderr();
         // The resident server first: it shares one server between clients,
         // so a client never holds a queue ticket; the daemon takes one only
         // for a server start (a full analysis). Any failure falls through
