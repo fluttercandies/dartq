@@ -523,7 +523,7 @@ fn apply_and_report(
                 }
             };
             let edits = edits_of(set);
-            let (patched, outcome) = fix::apply(&text, &edits);
+            let (patched, outcome) = fix::apply_file_text(&text, &edits);
             // Full row order for the report faces: the same-file rows take
             // apply()'s outcomes in order, each cross-file row holds its
             // slot until its own write answers, the plugin rows' outcomes
@@ -1048,9 +1048,9 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    /// A BOM'd file's set is anchored past the BOM and compared against
-    /// the file's bytes: the apply keeps the BOM, and an edit since still
-    /// refuses the set.
+    /// A BOM'd file's set counts from past the BOM and is compared
+    /// against the file's bytes: the apply keeps the BOM, and an edit
+    /// since still refuses the set.
     #[test]
     fn fix_apply_keeps_a_leading_bom() {
         let root = std::env::temp_dir().join(format!("dq_cli_fix_bom_{}", std::process::id()));
@@ -1058,10 +1058,11 @@ mod tests {
         fs::create_dir_all(&root).expect("mkdir");
         let path = root.join("a.dart");
         let source = "\u{FEFF}void f() { var a = new B(); }\n";
-        let lines = LineIndex::new(source);
+        let body = &source['\u{FEFF}'.len_utf8()..];
+        let lines = LineIndex::new(body);
         let mut set = unnecessary_new_fix(&path);
         set.basis = content_hash(source.as_bytes());
-        set.fixes[0].edit = fix::anchored_edit(source, &lines, 20, 4, "");
+        set.fixes[0].edit = fix::anchored_edit(body, &lines, 19, 4, "");
         let per_file = vec![set];
 
         let edited = "\u{FEFF}void f() { var a = new B(); }\nvar added = 1;\n";

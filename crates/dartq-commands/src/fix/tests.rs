@@ -2331,13 +2331,13 @@ fn engine_pass_fixes_a_semantic_only_file() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// A file opening with a BOM: the engine analyzes the text past it, the
-/// patch rows and the apply's basis are the file's. A file the engine
-/// rows come from (`a.dart`, a parser row) and one only the lint face
-/// reads (`b.dart`) put the same lint edit at the same offset, past the
-/// BOM, and the applied text keeps it.
+/// A file opening with a BOM: the rows count from past it, as
+/// `dart analyze`'s offsets and columns do, whether the engine rows come
+/// from the file (`a.dart`, a parser row) or only the lint face reads it
+/// (`b.dart`); the basis is the file's bytes, and the applied text keeps
+/// the BOM in front — a line-1 ignore comment included.
 #[test]
-fn bom_files_patch_in_the_file_coordinates() {
+fn bom_files_patch_past_the_bom() {
     use crate::workspace::test_fixture::workspace;
 
     let bom = "\u{FEFF}";
@@ -2362,6 +2362,7 @@ fn bom_files_patch_in_the_file_coordinates() {
         Some(&root.join("sdk")),
     )
     .expect("collect");
+    let mut ignored = 0;
     for (file, source, expected) in [
         (
             "a.dart",
@@ -2380,14 +2381,14 @@ fn bom_files_patch_in_the_file_coordinates() {
             .iter()
             .find(|fix| fix.rule == "unnecessary_new")
             .expect("the lint row");
-        assert_eq!((new.edit.offset, new.edit.length), (9, 4), "{file}");
+        assert_eq!((new.edit.offset, new.edit.length), (8, 4), "{file}");
         let edits: Vec<Edit> = set
             .fixes
             .iter()
             .filter(|fix| fix.role == FixRole::Primary)
             .map(|fix| fix.edit.clone())
             .collect();
-        let (patched, outcomes) = apply(source, &edits);
+        let (patched, outcomes) = apply_file_text(source, &edits);
         assert!(
             outcomes
                 .iter()
@@ -2395,7 +2396,21 @@ fn bom_files_patch_in_the_file_coordinates() {
             "{file}: {outcomes:?}"
         );
         assert_eq!(patched, expected, "{file}");
+        // The run offers one line ignore per line and code: the first file's.
+        if let Some(ignore) = set.fixes.iter().find(|fix| {
+            fix.role == FixRole::IgnoreLine
+                && fix.edit.replacement == "// ignore: unnecessary_new\n"
+        }) {
+            ignored += 1;
+            let (patched, _) = apply_file_text(source, std::slice::from_ref(&ignore.edit));
+            assert_eq!(
+                patched,
+                format!("{bom}// ignore: unnecessary_new\n{}", &source[bom.len()..]),
+                "{file}"
+            );
+        }
     }
+    assert_eq!(ignored, 1, "one line-1 ignore row");
     std::fs::remove_dir_all(&root).ok();
 }
 

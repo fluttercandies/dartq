@@ -6,8 +6,8 @@ use super::{
     PlannerFuse, PluginFix, PluginHostError, PluginHosts, PrioritizedChange, RULES, RuleFix,
     SourceRange, anchored_edit, builtin_assists, builtin_assists_with, capacity_error, discover,
     from_imports, from_switch_cases, ignore_file_fix, ignore_line_fix, ignore_options_edit,
-    parse_unit, rejection_notice, run, semantic_fix_diagnostics, stat_capacity_error,
-    unit_features, utf16_len_of,
+    parse_unit, read_source, rejection_notice, run, semantic_fix_diagnostics, starts_with_bom,
+    stat_capacity_error, unit_features, utf16_len_of,
 };
 use dartq_source::content_hash;
 
@@ -184,15 +184,16 @@ pub fn collect_set_with_evidence(
             eprintln!("{}", rejection_notice(path));
             continue;
         }
-        // A file the engine rows came from keeps the engine's text (with
-        // the file's BOM, if any, back in front): every row of the set is
-        // computed from that one snapshot, which is what the apply stage
-        // compares the file against.
-        let text = match analyzed.remove(path) {
-            Some(text) => text,
+        // A file the engine rows came from keeps the engine's text: every
+        // row of the set is computed from that one snapshot, which is what
+        // the apply stage compares the file against. Either text is the
+        // one past the file's BOM, the analyzer's coordinates; the basis
+        // is the file's bytes, BOM included.
+        let (text, bom) = match analyzed.remove(path) {
+            Some(text) => (text, starts_with_bom(path)),
             None if !semantic_rows.is_empty() => continue,
-            None => match std::fs::read_to_string(path) {
-                Ok(text) => text,
+            None => match read_source(path) {
+                Ok(read) => read,
                 // Unreadable or non-UTF-8 target: nothing to patch.
                 Err(_) => continue,
             },
@@ -287,7 +288,11 @@ pub fn collect_set_with_evidence(
         if !applied.is_empty() || !plugin.is_empty() {
             out.push(FileFixSet {
                 path: path.display().to_string(),
-                basis: content_hash(text.as_bytes()),
+                basis: if bom {
+                    content_hash(format!("\u{FEFF}{text}").as_bytes())
+                } else {
+                    content_hash(text.as_bytes())
+                },
                 fixes: applied,
                 plugin,
             });
@@ -776,7 +781,7 @@ pub fn assists(
     if let Some(error) = stat_capacity_error(path) {
         return Err(DiscoverError::Io(error));
     }
-    let text = std::fs::read_to_string(path).map_err(|error| {
+    let (text, _) = read_source(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             DiscoverError::Missing(path.display().to_string())
         } else {

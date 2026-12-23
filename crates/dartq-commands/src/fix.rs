@@ -702,6 +702,43 @@ fn locate(text: &str, edit: &Edit) -> Option<usize> {
     }
 }
 
+/// A Dart file's leading byte order mark. The analyzer reads a file past
+/// it, so every offset and column dartq reports — diagnostics, fix rows,
+/// rename edits — counts from the first character after it, as
+/// `dart analyze` does.
+const BOM: char = '\u{FEFF}';
+
+/// `text` without its one leading BOM, and whether it had one.
+pub(crate) fn strip_bom(text: &str) -> (&str, bool) {
+    match text.strip_prefix(BOM) {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    }
+}
+
+/// Reads the Dart file at `path` as the analyzer does: past one leading
+/// BOM. The flag says whether the file opens with one.
+pub(crate) fn read_source(path: &Path) -> std::io::Result<(String, bool)> {
+    let mut text = std::fs::read_to_string(path)?;
+    let bom = text.starts_with(BOM);
+    if bom {
+        text.drain(..BOM.len_utf8());
+    }
+    Ok((text, bom))
+}
+
+/// [`apply`] over a file's text as it stands on disk: the edits count
+/// from past its leading byte order mark, which the patched text keeps.
+#[must_use]
+pub fn apply_file_text(text: &str, edits: &[Edit]) -> (String, Vec<EditOutcome>) {
+    let (body, bom) = strip_bom(text);
+    let (mut patched, outcomes) = apply(body, edits);
+    if bom {
+        patched.insert(0, BOM);
+    }
+    (patched, outcomes)
+}
+
 /// Applies `edits` to `text`: exact-position validation, then anchor
 /// re-location; overlapping edits and stale anchors are skipped. Returns
 /// the patched text plus one outcome per edit, in input order.

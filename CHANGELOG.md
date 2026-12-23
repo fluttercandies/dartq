@@ -225,8 +225,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change since, a deletion included, reports the file's rows `stale` and
   leaves it as it is, where an edit that left the anchors intact was
   applied over. A file opening with a byte order mark keeps it, and its
-  rows count it in their offsets and columns, as they did before, whether
-  or not the engine reported on the file. The write itself compares the
+  rows count their offsets and columns from past it, as `dart analyze`'s
+  diagnostics and `dartq rename`'s edits do, whether or not the engine
+  reported on the file: they counted the mark where only the lint face
+  read the file, so a fix patch's offsets there were one past the
+  diagnostic's, and a line-1 ignore comment was inserted in front of the
+  mark. The write itself compares the
   file again and replaces it by a rename, so a reader or a crash never
   sees half a file and the new content is never readable by more users
   than the old (a file with other hard links, another owner, extended
