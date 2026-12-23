@@ -22,10 +22,12 @@
 //! last.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::snapshot::{Snapshot, Stat, recorded};
 
@@ -78,13 +80,66 @@ pub(crate) fn dirs(
     kept
 }
 
+/// What a walk read of each directory: the directory's stamp, taken
+/// before the read, and the entries the walk acts on. Adding, removing or
+/// renaming an entry moves its directory's mtime and ctime, so a directory
+/// whose stamp still holds lists the same entries: a later walk
+/// ([`Pinned::take_reusing`]) re-stats them without reading it again.
+#[derive(Debug, Default)]
+pub(crate) struct Listings(FxHashMap<PathBuf, Arc<Listing>>);
+
+#[derive(Debug)]
+struct Listing {
+    stamp: [u64; 5],
+    entries: Vec<(PathBuf, Kind)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    Dir,
+    /// A recorded file.
+    File,
+    Symlink,
+}
+
+/// How recent a directory's change may be for its listing to be kept: a
+/// file system that stamps in whole seconds (two on FAT) gives a change
+/// made in the same tick as the read the stamp the read saw.
+const RACY_NS: u64 = 3_000_000_000;
+
+/// Whether a directory stamped `stamp` (a [`Stat::identity`]: size,
+/// mtime, ctime, dev, ino) changed long enough before `now` (ns since
+/// the epoch) that any later change moves its stamp.
+fn settled(stamp: [u64; 5], now: u64) -> bool {
+    stamp[1].max(stamp[2]).saturating_add(RACY_NS) < now
+}
+
 impl Pinned {
     /// Walks `dirs` (as [`dirs`] lists them).
     pub(crate) fn take(dirs: &[PathBuf]) -> Self {
-        Self {
-            dirs: dirs.par_iter().map(|path| Dir::walk(path)).collect(),
+        Self::take_reusing(dirs, &mut Listings::default())
+    }
+
+    /// [`Pinned::take`], reading again only the directories whose stamp
+    /// moved since `listings` was taken; `listings` becomes this walk's.
+    pub(crate) fn take_reusing(dirs: &[PathBuf], listings: &mut Listings) -> Self {
+        let read = Mutex::new(FxHashMap::default());
+        let pinned = Self {
+            dirs: dirs
+                .par_iter()
+                .map(|path| {
+                    let walk = Walk {
+                        visited: Mutex::new(FxHashSet::default()),
+                        last: &listings.0,
+                        read: &read,
+                    };
+                    Dir::walk(path, &walk)
+                })
+                .collect(),
             reads: crate::pubspec_paths::Observed::default(),
-        }
+        };
+        listings.0 = read.into_inner();
+        pinned
     }
 
     /// This set with what pubspec validation's `reads` show now.
@@ -185,10 +240,9 @@ fn unique() -> u64 {
 }
 
 impl Dir {
-    fn walk(path: &Path) -> Self {
-        let visited = Mutex::new(FxHashSet::default());
+    fn walk(path: &Path, walk: &Walk<'_>) -> Self {
         let mut entries = Vec::new();
-        walk(path, &visited, &mut entries);
+        walk.dir(path, &mut entries);
         entries.par_sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Self {
             path: path.to_path_buf(),
@@ -197,50 +251,92 @@ impl Dir {
     }
 }
 
-/// One directory, its subdirectories in parallel; a symlinked directory
-/// is followed once per canonical target.
-fn walk(dir: &Path, visited: &Mutex<FxHashSet<PathBuf>>, out: &mut Vec<(PathBuf, Stat)>) {
-    let Ok(read) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut dirs = Vec::new();
-    for entry in read.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
+/// One pinned directory's walk: the canonical targets of the symlinked
+/// directories it followed, the last take's listings, and this take's.
+struct Walk<'a> {
+    visited: Mutex<FxHashSet<PathBuf>>,
+    last: &'a FxHashMap<PathBuf, Arc<Listing>>,
+    read: &'a Mutex<FxHashMap<PathBuf, Arc<Listing>>>,
+}
+
+impl Walk<'_> {
+    /// One directory, its subdirectories in parallel; a symlinked
+    /// directory is followed once per canonical target.
+    fn dir(&self, dir: &Path, out: &mut Vec<(PathBuf, Stat)>) {
+        let Some(listing) = self.list(dir) else {
+            return;
         };
-        if kind.is_dir() {
-            dirs.push(path);
-            continue;
-        }
-        if kind.is_file() && !recorded(&path) {
-            continue;
-        }
-        let metadata = if kind.is_symlink() {
-            std::fs::metadata(&path)
-        } else {
-            entry.metadata()
-        };
-        let Ok(metadata) = metadata else {
-            continue;
-        };
-        if metadata.is_dir() {
-            if std::fs::canonicalize(&path).is_ok_and(|real| visited.lock().insert(real)) {
-                dirs.push(path);
+        let mut dirs = Vec::new();
+        for (path, kind) in &listing.entries {
+            let metadata = match kind {
+                Kind::Dir => {
+                    dirs.push(path.clone());
+                    continue;
+                }
+                Kind::File => std::fs::symlink_metadata(path),
+                Kind::Symlink => std::fs::metadata(path),
+            };
+            let Ok(metadata) = metadata else {
+                continue;
+            };
+            if metadata.is_dir() {
+                if std::fs::canonicalize(path).is_ok_and(|real| self.visited.lock().insert(real)) {
+                    dirs.push(path.clone());
+                }
+            } else if metadata.is_file() && recorded(path) {
+                out.push((path.clone(), Stat::of(&metadata)));
             }
-        } else if metadata.is_file() && recorded(&path) {
-            out.push((path, Stat::of(&metadata)));
         }
+        let nested: Vec<Vec<(PathBuf, Stat)>> = dirs
+            .par_iter()
+            .map(|dir| {
+                let mut nested = Vec::new();
+                self.dir(dir, &mut nested);
+                nested
+            })
+            .collect();
+        out.extend(nested.into_iter().flatten());
     }
-    let nested: Vec<Vec<(PathBuf, Stat)>> = dirs
-        .par_iter()
-        .map(|dir| {
-            let mut nested = Vec::new();
-            walk(dir, visited, &mut nested);
-            nested
-        })
-        .collect();
-    out.extend(nested.into_iter().flatten());
+
+    /// The entries of `dir` the walk acts on: the last take's listing
+    /// while the directory's stamp holds, else a fresh read. A listing
+    /// whose stamp is too recent to tell a later change apart is not kept.
+    fn list(&self, dir: &Path) -> Option<Arc<Listing>> {
+        let stamp = Stat::of(&std::fs::metadata(dir).ok()?).identity();
+        if let Some(last) = self.last.get(dir).filter(|last| last.stamp == stamp) {
+            self.read.lock().insert(dir.to_path_buf(), Arc::clone(last));
+            return Some(Arc::clone(last));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            });
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            let kind = if kind.is_dir() {
+                Kind::Dir
+            } else if kind.is_symlink() {
+                Kind::Symlink
+            } else if kind.is_file() && recorded(&path) {
+                Kind::File
+            } else {
+                continue;
+            };
+            entries.push((path, kind));
+        }
+        let listing = Arc::new(Listing { stamp, entries });
+        if settled(stamp, now) {
+            self.read
+                .lock()
+                .insert(dir.to_path_buf(), Arc::clone(&listing));
+        }
+        Some(listing)
+    }
 }
 
 #[cfg(test)]

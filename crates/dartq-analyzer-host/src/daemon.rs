@@ -587,6 +587,9 @@ struct Host {
     /// A live capture found the pinned inputs moved since the server
     /// started: the next ask restarts it.
     pinned_moved: bool,
+    /// What the last ask's re-stat of the pinned inputs read of their
+    /// directories: the next one reads only those that moved.
+    pinned_listings: crate::pinned::Listings,
     /// The live server's capture, loading beside its analysis
     /// ([`Host::live_capture`]), with the digest it was started for.
     capturing: Option<(
@@ -712,6 +715,7 @@ impl Host {
             live_saved: None,
             server_pinned: None,
             pinned_moved: false,
+            pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
             plugin_tree: None,
             record_saved: None,
@@ -1722,6 +1726,7 @@ impl Host {
             .primed()
             .then(|| self.freshness.plan().links.clone());
         let freshness = &mut self.freshness;
+        let listings = &mut self.pinned_listings;
         let (diff, pinned) = rayon::join(
             || {
                 if skip {
@@ -1730,7 +1735,7 @@ impl Host {
                     freshness.check_deferred(&roots)
                 }
             },
-            || dirs.map(|(dirs, reads)| Pinned::take(&dirs).reading(&reads)),
+            || dirs.map(|(dirs, reads)| Pinned::take_reusing(&dirs, listings).reading(&reads)),
         );
         let pinned = pinned.or_else(|| {
             (live && self.freshness.primed())

@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and each child's log, with its peak RSS and exit code, lands in
   `target/evidence/release/`. The bench's cap is 4 GiB (it was given in
   bytes where KiB are read).
+- A live resident daemon's ask re-stats the pinned inputs (the pub-cache
+  packages and the SDK's `lib/`) without listing their folders again:
+  a folder whose mtime, ctime and inode still hold has the entries it
+  had, so only its recorded files are re-stat'ed (a folder changed in the
+  last 3 s is listed again, for file systems that stamp in whole
+  seconds). This more than pays for the re-stat of every recorded file
+  each check now makes. The daemon-less restore re-stats the recorded
+  files while it waits for the event history instead of after it.
 
 ### Fixed
 
