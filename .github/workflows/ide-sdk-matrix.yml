@@ -172,7 +172,7 @@ jobs:
               echo "::notice::$count x $line"
             done
           if grep -oE 'skipped: .*$' "$LOGS/live.log" \
-              | grep -vE 'is not a verified line|is not 3\.[0-9]+$|no DARTQ_SETTLE_BENCH' >/dev/null; then
+              | grep -vE 'is not a verified line|is not a plugin sidecar line|is not 3\.[0-9]+$|no DARTQ_SETTLE_BENCH' >/dev/null; then
             echo "::error::a live test skipped for a reason other than the version gate"
             exit 1
           fi

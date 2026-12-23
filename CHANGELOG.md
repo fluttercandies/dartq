@@ -74,7 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dartq ide status` lists a `next` step for each refusal the user can act
   on, and `--stats` appends it to its `ide not used` line.
 - The IDE SDK matrix: the live tests' skip audit reads skips where
-  `--nocapture` prints them and passes a run that skips nothing; on a
+  `--nocapture` prints them, passes a run that skips nothing and counts
+  the plugin sidecar's line gate as a version gate; on a
   case-sensitive file system the path-identity test checks that two names
   differing by case answer instead of skipping; `ide_proxy_signals` runs
   on 3.11 without a sidecar; a parity step on a line refused at the
