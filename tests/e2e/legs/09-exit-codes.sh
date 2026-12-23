@@ -67,9 +67,17 @@ legs_09_run() {
   assert_eq "$DQ_RC" 64 "compat on a missing file is usage"
   run_dartq_in rc-rename "$base/syn" rename "lib/gone.dart:1:1" --new-name x --sdk "$base/sdk"
   assert_eq "$DQ_RC" 64 "rename on a missing file is usage"
-  # session: no SDK source at all.
-  local sess_rc=0
-  ( cd "$base/syn" && unset DART_SDK && exec "$DARTQ" session start "$base/syn" ) \
+  # session: no SDK source at all. Discovery reaches past $DART_SDK — the
+  # `dart` on PATH ($DARTQ_DART first), an `.fvmrc` walking upward, the
+  # fvm default and the global dartq.yaml under $HOME — and, with none of
+  # them, to a live session's own SDK. So the run gets an empty PATH
+  # folder, an empty HOME and a fresh tree no session serves (the scratch
+  # trees hold no `.fvmrc` or dartq.yaml of their own).
+  local sess_rc=0 bare="$base/no-sdk"
+  make_pkg "$bare/pkg" "rc_no_sdk"
+  mkdir -p "$bare/bin" "$bare/home"
+  ( cd "$bare/pkg" && exec env -u DART_SDK -u DARTQ_DART -u FLUTTER_ROOT \
+      PATH="$bare/bin" HOME="$bare/home" "$DARTQ" session start "$bare/pkg" ) \
     >"$EVIDENCE/rc-sess.out" 2>"$EVIDENCE/rc-sess.err" || sess_rc=$?
   assert_eq "$sess_rc" 64 "session start without any SDK source is usage"
   # events: an unknown handle.
