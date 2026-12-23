@@ -19,8 +19,8 @@
 # dependency's API change, an input file the plugin read (live host and
 # dead daemon alike) or a plugin whose code reads the clock invalidates.
 #
-# Needs the real Dart SDK on a verified line (3.12.x) and
-# analysis_server_plugin 0.3.14 in the pub cache (`dart pub get --offline`
+# Needs the real Dart SDK on a verified line (3.12.x or 3.13.x) and that
+# line's analysis_server_plugin in the pub cache (`dart pub get --offline`
 # resolves the fixture); otherwise SKIP.
 
 # The (severity, code, file, line, column, message) set of one
@@ -99,10 +99,15 @@ legs_12_run() {
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
     return
   fi
+  # The plugin's dependencies on each verified line: what a project on
+  # that SDK resolves (`analysis_server_plugin` 0.3.14 on 3.12, 0.3.26 or
+  # 0.3.27 on 3.13).
+  local asp analyzer
   case "$(head -1 "$DARTQ_DART_SDK/version")" in
-    3.12.*) ;;
+    3.12.*) asp='^0.3.14' analyzer='^12.1.0' ;;
+    3.13.*) asp='^0.3.26' analyzer='^14.7.0' ;;
     *)
-      skip "Dart $(head -1 "$DARTQ_DART_SDK/version") is not the verified 3.12 line"
+      skip "Dart $(head -1 "$DARTQ_DART_SDK/version") is not a verified line (3.12, 3.13)"
       return
       ;;
   esac
@@ -117,13 +122,13 @@ environment:
     diagnostics:
       no_foo: warning
 '
-  wf "$ws/tools/probe_lints/pubspec.yaml" 'name: probe_lints
+  wf "$ws/tools/probe_lints/pubspec.yaml" "name: probe_lints
 environment:
   sdk: ^3.12.0
 dependencies:
-  analysis_server_plugin: ^0.3.14
-  analyzer: ^12.1.0
-'
+  analysis_server_plugin: $asp
+  analyzer: $analyzer
+"
   wf "$ws/tools/probe_lints/lib/main.dart" "import 'package:analysis_server_plugin/plugin.dart';
 import 'package:analysis_server_plugin/registry.dart';
 import 'package:analyzer/analysis_rule/analysis_rule.dart';

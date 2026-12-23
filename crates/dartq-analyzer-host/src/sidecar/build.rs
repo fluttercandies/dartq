@@ -19,12 +19,13 @@
 //! store (upstream's own comment says the plugin process should use
 //! one), with the per-library result cache (`result_cache.dart`) hooked
 //! around the rules and `_analyzeLibrary` (0.3.14), or the settle barrier
-//! with its result cache (`settle.dart`, 0.3.26 and 0.3.27). An absent
-//! byte-store anchor leaves a 0.3.14 copy unpatched — the host is then
-//! upstream's byte for byte, only hungrier; an absent cache hook anchor
-//! leaves the cache out. The build records in `result-cache` whether the
-//! host may serve it: not when plugin code names an input the host
-//! cannot record ([`UNOBSERVABLE`]).
+//! with its result cache (`settle.dart`, 0.3.26 and 0.3.27). A 0.3.14
+//! copy any of whose anchors moved builds no host: without its hooks a
+//! long-lived host records no file its plugins read and keeps a dropped
+//! part's rows. An absent settle cache anchor leaves the cache out. The
+//! build records in `result-cache` whether the host may serve it: not
+//! when plugin code names an input the host cannot record
+//! ([`UNOBSERVABLE`]).
 //!
 //! Locks: `<key>.lock` (exclusive) serializes a key's builders
 //! machine-wide; `<id>.lock` is held shared by every running host of an
@@ -58,7 +59,8 @@ const HOST_FORM: &str = "dartaotruntime bin/host.aot";
 ///   caused — `_handleAnalysisSetContextRoots` and `_handleContentChanged`
 ///   await `_analyzeLibraries` / `_handleAffectedFiles`, which analyze
 ///   every affected library (`applyPendingFileChanges`) and send its
-///   `analysis.errors` before returning. The result cache hooks in.
+///   `analysis.errors` before returning. The result cache hooks in, all
+///   of them required.
 /// * 0.3.26 (Dart 3.13): requests only hand the driver its work
 ///   (`driver.addFile` / `changeFile`) and the pushes follow from the
 ///   scheduler's events (`_handleErrorsResult`, `_handleResolvedUnit`),
@@ -143,13 +145,6 @@ const CACHE_HOOKS: &[(&str, usize, &str)] = &[
     // A library the cache served has no fix or assist state
     // (`_recentState`): `edit.getFixes` / `edit.getAssists` record it
     // with upstream's own analysis first.
-    // The driver resolved the library itself (its bundle did not stand,
-    // or a priority file): the cache asks before upstream resolves again.
-    (
-        "    _filesBeingAnalyzed[unitResult.path] = session;\n    try {\n",
-        1,
-        "    _filesBeingAnalyzed[unitResult.path] = session;\n    try {\n      if (_dartqServeResolved(analysisContext, unitResult.path)) return;\n",
-    ),
     (
         "    var recentState = _recentState[path];\n",
         2,
@@ -731,7 +726,10 @@ fn compile(plan: &Plan, sdk: &Sdk, dir: &Path, pubspec: &str, lock: &str) -> Res
     copy_package(&asp, &copy)?;
     let server = copy.join("lib").join("src").join("plugin_server.dart");
     let verdict = match hooks {
-        Hooks::Cache => verdict(patch(&server)?, || unobservable(plan, &config)),
+        Hooks::Cache => {
+            patch(&server)?;
+            verdict(true, || unobservable(plan, &config))
+        }
         Hooks::Settle => {
             let cache = patch_settle(&server)?;
             write(&dir.join(BARRIER), "settle\n")?;
@@ -1003,43 +1001,38 @@ fn copy_package(from: &Path, to: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The byte-store patch, or nothing when an anchor moved; `Ok(true)`
-/// when the result cache's hooks went in with it.
-fn patch(file: &Path) -> Result<bool, Failure> {
+/// The byte-store patch and every result-cache hook, or a fixed failure:
+/// a long-lived 0.3.14 host needs the hooks to record the files its
+/// plugins read and to clear a part no library includes anymore, which
+/// upstream's server (built for a process per analysis) does neither of.
+fn patch(file: &Path) -> Result<(), Failure> {
     let text = std::fs::read_to_string(file)
         .map_err(|error| transient(format!("{}: {error}", file.display())))?;
-    let Some((patched, cache)) = patched(&text) else {
-        return Ok(false);
-    };
-    write(file, &patched)?;
-    Ok(cache)
+    let patched =
+        patched(&text).ok_or_else(|| Failure::Fixed("the result cache's anchors moved".into()))?;
+    write(file, &patched)
 }
 
-/// The byte-store patch, plus the result cache when every hook's anchor
-/// occurs exactly as often as expected (else the byte-store patch alone,
-/// the host as before). `None` when a byte-store anchor moved.
-fn patched(text: &str) -> Option<(String, bool)> {
-    if text.matches(PATCH_ANCHOR).count() != 1 || text.matches(PATCH_IMPORT_ANCHOR).count() != 1 {
+/// [`patch`]'s text: `None` unless every anchor occurs exactly as often
+/// as listed.
+fn patched(text: &str) -> Option<String> {
+    let anchored = text.matches(PATCH_ANCHOR).count() == 1
+        && text.matches(PATCH_IMPORT_ANCHOR).count() == 1
+        && CACHE_HOOKS
+            .iter()
+            .all(|(anchor, count, _)| text.matches(anchor).count() == *count);
+    if !anchored {
         return None;
     }
     let mut text = text.replace(PATCH_ANCHOR, PATCH_WITH);
-    let cache = CACHE_HOOKS
-        .iter()
-        .all(|(anchor, count, _)| text.matches(anchor).count() == *count);
-    let mut imports = String::from(PATCH_IMPORTS);
-    let mut tail = String::from(PATCH_TAIL);
-    if cache {
-        for (anchor, _, with) in CACHE_HOOKS {
-            text = text.replace(anchor, with);
-        }
-        imports.push_str(CACHE_IMPORTS);
-        tail.push_str(CACHE_TAIL);
+    for (anchor, _, with) in CACHE_HOOKS {
+        text = text.replace(anchor, with);
     }
     let text = text.replace(
         PATCH_IMPORT_ANCHOR,
-        &format!("{PATCH_IMPORT_ANCHOR}{imports}"),
+        &format!("{PATCH_IMPORT_ANCHOR}{PATCH_IMPORTS}{CACHE_IMPORTS}"),
     );
-    Some((format!("{text}{tail}"), cache))
+    Some(format!("{text}{PATCH_TAIL}{CACHE_TAIL}"))
 }
 
 /// The byte-store patch and every settle hook, or a fixed failure: a
@@ -1570,27 +1563,11 @@ mod tests {
         assert!(!main.contains("@plugins") && !main.contains("@imports"));
     }
 
-    /// The patch swaps exactly the null store and adds its helper; a
-    /// moved anchor leaves upstream's text untouched.
+    /// The 0.3.14 patch needs the byte store's anchors and every result
+    /// cache hook's, each exactly as often as listed: one missing or
+    /// doubled builds no host.
     #[test]
-    fn the_byte_store_patch_needs_its_anchors() {
-        let upstream = "import 'package:analyzer/src/dart/analysis/byte_store.dart';\nclass P {\n  late final ByteStore _byteStore = MemoryCachingByteStore(\n    NullByteStore(),\n    1024 * 1024 * 256,\n  );\n}\n";
-        let (out, cache) = patched(upstream).expect("anchored");
-        assert!(!cache, "no hook anchors: the byte store alone");
-        assert!(out.contains("    _dartqByteStore(),\n    1024 * 1024 * 256,"));
-        assert!(out.contains("import 'dart:io' as dartq_io;"));
-        assert!(!out.contains("dartq_fine"));
-        assert!(out.ends_with(PATCH_TAIL));
-        assert_eq!(
-            patched(&upstream.replace("NullByteStore(),", "Other(),")),
-            None
-        );
-    }
-
-    /// The result cache goes in only when every hook's anchor occurs as
-    /// often as expected; otherwise the host is the byte-store patch's.
-    #[test]
-    fn the_result_cache_needs_every_hook_anchor() {
+    fn the_cache_patch_needs_every_anchor() {
         let mut upstream = String::from(
             "import 'package:analyzer/src/dart/analysis/byte_store.dart';\nclass P {\n  late final ByteStore _byteStore = MemoryCachingByteStore(\n    NullByteStore(),\n    1024 * 1024 * 256,\n  );\n",
         );
@@ -1600,8 +1577,9 @@ mod tests {
             }
         }
         upstream.push_str("}\n");
-        let (out, cache) = patched(&upstream).expect("anchored");
-        assert!(cache);
+        let out = patched(&upstream).expect("anchored");
+        assert!(out.contains("    _dartqByteStore(),\n    1024 * 1024 * 256,"));
+        assert!(out.contains("import 'dart:io' as dartq_io;"));
         for (anchor, _, with) in CACHE_HOOKS {
             assert!(out.contains(with), "{with}");
             assert!(!out.contains(anchor) || with.contains(anchor), "{anchor}");
@@ -1609,15 +1587,56 @@ mod tests {
         assert!(
             out.contains("import 'package:analyzer/src/fine/requirements.dart' as dartq_fine;")
         );
-        assert!(out.ends_with(CACHE_TAIL));
+        assert!(out.ends_with(&format!("{PATCH_TAIL}{CACHE_TAIL}")));
+        assert_eq!(
+            patched(&upstream.replace("NullByteStore(),", "Other(),")),
+            None
+        );
         for (anchor, _, _) in CACHE_HOOKS {
-            let moved = upstream.replacen(anchor, "", 1);
-            let (out, cache) = patched(&moved).expect("the byte store still anchors");
-            assert!(!cache, "{anchor}");
-            assert!(out.ends_with(PATCH_TAIL) && !out.contains("_dartqRulesBegin"));
+            assert_eq!(patched(&upstream.replacen(anchor, "", 1)), None, "{anchor}");
         }
         let doubled = format!("{upstream}{}", CACHE_HOOKS[0].0);
-        assert!(!patched(&doubled).expect("anchored").1, "an anchor twice");
+        assert_eq!(patched(&doubled), None, "an anchor twice");
+    }
+
+    /// Against the pub cache's `plugin_server.dart` of every verified
+    /// 0.3.14-style version, when present: every anchor holds, and the
+    /// rules run between the recorder's begin and end.
+    #[test]
+    fn the_cache_anchors_hold_on_every_verified_version() {
+        let Some(cache) = crate::snapshot::pub_cache() else {
+            return;
+        };
+        for (_, version, hooks) in VERIFIED {
+            if *hooks != Hooks::Cache {
+                continue;
+            }
+            let path = format!("analysis_server_plugin-{version}/lib/src/plugin_server.dart");
+            let text = ["hosted/pub.dev", "hosted/pub.flutter-io.cn"]
+                .iter()
+                .find_map(|host| std::fs::read_to_string(cache.join(host).join(&path)).ok());
+            let Some(text) = text else {
+                eprintln!("skipped: no analysis_server_plugin {version} in the pub cache");
+                continue;
+            };
+            let out = patched(&text).unwrap_or_else(|| panic!("every anchor holds on {version}"));
+            let begin = out
+                .find("var dartqRules = _dartqRulesBegin(libraryResult);")
+                .expect("begin");
+            let end = out
+                .find("_dartqRulesEnd(libraryPath, libraryResult, dartqRules);")
+                .expect("end");
+            assert!(begin < end, "{version}");
+            assert!(out[begin..end].contains("runZonedGuarded("), "{version}");
+            assert!(
+                out.contains("var analysisErrorsByPath = await _dartqAnalysisErrors("),
+                "{version}"
+            );
+            assert!(
+                patched_settle(&text).is_none(),
+                "no settle barrier on {version}"
+            );
+        }
     }
 
     /// The settle patch needs every anchor exactly as often as listed —
@@ -1760,10 +1779,7 @@ mod tests {
                 rules.contains("_computeDiagnosticsFromPlugin("),
                 "{version}"
             );
-            assert!(
-                !patched(&text).expect("the byte store anchors").1,
-                "no result cache on {version}"
-            );
+            assert!(patched(&text).is_none(), "no 0.3.14 host on {version}");
         }
     }
 

@@ -156,6 +156,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analyzed one at all (it compared lengths and the renamed sites) and
   writes the same way, and so do `dartq init` and the `dartq ide`
   edits of editor settings and `dartq.yaml`.
+- On Dart 3.12 the plugin sidecar's host runs with its result cache
+  again: a hook meant for the 3.13 plugin server had been added to the
+  3.12 one's, whose anchor that server lacks, so every 3.12 host was
+  built without its hooks. Such a host recorded no file a plugin read
+  (an edit of one kept the old rows under a live host) and kept the
+  rows of a part its library dropped, where `dart analyze` reports none.
+  A 3.12 host whose hooks cannot all go in is no longer built: the run
+  takes the analysis server's own plugins.
 
 ## [0.1.38] - 2026-12-22
 
