@@ -189,9 +189,19 @@ fn renamed(
 fn sibling(real: &Path, current: Option<&fs::Metadata>) -> io::Result<(PathBuf, fs::File)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let parent = real.parent().unwrap_or_else(|| Path::new("."));
-    let name = real
+    // The name is cut to keep the sibling's within the 255 bytes (or
+    // characters) file systems allow; the process id and the counter
+    // alone keep it apart.
+    let mut name = real
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    if name.len() > 128 {
+        let cut = (0..=128)
+            .rev()
+            .find(|&at| name.is_char_boundary(at))
+            .unwrap_or(0);
+        name.truncate(cut);
+    }
     let tmp = parent.join(format!(
         ".{name}.dartq-{}-{}.tmp",
         std::process::id(),
@@ -636,6 +646,25 @@ mod tests {
         let other = linked(Err(io::Error::other("disk")), &dir.join("x.dart"), b"x");
         assert_eq!(other.expect_err("other").kind(), io::ErrorKind::Other);
         assert!(!dir.join("x.dart").exists());
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A name at the file systems' 255-character limit still gets a
+    /// sibling.
+    #[test]
+    fn longest_names_get_a_sibling() {
+        let dir = scratch("longname");
+        let file = dir.join(format!("{}.dart", "a".repeat(250)));
+        assert_eq!(
+            replace_if_unchanged(&file, None, b"born").expect("create"),
+            Replaced::Written
+        );
+        assert_eq!(
+            replace_if_unchanged(&file, Some(b"born"), b"grown").expect("write"),
+            Replaced::Written
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"grown");
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
         fs::remove_dir_all(&dir).ok();
     }
