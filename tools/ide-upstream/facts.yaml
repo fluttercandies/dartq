@@ -745,3 +745,23 @@ facts:
       - in: pub:analysis_server_plugin
         path: lib/src/plugin_server.dart
         text: "    NullByteStore(),\n    1024 * 1024 * 256,"
+
+  # ------------------------------------------------------------- dartdev
+  - id: dartdev.context-offsets-zero
+    summary: >-
+      3.14+: dartdev's json format prints every context message's offset
+      and end offset as 0: it reads the diagnostics over LSP, whose
+      related information carries no offset, and computes them in the
+      file named by location.uri.toString(), a file: URI no file read
+      opens.
+    routes: [core-lsp, core-legacy, offload-lsp, offload-legacy]
+    since: 3.14.0-0
+    dartq:
+      - crates/dartq-analyzer-host/src/report.rs zeroes_context_offsets
+    anchors:
+      - path: pkg/dartdev/lib/src/commands/analyze.dart
+        symbol: AnalyzeCommand/emitJsonFormat
+      - path: pkg/dartdev/lib/src/commands/analyze.dart
+        symbol: AnalyzeCommand/getOffset
+      - path: pkg/dartdev/lib/src/commands/analyze.dart
+        symbol: AnalyzeCommand/getLineInfo

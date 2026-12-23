@@ -75,13 +75,23 @@ impl Row {
 /// the file it names by `location.uri.toString()` — a `file:` URI, which
 /// no file read opens — so both are 0 (upstream Dart SDK source,
 /// `pkg/dartdev/lib/src/commands/analyze.dart`, `emitJsonFormat` and
-/// `getOffset`, 3.14.5 through the main branch of 2026-12-22). The json
-/// face's bytes are `dart analyze`'s, so the rows of such an SDK carry
-/// the same zeros.
+/// `getOffset`). The json face's bytes are `dart analyze`'s, so the rows
+/// of such an SDK carry the same zeros.
+///
+/// The versions are `ZEROED_CONTEXT_OFFSETS`: the upstream fact
+/// `dartdev.context-offsets-zero` (`tools/ide-upstream/facts.yaml`) that
+/// CI checks against every SDK's source, so an upstream change of those
+/// declarations fails the check; its `since`/`until` and these bounds
+/// are held equal by a test.
 #[must_use]
 pub fn zeroes_context_offsets(version: crate::support::Version) -> bool {
-    version >= crate::support::Version(3, 14, 0)
+    let (since, until) = ZEROED_CONTEXT_OFFSETS;
+    version >= since && until.is_none_or(|until| version < until)
 }
+
+/// `>= since`, `< until` (`None`: no release fixed it yet).
+const ZEROED_CONTEXT_OFFSETS: (crate::support::Version, Option<crate::support::Version>) =
+    (crate::support::Version(3, 14, 0), None);
 
 /// An `AnalysisError` or context-message location. The line and column
 /// fields are optional in the protocol; dartdev prints them as `null`.
@@ -370,6 +380,33 @@ pub fn parse_envelope(line: &str) -> Option<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The bounds are the upstream fact's: a fix upstream moves the fact's
+    /// `until`, and this test then asks for the code's.
+    #[test]
+    fn zeroed_context_offsets_follow_the_upstream_fact() {
+        let facts = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tools/ide-upstream/facts.yaml"
+        ))
+        .expect("facts.yaml");
+        let fact = facts
+            .split("\n  - id: ")
+            .find(|fact| fact.starts_with("dartdev.context-offsets-zero\n"))
+            .expect("the fact");
+        let bound = |key: &str| {
+            fact.lines()
+                .find_map(|line| line.trim().strip_prefix(key))
+                .map(|value| {
+                    let release = value.trim().split('-').next().expect("version");
+                    crate::support::Version::parse(release).expect("a version")
+                })
+        };
+        assert_eq!(
+            (bound("since:").expect("since"), bound("until:")),
+            ZEROED_CONTEXT_OFFSETS
+        );
+    }
 
     /// An `analysis.errors` row as the server sends it: correction,
     /// documentation url and one context message.
