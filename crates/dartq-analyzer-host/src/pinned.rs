@@ -349,16 +349,19 @@ impl Pinned {
     /// ctime, device, inode) into `hasher`: two sets that fold alike saw
     /// no write in between.
     pub(crate) fn fold(&self, hasher: &mut blake3::Hasher) {
+        // One update over every leg.
+        let mut legs = Vec::with_capacity(self.len() * 128);
         for dir in &self.dirs {
-            crate::add(hasher, dir.path.as_os_str().as_encoded_bytes());
-            hasher.update(&(dir.entries.len() as u64).to_le_bytes());
+            crate::put(&mut legs, dir.path.as_os_str().as_encoded_bytes());
+            legs.extend_from_slice(&(dir.entries.len() as u64).to_le_bytes());
             for (path, stat) in &dir.entries {
-                crate::add(hasher, path.as_os_str().as_encoded_bytes());
+                crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
                 for leg in stat.identity() {
-                    hasher.update(&leg.to_le_bytes());
+                    legs.extend_from_slice(&leg.to_le_bytes());
                 }
             }
         }
+        hasher.update(&legs);
         self.fold_reads(hasher);
     }
 

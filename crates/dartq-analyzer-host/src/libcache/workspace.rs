@@ -163,12 +163,15 @@ fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
             .as_deref()
             .map_or(&b"-"[..], |cache| cache.as_os_str().as_encoded_bytes()),
     );
+    // One update over every entry's legs.
+    let mut legs = Vec::with_capacity(snapshot.len() * 128);
     for (path, stat) in snapshot.entries() {
-        add(&mut hasher, path.as_os_str().as_encoded_bytes());
+        crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
         for leg in stat.identity() {
-            hasher.update(&leg.to_le_bytes());
+            legs.extend_from_slice(&leg.to_le_bytes());
         }
     }
+    hasher.update(&legs);
     inputs.pinned.fold(&mut hasher);
     finish(&hasher)
 }
@@ -719,12 +722,6 @@ fn add(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     crate::add(hasher, bytes);
 }
 
-/// [`add`]'s leg appended to `out`, for a hasher to take later.
-fn put(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(bytes);
-}
-
 fn finish(hasher: &blake3::Hasher) -> Hash {
     let mut out = [0u8; 16];
     out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -1048,8 +1045,8 @@ fn environment(
         .filter(|(file, _)| !file.dart)
         .map(|(file, bytes)| {
             let mut legs = Vec::new();
-            put(&mut legs, file.rel.as_bytes());
-            put(&mut legs, &file.hash);
+            crate::put(&mut legs, file.rel.as_bytes());
+            crate::put(&mut legs, &file.hash);
             let name = file.path.file_name().and_then(|name| name.to_str());
             if name.is_some_and(|name| name.starts_with("analysis_options")) {
                 includes(&mut legs, &file.path, bytes, configs, resolver, 0)?;
@@ -1136,7 +1133,7 @@ fn includes(
         Some(_) => return Err(Uncacheable::new("an include that is not a uri")),
     };
     for uri in uris {
-        put(out, uri.as_bytes());
+        crate::put(out, uri.as_bytes());
         let targets: Vec<PathBuf> = if let Some(rest) = uri.strip_prefix("package:") {
             let Some((name, rest)) = rest.split_once('/') else {
                 continue;
@@ -1157,9 +1154,9 @@ fn includes(
                 // includes join from its own entry.
                 continue;
             }
-            put(out, target.as_os_str().as_encoded_bytes());
+            crate::put(out, target.as_os_str().as_encoded_bytes());
             let print = fingerprint(&target);
-            put(out, &print);
+            crate::put(out, &print);
             if print.first() == Some(&b'f')
                 && let Ok(bytes) = std::fs::read(&target)
             {
@@ -1211,13 +1208,13 @@ fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Unc
             None => string.as_str(),
         };
         let target = lexical(&dir.join(literal));
-        put(out, string.as_bytes());
+        crate::put(out, string.as_bytes());
         let kind = std::fs::metadata(&target);
         match kind {
-            Ok(meta) if meta.is_dir() => put(out, &list(&target)),
-            Ok(_) => put(out, b"f"),
+            Ok(meta) if meta.is_dir() => crate::put(out, &list(&target)),
+            Ok(_) => crate::put(out, b"f"),
             Err(_) => {
-                put(out, b"n");
+                crate::put(out, b"n");
                 // Only an asset is looked up among its directory's
                 // resolution variants.
                 if !assets.contains(&string) {
@@ -1230,11 +1227,11 @@ fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Unc
                     continue;
                 }
                 let names = list(parent);
-                put(out, &names);
+                crate::put(out, &names);
                 for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
                     if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                         let variant = entry.path().join(name);
-                        put(out, &[u8::from(variant.exists())]);
+                        crate::put(out, &[u8::from(variant.exists())]);
                     }
                 }
             }

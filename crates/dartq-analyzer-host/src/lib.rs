@@ -325,6 +325,14 @@ pub(crate) fn add(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+/// [`add`]'s leg appended to `out`, for one hasher update over many legs
+/// later: blake3 hashes a long input many chunks at a time, short ones a
+/// block at a time.
+pub(crate) fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
 const DAEMONS: &str = "daemons";
 const CACHES: &str = "caches";
 /// The roots a server cache was built for, written beside it for [`sweep`].

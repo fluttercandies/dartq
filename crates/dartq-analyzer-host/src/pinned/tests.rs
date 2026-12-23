@@ -399,3 +399,27 @@ fn the_early_take_holds_only_for_the_folders_it_walked() {
     assert_eq!(digest(&pinned), digest(&Pinned::take(&second)), "a retake");
     assert_eq!(super::Listings::load(&file).dirs(), second.as_slice());
 }
+
+/// The fold hashes one buffer of every leg: the digest of the legs
+/// hashed one by one.
+#[test]
+fn the_fold_is_the_digest_of_each_leg_in_turn() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(dir.path()).expect("canonical");
+    let (app, _, sdk) = tree(&base);
+    let snapshot = Snapshot::take(std::slice::from_ref(&app), None, &sdk);
+    let pinned = Pinned::take(&dirs(&snapshot, None, &sdk, &sdk));
+    let mut serial = blake3::Hasher::new();
+    for dir in &pinned.dirs {
+        crate::add(&mut serial, dir.path.as_os_str().as_encoded_bytes());
+        serial.update(&(dir.entries.len() as u64).to_le_bytes());
+        for (path, stat) in &dir.entries {
+            crate::add(&mut serial, path.as_os_str().as_encoded_bytes());
+            for leg in stat.identity() {
+                serial.update(&leg.to_le_bytes());
+            }
+        }
+    }
+    pinned.fold_reads(&mut serial);
+    assert_eq!(digest(&pinned), *serial.finalize().as_bytes());
+}
