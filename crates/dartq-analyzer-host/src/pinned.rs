@@ -326,23 +326,22 @@ impl Pinned {
     }
 
     /// The stamps an answered-turn record pins, as
-    /// [`Snapshot::stamps`] spells them.
-    pub(crate) fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64, u64, u64)> {
-        let mut stamps: Vec<_> = self
-            .entries()
-            .map(|(path, stat)| {
-                let (size, mtime, dev, ino, access, gid) = stat.stamp();
-                (path.to_path_buf(), size, mtime, dev, ino, access, gid)
-            })
-            .collect();
-        for (path, seen) in &self.reads.seen {
+    /// [`Snapshot::stamp_legs`] spells them.
+    pub(crate) fn stamp_legs(&self) -> impl Iterator<Item = (&Path, [u64; 6])> {
+        let files = self.entries().map(|(path, stat)| {
+            let (size, mtime, dev, ino, access, gid) = stat.stamp();
+            (path, [size, mtime, dev, ino, access, gid])
+        });
+        let seen = self.reads.seen.iter().map(|(path, seen)| {
             let [kind, dev, ino, mtime] = seen.legs();
-            stamps.push((path.clone(), kind, mtime, dev, ino, 0, 0));
-        }
-        if let Some(pubspec) = &self.reads.unparsed {
-            stamps.push((pubspec.clone(), u64::MAX, unique(), 0, 0, 0, 0));
-        }
-        stamps
+            (path.as_path(), [kind, mtime, dev, ino, 0, 0])
+        });
+        let unparsed = self
+            .reads
+            .unparsed
+            .iter()
+            .map(|pubspec| (pubspec.as_path(), [u64::MAX, unique(), 0, 0, 0, 0]));
+        files.chain(seen).chain(unparsed)
     }
 
     /// Folds every directory and every file's identity (size, mtime,

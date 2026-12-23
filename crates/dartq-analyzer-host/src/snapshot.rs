@@ -1058,6 +1058,15 @@ impl Snapshot {
             .collect()
     }
 
+    /// [`Snapshot::stamps`] without the copies: each recorded path with
+    /// its stamp legs.
+    pub(crate) fn stamp_legs(&self) -> impl Iterator<Item = (&Path, [u64; 6])> {
+        self.0.iter().map(|entry| {
+            let (size, mtime, dev, ino, access, gid) = entry.stat.stamp();
+            (&*entry.path, [size, mtime, dev, ino, access, gid])
+        })
+    }
+
     /// Each recorded path's library-cache identity ([`Stat::identity`]),
     /// in [`Snapshot::stamps`]' order.
     pub(crate) fn identities(&self) -> Vec<[u64; 5]> {

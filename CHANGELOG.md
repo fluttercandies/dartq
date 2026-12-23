@@ -119,6 +119,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
+- An answered-turn record pins the digest of the stamp set it was
+  rendered under instead of the set itself: a daemon-less probe compares
+  one header line rather than parsing a stamps line of every recorded
+  and pinned file (6.5 MB of JSON over 41k files), and a record is that
+  much smaller to write. Records of the earlier format are a decode miss
+  and are reclaimed like any foreign record.
 - Finding the analysis root of a run started at a workspace root no
   longer loads every member's pubspec: a root met first is the root
   whatever its members hold (8 ms of every run over 82 members).

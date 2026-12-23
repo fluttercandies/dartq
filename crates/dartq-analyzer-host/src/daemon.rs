@@ -558,7 +558,7 @@ struct Host {
     /// every ask whose probe did not walk (server live, baseline primed,
     /// or the family off), and consumed by the one persist a served
     /// render writes.
-    record_capture: Option<Stamps>,
+    record_capture: Option<StampsDigest>,
     /// Whether the library cache is on ([`crate::libcache`]): the env
     /// switch over the dartq.yaml key, resolved once at start.
     libraries: bool,
@@ -607,7 +607,7 @@ struct Host {
     /// — the quiet-turn elision: an identical figure over an unchanged
     /// tree rewrites the bytes already on disk, so the write is skipped
     /// until it moves.
-    record_saved: Option<([u8; 16], u64)>,
+    record_saved: Option<([u8; 16], StampsDigest)>,
     /// The record a served render leaves for the deferred persist: set at
     /// render time, written right after the reply — a 200 MB+-class write
     /// on the reply's critical path costs the client the whole write
@@ -1648,28 +1648,22 @@ impl Host {
             face,
             &self.sidecar.served_tag(),
         );
-        let encoded = serde_json::to_vec(&stamps).expect("stamps serialize");
-        let digest = u64::from_le_bytes(
-            blake3::hash(&encoded).as_bytes()[..8]
-                .try_into()
-                .expect("8 bytes"),
-        );
         if self
             .record_saved
-            .is_some_and(|(saved, digest_was)| saved == key && digest_was == digest)
+            .is_some_and(|(saved, stamps_were)| saved == key && stamps_were == stamps)
         {
             return;
         }
         let (head, body) = wire.pieces();
         if write_record(
             &record_path(&self.spec.cache_dir(), &key),
-            &encoded,
+            &stamps,
             head,
             body,
         )
         .is_ok()
         {
-            self.record_saved = Some((key, digest));
+            self.record_saved = Some((key, stamps));
             self.files.event(&format!(
                 "dartq analyze: answer record saved ({} bytes)",
                 wire.len()
@@ -2643,15 +2637,15 @@ fn peak_persist_moved(
 // daemon's death lost its in-memory answer cache whole, so a re-run
 // over a byte-identical tree re-paid the full settle. The engine face
 // won this lever (#4243/#4260); this is that shape on the official
-// face. A served render persists its wire line beside the read-time
-// stamp set — one
+// face. A served render persists its wire line beside the digest of
+// the read-time stamp set — one
 // file per (SDK, served roots, aims, face, dartq binary) key under the
 // cache dir's `answers/` family, atomically renamed, byte-budget-capped
 // with an LRU sweep at daemon start (#4273's posture: unbounded
 // persist-per-shape is the exact multiplication class that lesson
 // closed). A serverless, unprimed daemon's ask probes before any server
-// starts: one full walk, set-equality against the record's stamps, a
-// hit ships the payload through `Reply::Wire` with the server never
+// starts: one full walk, digest equality against the record's stamps,
+// a hit ships the payload through `Reply::Wire` with the server never
 // spawning; any miss falls through to today's path byte-identically.
 // The records are whole-file write/read — a whole-repo envelope is
 // 215.9 MB-level and never parsed on serve, and they are NOT bounded by
@@ -2663,6 +2657,25 @@ fn peak_persist_moved(
 /// [`crate::snapshot::Snapshot::stamps`] derives — both sides of every
 /// comparison come from that one derivation.
 type Stamps = Vec<(PathBuf, u64, u64, u64, u64, u64, u64)>;
+
+/// The digest of a stamp set, in order: what a record pins. Two sets
+/// digest alike exactly when they are equal (blake3's 256 bits).
+type StampsDigest = [u8; 32];
+
+/// The digest of the stamp set `stamps` lists — [`Stamps`]' facts, as
+/// [`crate::snapshot::Snapshot::stamp_legs`] and
+/// [`Pinned::stamp_legs`] spell them: each path length-prefixed, then
+/// its six legs.
+fn stamps_digest<'a>(stamps: impl Iterator<Item = (&'a Path, [u64; 6])>) -> StampsDigest {
+    let mut legs = Vec::with_capacity(stamps.size_hint().0 * 128);
+    for (path, stamp) in stamps {
+        crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
+        for leg in stamp {
+            legs.extend_from_slice(&leg.to_le_bytes());
+        }
+    }
+    *blake3::hash(&legs).as_bytes()
+}
 
 /// The daemon-less probe of one ask: restore the tree
 /// ([`crate::archive::restore`]), then the answered-turn record, then the
@@ -2689,7 +2702,7 @@ pub(crate) struct Probed {
     pub(crate) wire: Option<crate::server::Wire>,
     pub(crate) tree: crate::archive::Restored,
     /// The stamps a served render's record is written under.
-    pub(crate) record_capture: Option<Stamps>,
+    pub(crate) record_capture: Option<StampsDigest>,
     /// The loaded tree a served render's library entries are written
     /// under.
     pub(crate) library_capture: Option<crate::libcache::workspace::Workspace>,
@@ -2778,8 +2791,8 @@ impl Probe<'_> {
             report_ms: 0,
         };
         if self.records {
-            let mut stamps = probed.tree.snapshot.stamps();
-            stamps.extend(pinned.stamps());
+            let stamps =
+                stamps_digest(probed.tree.snapshot.stamp_legs().chain(pinned.stamp_legs()));
             let key = record_key(self.spec, self.roots, aims, face, self.mode);
             let path = record_path(&self.spec.cache_dir(), &key);
             match probe_record(&path, &stamps) {
@@ -3015,7 +3028,7 @@ fn tree_line(tree: &crate::archive::Restored, pinned: &Pinned, took: Duration) -
 }
 
 /// The record family's codec version.
-const RECORD_VERSION: u32 = 1;
+const RECORD_VERSION: u32 = 2;
 /// The cache dir's subdir holding the record family.
 const RECORDS_DIR: &str = "answers";
 /// The final-path suffix; temps carry `.answer.tmp-<pid>-<seq>`.
@@ -3030,8 +3043,9 @@ const RECORD_SUFFIX: &str = ".answer";
 /// last-persist (mtime) first.
 const RECORDS_CAP: u64 = 2 << 30;
 /// How far the sweep reads into a record to judge it dead: the header
-/// line is three small numbers, always inside this bound — a file whose
-/// first line runs past it is a foreign format, dead for this binary.
+/// line is two small numbers and a digest, always inside this bound — a
+/// file whose first line runs past it is a foreign format, dead for this
+/// binary.
 const RECORD_PREFIX_LEN: usize = 128;
 /// How long a `.answer.tmp-*` must age before the sweep reclaims it —
 /// an in-flight writer's temp is never touched (#4273's grace).
@@ -3039,14 +3053,15 @@ const RECORD_SWEEP_GRACE: Duration = Duration::from_secs(3600);
 /// The temp-file counter of [`write_record`]'s sibling temps.
 static RECORD_TMP_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The record's first line: the codec version and the two lengths the
-/// frame's rest must add up to — `header\nstamps\npayload`, whole-file
-/// write and read, the payload never parsed on serve.
+/// The record's first line: the codec version, the digest of the stamp
+/// set it was rendered under, and the payload length the frame's rest
+/// must add up to — `header\npayload`, whole-file write and read, the
+/// payload never parsed on serve.
 #[derive(Serialize, Deserialize)]
 struct RecordHeader {
     v: u32,
-    /// The stamps line's byte length.
-    stamps: u64,
+    /// The stamp set's digest ([`stamps_digest`]), hex.
+    stamps: String,
     /// The payload's byte length — the exact wire bytes served.
     bytes: u64,
 }
@@ -3136,7 +3151,12 @@ fn record_path(cache: &Path, key: &[u8; 16]) -> PathBuf {
 /// payload region is their concatenation — byte-identical to the old
 /// single-buffer write, without ever stitching a 200 MB-class body
 /// behind its small header.
-fn write_record(path: &Path, stamps_line: &[u8], head: &[u8], body: &[u8]) -> std::io::Result<()> {
+fn write_record(
+    path: &Path,
+    stamps: &StampsDigest,
+    head: &[u8],
+    body: &[u8],
+) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(path.parent().expect("the answers dir path"))?;
     let name = path
@@ -3151,13 +3171,11 @@ fn write_record(path: &Path, stamps_line: &[u8], head: &[u8], body: &[u8]) -> st
     let written = std::fs::File::create(&tmp).and_then(|mut file| {
         let header = serde_json::to_vec(&RecordHeader {
             v: RECORD_VERSION,
-            stamps: stamps_line.len() as u64,
+            stamps: hex::encode(stamps),
             bytes: (head.len() + body.len()) as u64,
         })
         .expect("the header serializes");
         file.write_all(&header)
-            .and_then(|()| file.write_all(b"\n"))
-            .and_then(|()| file.write_all(stamps_line))
             .and_then(|()| file.write_all(b"\n"))
             .and_then(|()| file.write_all(head))
             .and_then(|()| file.write_all(body))
@@ -3169,22 +3187,22 @@ fn write_record(path: &Path, stamps_line: &[u8], head: &[u8], body: &[u8]) -> st
     renamed
 }
 
-/// Probes the record at `path` for an ask whose walked stamp set is
-/// `stamps`: the frame must decode, its lengths must add up, and the
-/// record's stamp set must equal the walked one — then the payload is
-/// the served wire line, exactly the bytes the render shipped. A decode
-/// miss unlinks the dead record under the concurrent-writer guard
-/// (fresh bytes a racing writer renamed in between the read and the
-/// unlink are spared); a stamps miss keeps it — the tree moved, and a
-/// revert brings the record's stamps back (the persist a fresh render
-/// then writes supersedes it either way).
+/// Probes the record at `path` for an ask whose walked stamp set digests
+/// to `stamps`: the frame must decode, its length must add up, and the
+/// record's digest must be the walked one — then the payload is the
+/// served wire line, exactly the bytes the render shipped. A decode miss
+/// unlinks the dead record under the concurrent-writer guard (fresh
+/// bytes a racing writer renamed in between the read and the unlink are
+/// spared); a stamps miss keeps it — the tree moved, and a revert brings
+/// the record's stamps back (the persist a fresh render then writes
+/// supersedes it either way).
 ///
-/// The read is payload-scoped: the header line and the stamps JSON are
-/// small and validate first; only a stamps hit pays the payload's own
-/// byte range, straight into its final buffer — a stamps miss (every
-/// tree move) never touches the 200 MB-class payload, and a hit never
-/// materializes the frame around it.
-fn probe_record(path: &Path, stamps: &Stamps) -> Result<Arc<[u8]>, RecordMiss> {
+/// The read is payload-scoped: the header line is small and validates
+/// first; only a stamps hit pays the payload's own byte range, straight
+/// into its final buffer — a stamps miss (every tree move) never touches
+/// the 200 MB-class payload, and a hit never materializes the frame
+/// around it.
+fn probe_record(path: &Path, stamps: &StampsDigest) -> Result<Arc<[u8]>, RecordMiss> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let file = std::fs::File::open(path).map_err(|_| RecordMiss::NoRecord)?;
     let mut reader = BufReader::new(file);
@@ -3200,8 +3218,8 @@ fn probe_record(path: &Path, stamps: &Stamps) -> Result<Arc<[u8]>, RecordMiss> {
         }
         RecordMiss::Decode
     };
-    // The header line is three small numbers — bounded by the same
-    // prefix the sweep judges by; a first line past it is a foreign
+    // The header line is two small numbers and a digest — bounded by the
+    // same prefix the sweep judges by; a first line past it is a foreign
     // frame, dead for this codec.
     let mut head = Vec::with_capacity(RECORD_PREFIX_LEN + 1);
     if (&mut reader)
@@ -3214,17 +3232,15 @@ fn probe_record(path: &Path, stamps: &Stamps) -> Result<Arc<[u8]>, RecordMiss> {
     }
     let header: RecordHeader =
         serde_json::from_slice(&head[..head.len() - 1]).map_err(|_| decode(&mut reader))?;
-    if header.v != RECORD_VERSION {
+    let mut recorded = [0u8; 32];
+    if header.v != RECORD_VERSION || hex::decode_to_slice(&header.stamps, &mut recorded).is_err() {
         return Err(decode(&mut reader));
     }
-    // The frame's lengths must add up to the file's size before any
-    // payload-sized allocation: `head\nstamps\npayload` whole.
-    let stamps_len = usize::try_from(header.stamps).map_err(|_| decode(&mut reader))?;
+    // The frame's length must add up to the file's size before any
+    // payload-sized allocation: `head\npayload` whole.
     let payload_len = usize::try_from(header.bytes).map_err(|_| decode(&mut reader))?;
     let expected = (head.len() as u64)
-        .checked_add(header.stamps)
-        .and_then(|total| total.checked_add(1))
-        .and_then(|total| total.checked_add(header.bytes))
+        .checked_add(header.bytes)
         .ok_or_else(|| decode(&mut reader))?;
     let end = reader
         .seek(SeekFrom::End(0))
@@ -3232,19 +3248,10 @@ fn probe_record(path: &Path, stamps: &Stamps) -> Result<Arc<[u8]>, RecordMiss> {
     if end != expected {
         return Err(decode(&mut reader));
     }
-    let _ = reader.seek(SeekFrom::Start(head.len() as u64));
-    let mut stamps_line = vec![0u8; stamps_len];
-    if reader.read_exact(&mut stamps_line).is_err() {
-        return Err(decode(&mut reader));
-    }
-    let mut separator = [0u8; 1];
-    if reader.read_exact(&mut separator).is_err() || separator[0] != b'\n' {
-        return Err(decode(&mut reader));
-    }
-    let recorded: Stamps = serde_json::from_slice(&stamps_line).map_err(|_| decode(&mut reader))?;
     if recorded != *stamps {
         return Err(RecordMiss::Stamps);
     }
+    let _ = reader.seek(SeekFrom::Start(head.len() as u64));
     let mut payload = vec![0u8; payload_len];
     if reader.read_exact(&mut payload).is_err() {
         return Err(decode(&mut reader));
@@ -3365,12 +3372,8 @@ fn record_dead(path: &Path, len: u64) -> bool {
         return true;
     };
     header.v != RECORD_VERSION
-        || len
-            != (one as u64)
-                .saturating_add(1)
-                .saturating_add(header.stamps)
-                .saturating_add(1)
-                .saturating_add(header.bytes)
+        || hex::decode_to_slice(&header.stamps, &mut [0u8; 32]).is_err()
+        || len != (one as u64).saturating_add(1).saturating_add(header.bytes)
 }
 
 /// The env kill switch of the record family.
@@ -3403,6 +3406,15 @@ fn records_enabled_with(env: Option<&str>, global: Option<&str>, project: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`stamps_digest`] of a stamp set spelled out.
+    fn digest_of(stamps: &Stamps) -> StampsDigest {
+        stamps_digest(
+            stamps
+                .iter()
+                .map(|(path, a, b, c, d, e, f)| (path.as_path(), [*a, *b, *c, *d, *e, *f])),
+        )
+    }
 
     /// The IDE's answer after the daemon's last one cuts its idle window;
     /// one before it, or none, leaves the window as configured.
@@ -4108,15 +4120,11 @@ mod tests {
             (PathBuf::from("/w/a/lib/a.dart"), 6, 7, 8, 9, 0, 0),
             (PathBuf::from("/w/a/pubspec.yaml"), 10, 11, 12, 13, 0, 0),
         ];
-        let line = write_record(
-            &path,
-            &serde_json::to_vec(&stamps).expect("stamps"),
-            b"wire",
-            b"",
-        );
+        let digest = digest_of(&stamps);
+        let line = write_record(&path, &digest, b"wire", b"");
         assert!(line.is_ok(), "{line:?}");
 
-        let hit = probe_record(&path, &stamps).expect("the identical set hits");
+        let hit = probe_record(&path, &digest).expect("the identical set hits");
         assert_eq!(&*hit, b"wire", "the payload ships verbatim");
 
         let moved: Stamps = stamps
@@ -4124,29 +4132,32 @@ mod tests {
             .map(|(path, ..)| (path.clone(), 99, 99, 99, 99, 99, 99))
             .collect();
         assert!(matches!(
-            probe_record(&path, &moved),
+            probe_record(&path, &digest_of(&moved)),
             Err(RecordMiss::Stamps)
         ));
         assert!(path.is_file(), "a stamps miss keeps the record");
-        assert!(probe_record(&path, &stamps).is_ok(), "and it hits again");
+        assert!(probe_record(&path, &digest).is_ok(), "and it hits again");
+        let mut reordered = stamps.clone();
+        reordered.reverse();
+        assert!(
+            matches!(
+                probe_record(&path, &digest_of(&reordered)),
+                Err(RecordMiss::Stamps)
+            ),
+            "the digest pins the order"
+        );
 
         // Torn: the frame's lengths no longer add up.
         let frame = std::fs::read(&path).expect("frame");
         std::fs::write(&path, &frame[..frame.len() - 1]).expect("torn");
         assert!(matches!(
-            probe_record(&path, &stamps),
+            probe_record(&path, &digest),
             Err(RecordMiss::Decode)
         ));
         assert!(!path.exists(), "a decode miss unlinks the dead record");
 
         // Foreign: a future codec's record is dead weight for this one.
-        write_record(
-            &path,
-            &serde_json::to_vec(&stamps).expect("stamps"),
-            b"wire",
-            b"",
-        )
-        .expect("rewrite");
+        write_record(&path, &digest, b"wire", b"").expect("rewrite");
         let mut frame = std::fs::read(&path).expect("frame");
         let v = frame
             .iter()
@@ -4155,101 +4166,105 @@ mod tests {
         frame[v + 1] = b'9'; // the header's version digit
         std::fs::write(&path, &frame).expect("foreign");
         assert!(matches!(
-            probe_record(&path, &stamps),
+            probe_record(&path, &digest),
             Err(RecordMiss::Decode)
         ));
         assert!(!path.exists(), "the foreign record reclaims");
 
         // Absent — and a directory that does not even exist yet.
         assert!(matches!(
-            probe_record(&path, &stamps),
+            probe_record(&path, &digest),
             Err(RecordMiss::NoRecord)
         ));
     }
 
-    /// The `.answer` frame's exact bytes for a tiny fixture: header line,
-    /// stamps JSON, payload — pinned before/after the payload-scoped
-    /// probe and the two-run write so the on-disk format cannot drift.
+    /// The `.answer` frame's exact bytes for a tiny fixture: header line
+    /// (with the stamps digest), payload — pinned before/after the
+    /// payload-scoped probe and the two-run write so the on-disk format
+    /// cannot drift.
     #[test]
     fn the_answer_frame_bytes_are_pinned() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = record_path(dir.path(), &[3; 16]);
         let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
-        let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
-        write_record(&path, &stamps_line, b"head-", b"body").expect("write");
+        let digest = digest_of(&stamps);
+        let mut legs = Vec::new();
+        legs.extend_from_slice(&9u64.to_le_bytes());
+        legs.extend_from_slice(b"/w/a.dart");
+        for leg in [1u64, 2, 3, 4, 0, 0] {
+            legs.extend_from_slice(&leg.to_le_bytes());
+        }
+        assert_eq!(digest, *blake3::hash(&legs).as_bytes(), "the digest's legs");
+        write_record(&path, &digest, b"head-", b"body").expect("write");
         let frame = std::fs::read(&path).expect("frame");
-        let mut expected = serde_json::to_vec(&RecordHeader {
-            v: RECORD_VERSION,
-            stamps: stamps_line.len() as u64,
-            bytes: 9,
-        })
-        .expect("header");
-        expected.push(b'\n');
-        expected.extend_from_slice(&stamps_line);
+        let mut expected =
+            format!(r#"{{"v":2,"stamps":"{}","bytes":9}}"#, hex::encode(digest)).into_bytes();
+        assert!(
+            expected.len() < RECORD_PREFIX_LEN,
+            "inside the sweep's prefix"
+        );
         expected.push(b'\n');
         expected.extend_from_slice(b"head-body");
-        assert_eq!(frame, expected, "the frame is header/stamps/payload");
+        assert_eq!(frame, expected, "the frame is header/payload");
         // The two-run payload concatenates on serve: the probe returns
         // the payload region's exact bytes.
-        let hit = probe_record(&path, &stamps).expect("hit");
+        let hit = probe_record(&path, &digest).expect("hit");
         assert_eq!(&*hit, b"head-body");
     }
 
-    /// The payload-scoped probe's reject arms beyond the codec test's:
-    /// a stamps-region separator that is not a newline, a stamps JSON
-    /// that does not parse, and trailing bytes past the announced
-    /// payload all decode-miss — while a stamps inequality stays the
-    /// quiet `Stamps` miss that keeps the record.
+    /// The payload-scoped probe's reject arms beyond the codec test's: a
+    /// digest that is not one, a record of the earlier codec (its stamps
+    /// line in the frame), and trailing bytes past the announced payload
+    /// all decode-miss — while a stamps inequality stays the quiet
+    /// `Stamps` miss that keeps the record.
     #[test]
     fn the_probe_rejects_malformed_frames_and_moved_trees() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = record_path(dir.path(), &[5; 16]);
         let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
-        let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
-        write_record(&path, &stamps_line, b"payload", b"").expect("write");
-        let frame = std::fs::read(&path).expect("frame");
-        // The stamps separator: corrupt the byte right after the stamps
-        // JSON (the newline before the payload).
-        let stamps_end = frame
-            .iter()
-            .position(|b| *b == b'\n')
-            .expect("header newline");
-        let mut corrupt = frame.clone();
-        corrupt[stamps_end + 1 + stamps_line.len()] = b' ';
-        std::fs::write(&path, &corrupt).expect("corrupt separator");
+        let digest = digest_of(&stamps);
+
+        // A digest that is not 32 hex bytes.
+        std::fs::create_dir_all(path.parent().expect("the answers dir")).expect("mkdir");
+        std::fs::write(&path, b"{\"v\":2,\"stamps\":\"0f\",\"bytes\":7}\npayload")
+            .expect("short digest");
         assert!(matches!(
-            probe_record(&path, &stamps),
+            probe_record(&path, &digest),
             Err(RecordMiss::Decode)
         ));
         assert!(!path.exists(), "the dead frame unlinks");
 
+        // The earlier codec: a stamps length and a stamps line.
+        let line = serde_json::to_vec(&stamps).expect("stamps");
+        let mut v1 = format!(r#"{{"v":1,"stamps":{},"bytes":7}}"#, line.len()).into_bytes();
+        v1.push(b'\n');
+        v1.extend_from_slice(&line);
+        v1.extend_from_slice(b"\npayload");
+        std::fs::write(&path, &v1).expect("v1");
+        assert!(record_dead(&path, v1.len() as u64), "the sweep reclaims it");
+        assert!(matches!(
+            probe_record(&path, &digest),
+            Err(RecordMiss::Decode)
+        ));
+        assert!(!path.exists(), "the earlier codec's frame unlinks");
+
         // Trailing bytes past the announced payload: the lengths no
         // longer add up to the file's size.
-        write_record(&path, &stamps_line, b"payload", b"").expect("rewrite");
+        write_record(&path, &digest, b"payload", b"").expect("rewrite");
         let mut trailing = std::fs::read(&path).expect("frame");
         trailing.push(b'x');
         std::fs::write(&path, &trailing).expect("trailing");
         assert!(matches!(
-            probe_record(&path, &stamps),
+            probe_record(&path, &digest),
             Err(RecordMiss::Decode)
         ));
         assert!(!path.exists(), "the over-long frame unlinks");
 
-        // A stamps JSON that does not parse is dead weight too.
-        write_record(&path, b"not json", b"payload", b"").expect("rewrite");
-        // The header's `stamps` length was minted from `not json` — the
-        // frame adds up, the stamps content does not.
-        assert!(matches!(
-            probe_record(&path, &stamps),
-            Err(RecordMiss::Decode)
-        ));
-        assert!(!path.exists(), "the unparsable frame unlinks");
-
         // A moved tree stays the quiet stamps miss: the record survives.
-        write_record(&path, &stamps_line, b"payload", b"").expect("rewrite");
+        write_record(&path, &digest, b"payload", b"").expect("rewrite");
         let moved: Stamps = vec![(PathBuf::from("/w/a.dart"), 9, 9, 9, 9, 0, 0)];
         assert!(matches!(
-            probe_record(&path, &moved),
+            probe_record(&path, &digest_of(&moved)),
             Err(RecordMiss::Stamps)
         ));
         assert!(path.is_file(), "a stamps miss keeps the record");
@@ -4301,10 +4316,10 @@ mod tests {
         let answers = dir.path().join(RECORDS_DIR);
         std::fs::create_dir_all(&answers).expect("answers dir");
         let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
-        let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
+        let digest = digest_of(&stamps);
         let mint = |key: u8| {
             let path = record_path(dir.path(), &[key; 16]);
-            write_record(&path, &stamps_line, &[0u8; 1024], &[]).expect("mint");
+            write_record(&path, &digest, &[0u8; 1024], &[]).expect("mint");
             path
         };
         let age = |path: &Path, secs: u64| {
@@ -4437,20 +4452,20 @@ mod tests {
         let stamps = || crate::snapshot::Snapshot::take(&roots, None, &sdk).stamps();
         let path = record_path(dir.path(), &[9; 16]);
         let persist = |stamps: &Stamps| {
-            write_record(
-                &path,
-                &serde_json::to_vec(stamps).expect("stamps"),
-                b"the rendered wire line",
-                &[],
-            )
-            .expect("persist");
+            write_record(&path, &digest_of(stamps), b"the rendered wire line", &[])
+                .expect("persist");
         };
-        let miss = |stamps: &Stamps| matches!(probe_record(&path, stamps), Err(RecordMiss::Stamps));
+        let miss = |stamps: &Stamps| {
+            matches!(
+                probe_record(&path, &digest_of(stamps)),
+                Err(RecordMiss::Stamps)
+            )
+        };
 
         let first = stamps();
         persist(&first);
         assert_eq!(
-            probe_record(&path, &first).ok().as_deref(),
+            probe_record(&path, &digest_of(&first)).ok().as_deref(),
             Some(&b"the rendered wire line"[..]),
             "the byte-identical re-run serves"
         );
@@ -4465,7 +4480,7 @@ mod tests {
         assert!(miss(&stamps()), "the revert's own mtime still misses");
         persist(&stamps());
         assert!(
-            probe_record(&path, &stamps()).is_ok(),
+            probe_record(&path, &digest_of(&stamps())).is_ok(),
             "the next turn re-hits"
         );
 
@@ -4501,9 +4516,9 @@ mod tests {
         assert!(miss(&stamps()), "an added file misses");
         std::fs::remove_file(app.join("lib/new.dart")).expect("delete");
         assert!(
-            probe_record(&path, &stamps()).is_ok() || {
+            probe_record(&path, &digest_of(&stamps())).is_ok() || {
                 persist(&stamps());
-                probe_record(&path, &stamps()).is_ok()
+                probe_record(&path, &digest_of(&stamps())).is_ok()
             },
             "the deleted add restores the original set"
         );
