@@ -235,14 +235,23 @@ fn replayed(
             ]
         })
         .collect();
-    let paths = fsevents::replay(&dirs, archive.since, marks, REPLAY_TIMEOUT)?;
-    let mut dirty: Vec<PathBuf> = paths
+    // The re-stat of every recorded file runs while the replay waits for
+    // its canaries.
+    let (paths, unseen) = std::thread::scope(|scope| {
+        let unseen = scope.spawn(|| crate::snapshot::unseen_moves(&snapshot));
+        let paths = fsevents::replay(&dirs, archive.since, marks, REPLAY_TIMEOUT);
+        (
+            paths,
+            unseen.join().expect("the re-stat of the recorded files"),
+        )
+    });
+    let mut dirty: Vec<PathBuf> = paths?
         .iter()
         .filter(|path| !is_canary(path))
         .map(|path| spelled(&next.streams, path))
         .collect();
     let named = dirty.clone();
-    dirty.extend(crate::snapshot::unseen_moves(&snapshot));
+    dirty.extend(unseen);
     dirty.sort_unstable();
     dirty.dedup();
     let unwatched = crate::watch::unwatched_of(&plan);
@@ -401,8 +410,18 @@ pub(crate) fn quiet_since(mark: &Mark, plan: &WalkPlan, snapshot: &Snapshot) -> 
                 ]
             })
             .collect();
-        let paths =
-            crate::watch::fsevents::replay(&dirs, mark.since, marks, REPLAY_TIMEOUT).ok()?;
+        // Any recorded file, through a hard link made before the walk or
+        // since, can have moved with no event: every one is re-stat'ed
+        // while the replay waits for its canaries.
+        let (paths, linked) = std::thread::scope(|scope| {
+            let linked = scope.spawn(|| crate::snapshot::unseen_moves(snapshot).is_empty());
+            let paths = crate::watch::fsevents::replay(&dirs, mark.since, marks, REPLAY_TIMEOUT);
+            (
+                paths,
+                linked.join().expect("the re-stat of the recorded files"),
+            )
+        });
+        let paths = paths.ok()?;
         let moved = paths
             .iter()
             .filter(|path| !is_canary(path))
@@ -412,9 +431,6 @@ pub(crate) fn quiet_since(mark: &Mark, plan: &WalkPlan, snapshot: &Snapshot) -> 
             crate::snapshot::stat(config).map(|stat| stat.identity())
                 == snapshot.stat_of(config).map(|stat| stat.identity())
         });
-        // Any recorded file, through a hard link made before the walk or
-        // since, can have moved with no event.
-        let linked = crate::snapshot::unseen_moves(snapshot).is_empty();
         (!moved && configs && linked).then_some(next)
     }
     #[cfg(not(target_os = "macos"))]
