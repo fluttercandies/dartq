@@ -116,9 +116,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pubspec.yaml` and `analysis_options.yaml` names on disk (the
   environment the cached rows hold under) for all of them at once
   instead of one after another, and within a pubspec each string it
-  names: 6 ms instead of 21 ms over 88 packages. The digests over every recorded and pinned file's identity
-  hash one buffer each instead of seven small updates per file (5 ms
-  less over 41k files).
+  names: 6 ms instead of 21 ms over 88 packages. The digests over every
+  recorded and pinned file's identity hash one buffer each, on every
+  core, instead of seven small updates per file (7 ms less over 41k
+  files); the stamp-set digest of an answered-turn record does the
+  same.
 - An answered-turn record pins the digest of the stamp set it was
   rendered under instead of the set itself: a daemon-less probe compares
   one header line rather than parsing a stamps line of every recorded

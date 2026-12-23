@@ -163,7 +163,7 @@ fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
             .as_deref()
             .map_or(&b"-"[..], |cache| cache.as_os_str().as_encoded_bytes()),
     );
-    // One update over every entry's legs.
+    // One update over every entry's legs, hashed on every core.
     let mut legs = Vec::with_capacity(snapshot.len() * 128);
     for (path, stat) in snapshot.entries() {
         crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
@@ -171,7 +171,7 @@ fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
             legs.extend_from_slice(&leg.to_le_bytes());
         }
     }
-    hasher.update(&legs);
+    hasher.update_rayon(&legs);
     inputs.pinned.fold(&mut hasher);
     finish(&hasher)
 }

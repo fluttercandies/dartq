@@ -55,7 +55,7 @@ base64 = "0.22"
 # Pinned to the maintained `bincode-next` line — the original `bincode`
 # crate's 3.0.0 release is a deliberate `compile_error!` stub.
 bincode-next = { version = "3", features = ["serde"] }
-blake3 = "1"
+blake3 = { version = "1", features = ["rayon"] }
 # The CLI binary's global allocator: segment-based, returns freed pages
 # promptly (the 100k cold peak is fragmentation-bound under the system
 # allocator).

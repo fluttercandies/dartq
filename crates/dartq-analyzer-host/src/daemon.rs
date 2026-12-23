@@ -2674,7 +2674,10 @@ fn stamps_digest<'a>(stamps: impl Iterator<Item = (&'a Path, [u64; 6])>) -> Stam
             legs.extend_from_slice(&leg.to_le_bytes());
         }
     }
-    *blake3::hash(&legs).as_bytes()
+    *blake3::Hasher::new()
+        .update_rayon(&legs)
+        .finalize()
+        .as_bytes()
 }
 
 /// The daemon-less probe of one ask: restore the tree
