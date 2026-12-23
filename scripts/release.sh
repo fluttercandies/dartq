@@ -58,11 +58,10 @@
 #              operator having a green verify phase — the script says so.
 #
 # Resource discipline: build/verify/executing-bench phases print the
-# RSS-watchdog reminder and run their children strictly one at a time. When
-# /tmp/rss_cmd.sh exists it wraps every child (caps: suites 8 GiB,
-# builds 8 GiB) and the exit code is judged from
-# the log's exit= line (the wrapper does not propagate kills); without it
-# the harness degrades gracefully with a warning.
+# RSS-watchdog reminder and run their children strictly one at a time,
+# each under the in-repo RSS watchdog (scripts/lib/rss-watch.sh; caps:
+# suites 8 GiB, builds 8 GiB, the bench 4 GiB) with its log under
+# target/evidence/release/.
 #
 # Usage:
 #   scripts/release.sh                            # preflight only
@@ -86,7 +85,6 @@ export LC_ALL=C
 
 cd "$(dirname "$0")/.." || exit 2
 
-RSS_WRAPPER="/tmp/rss_cmd.sh"
 TIMEOUT_BIN="$(command -v timeout 2>/dev/null || true)"
 
 # Assembled from pieces on purpose: this file is tracked content and the
@@ -111,38 +109,32 @@ workspace_version() {
     sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1
 }
 
+# The RSS watchdog every heavy child runs under (scripts/lib/rss-watch.sh).
+# shellcheck source=lib/rss-watch.sh
+. scripts/lib/rss-watch.sh
+
+# log_of NAME — the log run_guarded keeps for one child.
+log_of() {
+    echo "target/evidence/release/$1.log"
+}
+
 # run_guarded NAME CAP_KIB TIMEOUT_SECS CMD... — run one child, one at a
-# time, under the RSS watchdog when present; TIMEOUT_SECS empty disables
-# the timeout backstop. Returns the child's exit code (judged from the
-# watchdog log — the wrapper does not propagate kills).
+# time, under the RSS watchdog (the whole process tree past CAP_KIB is
+# killed); TIMEOUT_SECS empty disables the timeout backstop. Returns the
+# child's exit code, 137 after a watchdog kill; the log is `log_of NAME`.
 run_guarded() {
     name=$1; cap=$2; tmo=$3; shift 3
-    if [ -x "$RSS_WRAPPER" ]; then
-        # rm -f first: the exit code below is judged from the log's exit=
-        # line, and a stale log from a previous run (the wrapper dying before
-        # writing) would yield a false PASS (#931 P2). Here, so no caller can
-        # forget it.
-        rm -f "/tmp/serial_${name}.log"
-        if [ -n "$tmo" ] && [ -n "$TIMEOUT_BIN" ]; then
-            "$RSS_WRAPPER" "$name" "$cap" "$TIMEOUT_BIN" "$tmo" "$@"
-        else
-            "$RSS_WRAPPER" "$name" "$cap" "$@"
-        fi
-        log="/tmp/serial_${name}.log"
-        if grep -q "WATCHDOG_KILL" "$log" 2>/dev/null; then
-            echo "release: watchdog killed '$name' (RSS cap ${cap} KiB) — log: $log" >&2
-            return 137
-        fi
-        ec="$(sed -n 's/^exit=//p' "$log" 2>/dev/null | tail -n 1)"
-        [ -n "$ec" ] || { echo "release: no exit= line in $log for '$name'" >&2; return 2; }
-        return "$ec"
-    fi
-    warn "$RSS_WRAPPER missing — '$name' runs unwatched (restore it from the serial-phase runbook)"
+    log="$(log_of "$name")"
     if [ -n "$tmo" ] && [ -n "$TIMEOUT_BIN" ]; then
-        "$TIMEOUT_BIN" "$tmo" "$@"
+        rss_watch "$cap" "$log" "$TIMEOUT_BIN" "$tmo" "$@"
     else
-        "$@"
+        rss_watch "$cap" "$log" "$@"
     fi
+    ec=$?
+    if [ "$ec" = 137 ] && grep -q "WATCHDOG_KILL" "$log"; then
+        echo "release: watchdog killed '$name' (RSS cap ${cap} KiB) — log: $log" >&2
+    fi
+    return "$ec"
 }
 
 # --- preflight checks --------------------------------------------------------
@@ -199,8 +191,7 @@ check_tools() {
     [ -n "$(sha_cmd)" ] || die "no sha256 tool found — need sha256sum or shasum (macOS ships shasum at /usr/bin/shasum)."
     command -v jq >/dev/null 2>&1 || die "jq is required by every differential gate (brew install jq)"
     command -v gh >/dev/null 2>&1 || die "gh is required for the tag-push probe (brew install gh, then gh auth login)"
-    [ -n "$TIMEOUT_BIN" ] || warn "timeout(1) not found — gate timeout backstops are disabled (the RSS watchdog still applies when present)"
-    [ -x "$RSS_WRAPPER" ] || warn "$RSS_WRAPPER missing — heavy phases will run unwatched (restore it from the serial-phase runbook before the serial phase)"
+    [ -n "$TIMEOUT_BIN" ] || warn "timeout(1) not found — gate timeout backstops are disabled (the RSS watchdog still applies)"
 }
 
 phase_preflight() {
@@ -231,12 +222,12 @@ phase_build() {
     fi
     echo "release: [build] release profile: dartq"
     run_guarded build-release 8388608 "" "${rel_cmd[@]}" || {
-        echo "release: FAIL build (release profile) — see /tmp/serial_build-release.log" >&2
+        echo "release: FAIL build (release profile) — see $(log_of build-release)" >&2
         return 1
     }
     echo "release: [build] debug-tree refresh (the stale debug-binary fix: the suites run ./target/debug/*)"
     run_guarded build-debug 8388608 "" "${dbg_cmd[@]}" || {
-        echo "release: FAIL build (debug refresh) — see /tmp/serial_build-debug.log" >&2
+        echo "release: FAIL build (debug refresh) — see $(log_of build-debug)" >&2
         return 1
     }
     for bin in "target/release/dartq" "target/debug/dartq"; do
@@ -257,7 +248,7 @@ run_gate() {
         # Captured inside else: after fi, $? is the if compound's status, not the condition's.
         ec=$?
         echo "verify: FAIL $name (exit $ec) — evidence: $evidence" >&2
-        log="/tmp/serial_${name}.log"
+        log="$(log_of "$name")"
         if [ -f "$log" ]; then
             echo "verify: last log lines ($log):" >&2
             tail -n 15 "$log" >&2
@@ -339,7 +330,7 @@ phase_bench() {
     cat <<PLANEOF
 release: [bench] evidence plan (the bench-readiness ledger axes) — serial phase, RSS-watchdog caps below
   axis 2 resident arm (the one automated leg; executed by --run-bench below):
-    rss_cmd.sh cargobench 4294967296 cargo bench -p dartq-engine --bench incremental_p95
+    cargo bench -p dartq-engine --bench incremental_p95   # under the 4 GiB watchdog
   axes 1/3/4 (rss-100k / token-cost / cold-vs-oracle) run against a pub-cache
   corpus supplied on demand (conformance/realworld.toml lists the packages;
   DARTQ_BENCH_CORPUS / DARTQ_TOKEN_CORPUS point the drivers at it) — plan
@@ -355,9 +346,9 @@ PLANEOF
         return 0
     fi
     echo "release: [bench] RSS-watchdog reminder: serial phase — one cargo process at a time from here on"
-    run_guarded bench-engine-p95 4294967296 1800 \
+    run_guarded bench-engine-p95 4194304 1800 \
         cargo bench -p dartq-engine --bench incremental_p95 || {
-        echo "release: FAIL bench (engine incremental_p95) — see /tmp/serial_bench-engine-p95.log" >&2
+        echo "release: FAIL bench (engine incremental_p95) — see $(log_of bench-engine-p95)" >&2
         return 1
     }
     echo "release: caveat G2: the persisted token-cost numbers ride the chars-per-4 heuristic — absolute counts uncalibrated, savings ratio unaffected."

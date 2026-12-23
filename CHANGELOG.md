@@ -84,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version gate whose answer differs from `dart analyze` just as dartq's
   own does with the integration off is a warning, not a failure; the
   upstream facts read on 3.13.7 are recorded.
+- `scripts/release.sh` runs every build, suite and bench child under an
+  RSS watchdog of its own (`scripts/lib/rss-watch.sh`, macOS and Linux)
+  instead of an optional wrapper outside the repository: past its cap
+  the child's whole process tree is killed (exit 137), its exit code is
+  passed through otherwise, an interrupted harness stops the child with
+  it, and each child's log, with its peak RSS and exit code, lands in
+  `target/evidence/release/`. The bench's cap is 4 GiB (it was given in
+  bytes where KiB are read).
 
 ### Fixed
 
