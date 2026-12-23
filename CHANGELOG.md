@@ -100,6 +100,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds). This more than pays for the re-stat of every recorded file
   each check now makes. The daemon-less restore re-stats the recorded
   files while it waits for the event history instead of after it.
+- A daemon-less answer lists only the pinned folders whose stamp moved
+  since the last one: the folder listings are kept beside the freshness
+  archive (`trees/*.pinned` in the library cache), under the same rules
+  as a live daemon's — a folder changed in the last 3 s is not kept, one
+  whose mtime, ctime, device or inode moved is listed again — and only
+  for folders on a local file system. A file of another format or
+  another dartq binary lists everything again. Over 12k pinned files in
+  2.4k folders the pinned re-stat takes 15 ms instead of 50 ms.
 - Finding the pinned folders no longer compares each package folder with
   every other: with hundreds of packages that took 13 ms of every
   daemon-less answer and of every live check. Checking that a restored

@@ -21,13 +21,16 @@
 //! could ever match: every fold and every stamp set differs from the
 //! last.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
 
 use crate::snapshot::{Snapshot, Stat, recorded};
 
@@ -91,17 +94,24 @@ fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// before the read, and the entries the walk acts on. Adding, removing or
 /// renaming an entry moves its directory's mtime and ctime, so a directory
 /// whose stamp still holds lists the same entries: a later walk
-/// ([`Pinned::take_reusing`]) re-stats them without reading it again.
+/// ([`Pinned::take_reusing`]) re-stats them without reading it again —
+/// in this process, or in a later one through [`Listings::load`].
 #[derive(Debug, Default)]
-pub(crate) struct Listings(FxHashMap<PathBuf, Arc<Listing>>);
-
-#[derive(Debug)]
-struct Listing {
-    stamp: [u64; 5],
-    entries: Vec<(PathBuf, Kind)>,
+pub(crate) struct Listings {
+    map: FxHashMap<PathBuf, Arc<Listing>>,
+    /// Whether the last take kept a listing the one before did not have,
+    /// or dropped one: what [`Listings::save`] would write moved.
+    moved: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+struct Listing {
+    stamp: [u64; 5],
+    /// Entry names.
+    entries: Vec<(OsString, Kind)>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Kind {
     Dir,
     /// A recorded file.
@@ -121,6 +131,96 @@ fn settled(stamp: [u64; 5], now: u64) -> bool {
     stamp[1].max(stamp[2]).saturating_add(RACY_NS) < now
 }
 
+/// The listings file format; any other is a miss.
+const FORMAT: u32 = 1;
+
+/// The listings file: what one dartq binary listed.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    format: u32,
+    binary: String,
+    dirs: Vec<(OsString, Listing)>,
+}
+
+impl Listings {
+    /// The listings a take saved at `path` ([`Listings::save`]); none
+    /// when there is no file, or one of another format or dartq binary
+    /// (whose walk may keep other entries).
+    pub(crate) fn load(path: &Path) -> Self {
+        let saved = std::fs::read(path).ok().and_then(|bytes| {
+            bincode_next::serde::decode_from_slice::<Saved, _>(
+                &bytes,
+                bincode_next::config::standard(),
+            )
+            .ok()
+        });
+        let Some((saved, _)) = saved else {
+            return Self::default();
+        };
+        if saved.format != FORMAT || saved.binary != crate::binary_identity() {
+            return Self::default();
+        }
+        Self {
+            map: saved
+                .dirs
+                .into_iter()
+                .map(|(dir, listing)| (PathBuf::from(dir), Arc::new(listing)))
+                .collect(),
+            moved: false,
+        }
+    }
+
+    /// Writes these listings to `path` for a later process when the last
+    /// take moved them. Only listings of directories on a local file
+    /// system are written: a remote one's stat can be served from a
+    /// client cache while its entries change.
+    pub(crate) fn save(&self, path: &Path) {
+        if !self.moved {
+            return;
+        }
+        let mut local: FxHashMap<u64, bool> = FxHashMap::default();
+        let mut dirs: Vec<(OsString, Listing)> = Vec::with_capacity(self.map.len());
+        for (dir, listing) in &self.map {
+            let dev = listing.stamp[3];
+            if *local
+                .entry(dev)
+                .or_insert_with(|| crate::archive::local(dir))
+            {
+                dirs.push((
+                    dir.clone().into_os_string(),
+                    Listing {
+                        stamp: listing.stamp,
+                        entries: listing.entries.clone(),
+                    },
+                ));
+            }
+        }
+        if dirs.is_empty() {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        let saved = Saved {
+            format: FORMAT,
+            binary: crate::binary_identity(),
+            dirs,
+        };
+        match bincode_next::serde::encode_to_vec(&saved, bincode_next::config::standard()) {
+            Ok(bytes) => {
+                let _ = crate::libcache::write(path, &bytes);
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Where the listings of the pinned inputs of the tree `roots` (under
+/// `packages`) are kept: beside its freshness archive.
+pub(crate) fn listings_path(roots: &[PathBuf], packages: Option<&Path>) -> PathBuf {
+    crate::archive::path(roots, packages).with_extension("pinned")
+}
+
 impl Pinned {
     /// Walks `dirs` (as [`dirs`] lists them).
     pub(crate) fn take(dirs: &[PathBuf]) -> Self {
@@ -131,21 +231,26 @@ impl Pinned {
     /// moved since `listings` was taken; `listings` becomes this walk's.
     pub(crate) fn take_reusing(dirs: &[PathBuf], listings: &mut Listings) -> Self {
         let read = Mutex::new(FxHashMap::default());
+        let fresh = AtomicBool::new(false);
         let pinned = Self {
             dirs: dirs
                 .par_iter()
                 .map(|path| {
                     let walk = Walk {
                         visited: Mutex::new(FxHashSet::default()),
-                        last: &listings.0,
+                        last: &listings.map,
                         read: &read,
+                        fresh: &fresh,
                     };
                     Dir::walk(path, &walk)
                 })
                 .collect(),
             reads: crate::pubspec_paths::Observed::default(),
         };
-        listings.0 = read.into_inner();
+        let read = read.into_inner();
+        // Every kept listing not read again is one of the last take's.
+        listings.moved = fresh.into_inner() || read.len() != listings.map.len();
+        listings.map = read;
         pinned
     }
 
@@ -259,11 +364,13 @@ impl Dir {
 }
 
 /// One pinned directory's walk: the canonical targets of the symlinked
-/// directories it followed, the last take's listings, and this take's.
+/// directories it followed, the last take's listings, this take's, and
+/// whether this take kept a listing it read.
 struct Walk<'a> {
     visited: Mutex<FxHashSet<PathBuf>>,
     last: &'a FxHashMap<PathBuf, Arc<Listing>>,
     read: &'a Mutex<FxHashMap<PathBuf, Arc<Listing>>>,
+    fresh: &'a AtomicBool,
 }
 
 impl Walk<'_> {
@@ -274,24 +381,25 @@ impl Walk<'_> {
             return;
         };
         let mut dirs = Vec::new();
-        for (path, kind) in &listing.entries {
+        for (name, kind) in &listing.entries {
+            let path = dir.join(name);
             let metadata = match kind {
                 Kind::Dir => {
-                    dirs.push(path.clone());
+                    dirs.push(path);
                     continue;
                 }
-                Kind::File => std::fs::symlink_metadata(path),
-                Kind::Symlink => std::fs::metadata(path),
+                Kind::File => std::fs::symlink_metadata(&path),
+                Kind::Symlink => std::fs::metadata(&path),
             };
             let Ok(metadata) = metadata else {
                 continue;
             };
             if metadata.is_dir() {
-                if std::fs::canonicalize(path).is_ok_and(|real| self.visited.lock().insert(real)) {
-                    dirs.push(path.clone());
+                if std::fs::canonicalize(&path).is_ok_and(|real| self.visited.lock().insert(real)) {
+                    dirs.push(path);
                 }
-            } else if metadata.is_file() && recorded(path) {
-                out.push((path.clone(), Stat::of(&metadata)));
+            } else if metadata.is_file() && recorded(&path) {
+                out.push((path, Stat::of(&metadata)));
             }
         }
         let nested: Vec<Vec<(PathBuf, Stat)>> = dirs
@@ -324,20 +432,20 @@ impl Walk<'_> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            let path = entry.path();
             let kind = if kind.is_dir() {
                 Kind::Dir
             } else if kind.is_symlink() {
                 Kind::Symlink
-            } else if kind.is_file() && recorded(&path) {
+            } else if kind.is_file() && recorded(&entry.path()) {
                 Kind::File
             } else {
                 continue;
             };
-            entries.push((path, kind));
+            entries.push((entry.file_name(), kind));
         }
         let listing = Arc::new(Listing { stamp, entries });
         if settled(stamp, now) {
+            self.fresh.store(true, Ordering::Relaxed);
             self.read
                 .lock()
                 .insert(dir.to_path_buf(), Arc::clone(&listing));

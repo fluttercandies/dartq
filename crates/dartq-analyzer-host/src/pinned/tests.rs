@@ -200,8 +200,8 @@ fn a_reusing_take_matches_a_fresh_walk() {
     let mut listings = super::Listings::default();
     let first = Pinned::take_reusing(&dirs, &mut listings);
     assert_eq!(digest(&first), digest(&Pinned::take(&dirs)), "a first take");
-    let quiet = std::sync::Arc::clone(&listings.0[&lib.join("quiet")]);
-    let edited = std::sync::Arc::clone(&listings.0[&lib.join("edited")]);
+    let quiet = std::sync::Arc::clone(&listings.map[&lib.join("quiet")]);
+    let edited = std::sync::Arc::clone(&listings.map[&lib.join("edited")]);
 
     write(&lib.join("src/d.dart"), "int d = 1;\n");
     std::fs::remove_file(lib.join("src/c.dart")).expect("remove");
@@ -219,12 +219,12 @@ fn a_reusing_take_matches_a_fresh_walk() {
     assert!(paths(&second).contains(&lib.join("linked/y.dart")));
     assert_ne!(digest(&second), digest(&first));
     assert!(
-        std::sync::Arc::ptr_eq(&quiet, &listings.0[&lib.join("quiet")]),
+        std::sync::Arc::ptr_eq(&quiet, &listings.map[&lib.join("quiet")]),
         "an unchanged directory is not read again"
     );
     assert!(std::sync::Arc::ptr_eq(
         &edited,
-        &listings.0[&lib.join("edited")]
+        &listings.map[&lib.join("edited")]
     ));
     let stat_of = |pinned: &Pinned| {
         pinned
@@ -238,7 +238,113 @@ fn a_reusing_take_matches_a_fresh_walk() {
         "the in-place edit is seen"
     );
     assert!(
-        !listings.0.contains_key(&lib.join("src")),
+        !listings.map.contains_key(&lib.join("src")),
         "a directory changed just now keeps no listing"
     );
+}
+
+/// Listings saved by one take and loaded by a later process find what a
+/// fresh walk finds: a file added to or removed from a pub-cache package,
+/// an in-place edit of a package file, a new SDK library. A folder
+/// changed just before the save is not saved; one changed since its save
+/// is read again.
+#[cfg(target_os = "macos")]
+#[test]
+fn saved_listings_match_a_fresh_walk_in_a_later_process() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(dir.path()).expect("canonical");
+    let (app, cache, sdk) = tree(&base);
+    write(&cache.join("lib/src/b.dart"), "int b = 1;\n");
+    write(&cache.join("lib/src/c.dart"), "int c = 1;\n");
+    let snapshot = Snapshot::take(std::slice::from_ref(&app), None, &sdk);
+    let found = dirs(&snapshot, None, &sdk, &sdk);
+    let file = base.join("listings.pinned");
+    let paths = |pinned: &Pinned| -> Vec<PathBuf> {
+        pinned
+            .entries()
+            .map(|(path, _)| path.to_path_buf())
+            .collect()
+    };
+    let take = || {
+        let mut listings = super::Listings::load(&file);
+        let pinned = Pinned::take_reusing(&found, &mut listings);
+        listings.save(&file);
+        pinned
+    };
+    // Past the racy window, so the first take saves its listings.
+    std::thread::sleep(std::time::Duration::from_millis(3_200));
+    write(&sdk.join("lib/io/io.dart"), "class File {}\n");
+    let first = take();
+    assert_eq!(digest(&first), digest(&Pinned::take(&found)));
+    let saved = super::Listings::load(&file);
+    assert!(saved.map.contains_key(&cache.join("lib/src")));
+    assert!(
+        !saved.map.contains_key(&sdk.join("lib/io")),
+        "a folder changed just now is not saved"
+    );
+    assert!(
+        !saved.map.contains_key(&sdk.join("lib")),
+        "nor its parent, which moved too"
+    );
+
+    write(&cache.join("lib/src/d.dart"), "int d = 1;\n");
+    std::fs::remove_file(cache.join("lib/src/c.dart")).expect("remove");
+    write(&cache.join("lib/foo.dart"), "String f() => 'x';\n");
+    write(&sdk.join("lib/core/extra.dart"), "int e = 1;\n");
+    write(&sdk.join("lib/io/io.dart"), "class Directory {}\n");
+    let second = take();
+    let fresh = Pinned::take(&found);
+    assert_eq!(paths(&second), paths(&fresh));
+    assert_eq!(digest(&second), digest(&fresh), "the same stats");
+    assert!(paths(&second).contains(&cache.join("lib/src/d.dart")));
+    assert!(!paths(&second).contains(&cache.join("lib/src/c.dart")));
+    assert!(paths(&second).contains(&sdk.join("lib/core/extra.dart")));
+    assert_ne!(digest(&second), digest(&first));
+
+    // Within the same second as the take before: a folder changed in
+    // that tick was not saved, so it is read again.
+    write(&cache.join("lib/src/e.dart"), "int e = 1;\n");
+    std::fs::remove_file(sdk.join("lib/io/io.dart")).expect("remove");
+    let third = take();
+    assert_eq!(paths(&third), paths(&Pinned::take(&found)));
+    assert!(paths(&third).contains(&cache.join("lib/src/e.dart")));
+    assert!(!paths(&third).contains(&sdk.join("lib/io/io.dart")));
+}
+
+/// A listings file of another format or another dartq binary, or one
+/// that does not decode, lists nothing: every folder is read again.
+#[test]
+fn a_foreign_listings_file_is_a_miss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("listings.pinned");
+    let saved = |format: u32, binary: String| {
+        let saved = super::Saved {
+            format,
+            binary,
+            dirs: vec![(
+                dir.path().as_os_str().to_owned(),
+                super::Listing {
+                    stamp: [0; 5],
+                    entries: Vec::new(),
+                },
+            )],
+        };
+        let bytes = bincode_next::serde::encode_to_vec(&saved, bincode_next::config::standard())
+            .expect("encode");
+        std::fs::write(&file, bytes).expect("write");
+    };
+    saved(super::FORMAT, crate::binary_identity());
+    assert_eq!(super::Listings::load(&file).map.len(), 1, "this binary's");
+    saved(super::FORMAT + 1, crate::binary_identity());
+    assert!(
+        super::Listings::load(&file).map.is_empty(),
+        "another format"
+    );
+    saved(super::FORMAT, "another dartq".into());
+    assert!(
+        super::Listings::load(&file).map.is_empty(),
+        "another binary"
+    );
+    std::fs::write(&file, b"\x01\x02").expect("write");
+    assert!(super::Listings::load(&file).map.is_empty(), "torn bytes");
 }

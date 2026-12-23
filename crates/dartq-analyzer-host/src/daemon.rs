@@ -2713,20 +2713,35 @@ pub(crate) fn restore(
         &spec.sdk_home(),
         history,
     );
-    let pinned = pinned_of(spec, &tree.snapshot);
+    let pinned = if history {
+        // The listings the last restore of this tree kept: only the
+        // pinned folders whose stamp moved since are listed again.
+        let path = crate::pinned::listings_path(roots, spec.packages.as_deref());
+        let mut listings = crate::pinned::Listings::load(&path);
+        let pinned = Pinned::take_reusing(&pinned_dirs(spec, &tree.snapshot), &mut listings);
+        listings.save(&path);
+        pinned.reading(&crate::pubspec_paths::Reads::of(&tree.snapshot))
+    } else {
+        pinned_of(spec, &tree.snapshot)
+    };
     (tree, pinned, restoring.elapsed())
 }
 
 /// The pinned inputs ([`crate::pinned`]) of the tree `snapshot` holds,
 /// as they stand: one parallel stat walk.
 fn pinned_of(spec: &Spec, snapshot: &crate::snapshot::Snapshot) -> Pinned {
-    Pinned::take(&crate::pinned::dirs(
+    Pinned::take(&pinned_dirs(spec, snapshot)).reading(&crate::pubspec_paths::Reads::of(snapshot))
+}
+
+/// The pinned directories ([`crate::pinned::dirs`]) of the tree
+/// `snapshot` holds.
+fn pinned_dirs(spec: &Spec, snapshot: &crate::snapshot::Snapshot) -> Vec<PathBuf> {
+    crate::pinned::dirs(
         snapshot,
         spec.packages.as_deref(),
         &spec.sdk_root,
         &spec.sdk_home(),
-    ))
-    .reading(&crate::pubspec_paths::Reads::of(snapshot))
+    )
 }
 
 impl Probe<'_> {

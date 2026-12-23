@@ -517,7 +517,7 @@ fn streams(_plan: &WalkPlan) -> Option<Vec<Stream>> {
 /// Whether `dir` lies on a local file system — the event database
 /// records only local changes.
 #[cfg(target_os = "macos")]
-fn local(dir: &Path) -> bool {
+pub(crate) fn local(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
 
     let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
@@ -531,6 +531,12 @@ fn local(dir: &Path) -> bool {
     // SAFETY: `statfs` succeeded, so the buffer is initialized.
     let flags = unsafe { fs.assume_init() }.f_flags;
     flags & u32::try_from(libc::MNT_LOCAL).unwrap_or(0) != 0
+}
+
+/// Elsewhere than macOS no file system is known to be local.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn local(_dir: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
