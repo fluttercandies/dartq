@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
+- Deciding the plugin mode of an answer checks the nested
+  `analysis_options.yaml` files and hashes the plugin packages' files all
+  at once (7 ms instead of 12 ms with a dozen nested options files); the
+  first failure in path order is still the one reported.
 - Finding the pinned folders no longer compares each package folder with
   every other: with hundreds of packages that took 13 ms of every
   daemon-less answer and of every live check. Checking that a restored

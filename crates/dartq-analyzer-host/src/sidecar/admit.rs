@@ -37,6 +37,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use serde_yaml::{Mapping, Value};
 
@@ -119,13 +120,19 @@ pub(crate) fn admit_with(
     for include in includes(&map, &options, config.as_deref())? {
         chain_clean(&include, &mut seen, 1, config.as_deref(), false)?;
     }
-    for nested in nested.unwrap_or_else(|| nested_options(roots)) {
-        if nested != options {
-            let config = package_config(&nested);
-            let inherits = same_context(&nested, &options);
-            chain_clean(&nested, &mut seen.clone(), 0, config.as_deref(), inherits)?;
-        }
-    }
+    // Each nested file's chain on its own, all at once; the first
+    // failure in path order is the reason.
+    let nested = nested.unwrap_or_else(|| nested_options(roots));
+    let checked: Vec<Result<(), String>> = nested
+        .par_iter()
+        .filter(|nested| **nested != options)
+        .map(|nested| {
+            let config = package_config(nested);
+            let inherits = same_context(nested, &options);
+            chain_clean(nested, &mut seen.clone(), 0, config.as_deref(), inherits)
+        })
+        .collect();
+    checked.into_iter().collect::<Result<(), String>>()?;
     let overlay = blank(&text, "plugins")
         .ok_or_else(|| format!("{}: the plugins section is not a block", options.display()))?;
     // The overlay is the original minus exactly the `plugins` key, or it
@@ -503,8 +510,6 @@ fn package_file(config: &Path, uri: &str) -> Option<PathBuf> {
 /// directories they hold follow in path order, each once per canonical
 /// target, until none is new.
 fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
-    use rayon::prelude::*;
-
     let visited = parking_lot::Mutex::new(FxHashSet::default());
     let mut found = Vec::new();
     let mut links: Vec<PathBuf> = roots.iter().filter(|root| root.is_dir()).cloned().collect();

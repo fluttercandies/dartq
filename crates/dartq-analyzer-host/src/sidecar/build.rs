@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rayon::prelude::*;
+
 use super::admit::{Plan, Source};
 use crate::snapshot::Stat;
 use crate::support::Sdk;
@@ -447,13 +449,23 @@ pub(crate) fn key(plan: &Plan, sdk: &Sdk) -> Result<(String, Inputs), String> {
         let files = package_stamp(package);
         crate::add(&mut hasher, &(index as u64).to_le_bytes());
         crate::add(&mut hasher, &(files.len() as u64).to_le_bytes());
-        for (file, stat) in &files {
+        // The files are read and hashed all at once, then folded in path
+        // order.
+        let hashes: Vec<Option<blake3::Hash>> = files
+            .par_iter()
+            .map(|(file, stat)| {
+                stat.as_ref()
+                    .and_then(|_| std::fs::read(file).ok())
+                    .map(|bytes| blake3::hash(&bytes))
+            })
+            .collect();
+        for ((file, _), hash) in files.iter().zip(&hashes) {
             let relative = file
                 .strip_prefix(package)
                 .expect("stamped under its package");
             crate::add(&mut hasher, relative.as_os_str().as_encoded_bytes());
-            match stat.and_then(|_| std::fs::read(file).ok()) {
-                Some(bytes) => crate::add(&mut hasher, blake3::hash(&bytes).as_bytes()),
+            match hash {
+                Some(hash) => crate::add(&mut hasher, hash.as_bytes()),
                 None => crate::add(&mut hasher, b"absent"),
             }
         }
