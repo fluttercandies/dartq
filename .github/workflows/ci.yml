@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Untracked-reference gate
         run: bash scripts/untracked-ref-gate.sh
+      - name: Release RSS watchdog self-test
+        run: bash scripts/lib/rss-watch-test.sh
       - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
         run: |
           sed -i '/^rustc-wrapper/d;/^jobs = 2/d' .cargo/config.toml
