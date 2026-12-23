@@ -56,6 +56,12 @@ pub fn replace_if_unchanged(
             }
             path.to_path_buf()
         }
+        // Windows resolves a path through its volume's final path name,
+        // which some volumes (RAM disks, some network redirectors) cannot
+        // give: there the file is written under the name given. The
+        // verbatim `\\?\` spelling it gives otherwise serves only the calls
+        // below; it is never shown or compared.
+        Err(_) if cfg!(windows) => path.to_path_buf(),
         Err(error) => return Err(error),
     };
     match expected {
