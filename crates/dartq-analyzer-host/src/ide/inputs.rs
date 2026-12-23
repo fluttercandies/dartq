@@ -370,6 +370,29 @@ mod tests {
         assert!(error.contains("does not parse"), "{error}");
     }
 
+    /// An asset only a resolution variant holds: files added beside it
+    /// keep the session; the variant vanishing moves the inputs.
+    #[test]
+    fn only_a_variant_asset_moves_the_inputs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("real");
+        std::fs::write(
+            root.join("pubspec.yaml"),
+            "name: w\nflutter:\n  assets:\n    - img/b.png\n",
+        )
+        .expect("pubspec");
+        std::fs::create_dir_all(root.join("img/2.0x")).expect("dir");
+        std::fs::write(root.join("img/2.0x/b.png"), "png").expect("variant");
+        let known = inputs(&root).expect("known");
+        assert_eq!(known.read_moved(), None);
+        std::fs::write(root.join("img/c.png"), "png").expect("beside");
+        std::fs::write(root.join("img/2.0x/c.png"), "png").expect("beside the variant");
+        std::fs::write(root.join("notes.txt"), "-").expect("in the root");
+        assert_eq!(known.read_moved(), None, "files beside the asset");
+        std::fs::remove_file(root.join("img/2.0x/b.png")).expect("rm");
+        assert_eq!(known.read_moved(), Some(root.join("img/2.0x/b.png")));
+    }
+
     /// An include outside the walked folders, the pub cache and the SDK
     /// is a change no one would see.
     #[test]

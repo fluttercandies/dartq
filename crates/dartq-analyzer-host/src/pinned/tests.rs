@@ -74,6 +74,35 @@ fn an_in_place_edit_or_a_new_file_moves_the_proof() {
     assert_ne!(digest(&Pinned::take(&found)), digest(&edited), "a new file");
 }
 
+/// An asset only a resolution variant holds: a file added beside it
+/// leaves the proof — the resident server's — as it was; the variant
+/// vanishing or another appearing moves it.
+#[test]
+fn only_a_variant_asset_moves_the_proof() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(dir.path()).expect("canonical");
+    let (app, _, sdk) = tree(&base);
+    write(
+        &app.join("pubspec.yaml"),
+        "name: app\nflutter:\n  assets:\n    - img/b.png\n",
+    );
+    write(&app.join("img/2.0x/b.png"), "png");
+    let snapshot = Snapshot::take(std::slice::from_ref(&app), None, &sdk);
+    let found = dirs(&snapshot, None, &sdk, &sdk);
+    let proof =
+        || digest(&Pinned::take(&found).reading(&crate::pubspec_paths::Reads::of(&snapshot)));
+    let first = proof();
+    write(&app.join("img/c.png"), "png");
+    write(&app.join("img/2.0x/c.png"), "png");
+    write(&app.join("notes.txt"), "-");
+    assert_eq!(proof(), first, "files beside the asset");
+    std::fs::remove_file(app.join("img/2.0x/b.png")).expect("rm");
+    let gone = proof();
+    assert_ne!(gone, first, "the variant gone");
+    write(&app.join("img/3.0x/b.png"), "png");
+    assert_ne!(proof(), gone, "another variant");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlinked_dir_is_followed() {

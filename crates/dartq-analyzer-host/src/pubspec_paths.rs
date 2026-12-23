@@ -30,11 +30,12 @@
 //! a fresh `dart analyze` asks again. What each shows is kept at the
 //! granularity the validators read it — whether it exists as a file or a
 //! folder, and which one (device and inode, so a path removed and created
-//! again reads as moved); for a path that does not exist, the device,
-//! inode and modification time of the nearest folder that does (through
-//! any link that dangles on the way), which an entry created anywhere on
-//! the way to it changes. A write into an existing asset or asset folder
-//! moves nothing.
+//! again reads as moved), or that it does not exist. Every observation
+//! asks each path again, following links (one that dangles reads as
+//! absent until its target appears), and lists an absent asset's parent
+//! again for its variant folders, so nothing about the folders on the way
+//! is kept: a write into an existing asset or asset folder, or a file
+//! added beside an absent one, moves nothing.
 
 use std::path::{Path, PathBuf};
 
@@ -69,8 +70,7 @@ pub(crate) enum Seen {
     File([u64; 2]),
     Folder([u64; 2]),
     Other([u64; 2]),
-    /// Absent: the nearest existing folder's device, inode and mtime.
-    Absent([u64; 3]),
+    Absent,
 }
 
 /// What a workspace's reads show: path by path, or that they are unknown.
@@ -236,7 +236,7 @@ impl Seen {
             Ok(meta) if meta.is_dir() => Self::Folder(identity(&meta)),
             Ok(meta) if meta.is_file() => Self::File(identity(&meta)),
             Ok(meta) => Self::Other(identity(&meta)),
-            Err(_) => Self::Absent(anchor(path)),
+            Err(_) => Self::Absent,
         }
     }
 
@@ -246,7 +246,7 @@ impl Seen {
             Self::File([dev, ino]) => [1, dev, ino, 0],
             Self::Folder([dev, ino]) => [2, dev, ino, 0],
             Self::Other([dev, ino]) => [3, dev, ino, 0],
-            Self::Absent([dev, ino, mtime]) => [4, dev, ino, mtime],
+            Self::Absent => [4, 0, 0, 0],
         }
     }
 }
@@ -304,42 +304,6 @@ fn identity(meta: &std::fs::Metadata) -> [u64; 2] {
         let _ = meta;
         [0, 0]
     }
-}
-
-/// The nearest existing folder on the way to the absent `path`, followed
-/// through any link on the way that dangles: its device, inode and
-/// modification time.
-fn anchor(path: &Path) -> [u64; 3] {
-    let mut path = path.to_path_buf();
-    // A bound on the links followed: a loop resolves nowhere.
-    for _ in 0..40 {
-        let Some(found) = path
-            .ancestors()
-            .find(|prefix| std::fs::symlink_metadata(prefix).is_ok())
-            .map(Path::to_path_buf)
-        else {
-            return [0; 3];
-        };
-        let Ok(meta) = std::fs::metadata(&found) else {
-            // A link that dangles: go on from its target.
-            let (Ok(target), Some(parent)) = (std::fs::read_link(&found), found.parent()) else {
-                return [0; 3];
-            };
-            let rest = path.strip_prefix(&found).expect("a prefix").to_path_buf();
-            path = parent.join(target).join(rest);
-            continue;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |since| {
-                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-            });
-        let [dev, ino] = identity(&meta);
-        return [dev, ino, mtime];
-    }
-    [0; 3]
 }
 
 #[cfg(test)]
@@ -401,15 +365,19 @@ mod tests {
             "{paths:?}"
         );
 
-        // Writes into what exists move nothing, nor do new files in a
-        // folder no absent read lies in (the package root does: an
-        // absent `tools` anchors there).
+        // Writes into what exists move nothing, nor do new files beside
+        // an absent read: in an absent asset's parent (`img/b.png`), in
+        // its variant folder, or in the package root (`tools` is absent).
         write(&root.join("assets/a.png"), "a bigger png");
         write(&root.join("assets/dir/new.png"), "png");
         write(&root.join("shots/unread.png"), "png");
+        write(&root.join("img/c.png"), "png");
+        write(&root.join("img/2.0x/c.png"), "png");
+        write(&root.join("README.md"), "w");
+        std::fs::remove_file(root.join("README.md")).expect("rm");
         assert_eq!(observe(&root), first, "no read moved");
 
-        let moves: [(&str, Box<dyn Fn()>); 6] = [
+        let moves: [(&str, Box<dyn Fn()>); 8] = [
             (
                 "file asset",
                 Box::new(|| std::fs::remove_file(root.join("assets/a.png")).expect("rm")),
@@ -419,7 +387,15 @@ mod tests {
                 Box::new(|| std::fs::remove_dir_all(root.join("assets/dir")).expect("rm")),
             ),
             (
-                "variant",
+                "variant file",
+                Box::new(|| std::fs::remove_file(root.join("img/2.0x/b.png")).expect("rm")),
+            ),
+            (
+                "variant back",
+                Box::new(|| write(&root.join("img/2.0x/b.png"), "png")),
+            ),
+            (
+                "variant folder",
                 Box::new(|| std::fs::remove_dir_all(root.join("img/2.0x")).expect("rm")),
             ),
             (
@@ -447,8 +423,10 @@ mod tests {
         assert_ne!(observe(&root), last, "a new variant");
     }
 
-    /// A missing path behind a link that dangles moves once the link's
-    /// target appears.
+    /// A missing path behind a link that dangles moves once it exists
+    /// through the link, as a file or a variant; the link's target
+    /// appearing without it moves nothing, as the validator still finds
+    /// nothing.
     #[cfg(unix)]
     #[test]
     fn an_absent_path_behind_a_dangling_link_moves() {
@@ -462,7 +440,15 @@ mod tests {
         std::os::unix::fs::symlink(base.join("store"), root.join("assets")).expect("link");
         let first = observe(&root);
         std::fs::create_dir_all(base.join("store")).expect("store");
-        assert_ne!(observe(&root), first);
+        write(&base.join("store/b.png"), "png");
+        assert_eq!(observe(&root), first, "the target holds no a.png");
+        write(&base.join("store/2.0x/a.png"), "png");
+        let variant = observe(&root);
+        assert_ne!(variant, first, "a variant through the link");
+        std::fs::remove_dir_all(base.join("store/2.0x")).expect("rm");
+        assert_eq!(observe(&root), first, "the variant gone");
+        write(&base.join("store/a.png"), "png");
+        assert_ne!(observe(&root), first, "the file through the link");
     }
 
     /// A pubspec that may name a read but does not parse leaves the reads
