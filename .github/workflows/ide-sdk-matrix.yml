@@ -192,7 +192,35 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/xdg
         run: |
           set -euo pipefail
-          cargo run --release -p ide-upstream -- check --sdk "$VERSION" 2>&1 | tee "$LOGS/upstream.log"
+          # The lines the IDE route answers on: `Wire::VERIFIED` of either
+          # protocol. On those an unreviewed fact fails the job (a patch
+          # release on a verified line is served by the route); on any
+          # other line the route refuses at the version gate, so the
+          # check's unreviewed facts are pending review, reported and not
+          # failed. A tool error (exit 2) fails either way.
+          lines="$(grep -hoE 'const VERIFIED: &.static \[\(u32, u32\)\] = &\[[^;]*\];' \
+              crates/dartq-analyzer-host/src/ide/lsp.rs crates/dartq-analyzer-host/src/ide/legacy.rs \
+            | grep -oE '\([0-9]+, [0-9]+\)' | tr -d '( )' | tr ',' '.' | sort -u)"
+          if [ -z "$lines" ]; then
+            echo "::error::no Wire::VERIFIED line found in the ide sources (layout drift?)"
+            exit 1
+          fi
+          line="$(printf '%s' "$VERSION" | cut -d. -f1,2)"
+          verified=false
+          case "$VERSION" in
+            *-*) ;; # a pre-release is never a verified line
+            *) grep -qxF "$line" <<<"$lines" && verified=true ;;
+          esac
+          rc=0
+          cargo run --release -p ide-upstream -- check --sdk "$VERSION" > "$LOGS/upstream.log" 2>&1 || rc=$?
+          cat "$LOGS/upstream.log"
+          if [ "$rc" -eq 1 ] && [ "$verified" = false ]; then
+            echo "::notice::Dart $VERSION is not a verified line ($(echo $lines)): its unreviewed facts are pending, the IDE route refuses at the version gate"
+            { grep -E '^(UNREVIEWED|MISSING) ' "$LOGS/upstream.log" || true; } \
+              | awk '{print "::notice::pending fact " $2 " (" $1 "): " $3}'
+            rc=0
+          fi
+          exit "$rc"
       - name: Upload the logs
         if: failure()
         uses: actions/upload-artifact@v4
