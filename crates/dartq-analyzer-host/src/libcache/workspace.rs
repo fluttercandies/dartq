@@ -186,21 +186,22 @@ pub(crate) fn pinned_digest(pinned: &Pinned) -> Hash {
 /// The served shape: the roots and the package override relative to the
 /// base — the pack the entries live in.
 fn shape_of(inputs: &Inputs<'_>, base: &Path) -> Hash {
+    shape(base, inputs.roots, inputs.packages)
+}
+
+/// The served shape of `roots` under `packages` over `base`, before any
+/// load: [`Workspace::shape`] of a load of them.
+pub(crate) fn shape(base: &Path, roots: &[PathBuf], packages: Option<&Path>) -> Hash {
     let mut shape = blake3::Hasher::new();
     add(&mut shape, FORMAT);
-    let mut roots: Vec<String> = inputs
-        .roots
-        .iter()
-        .map(|root| relative(base, root))
-        .collect();
+    let mut roots: Vec<String> = roots.iter().map(|root| relative(base, root)).collect();
     roots.sort();
     for root in &roots {
         add(&mut shape, root.as_bytes());
     }
     add(
         &mut shape,
-        inputs
-            .packages
+        packages
             .map(|packages| relative(base, packages))
             .unwrap_or_default()
             .as_bytes(),

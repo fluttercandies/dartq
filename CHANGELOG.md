@@ -134,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   at once: 4 ms instead of 6 ms over 29k files.
 - A library-cache probe derives the entry keys of every library and
   checks the entries it takes all at once, comparing content hashes
-  without allocating: 12 ms instead of 20 ms over 23k libraries. The
+  without allocating, and reads the pack (5 MB of JSON) while the tree
+  loads: 5 ms after the load instead of 20 ms over 23k libraries. The
   miss it reports is the first one a check in library order meets.
 - The pubspecs whose asset, path and workspace reads pin a daemon-less
   answer are parsed all at once: 2 ms instead of 8 ms over 88 pubspecs.

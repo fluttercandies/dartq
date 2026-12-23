@@ -111,7 +111,7 @@ const KEEP_TREES: usize = 4;
 /// the generation that last referenced it: one file, so a probe pays one
 /// read however many libraries the tree holds.
 #[derive(Default, Serialize, Deserialize)]
-struct Pack {
+pub(crate) struct Pack {
     v: u32,
     generation: u64,
     entries: rustc_hash::FxHashMap<String, Packed>,
@@ -124,16 +124,23 @@ struct Packed {
 }
 
 impl Pack {
-    fn path(root: &Path, workspace: &Workspace) -> PathBuf {
+    fn path(root: &Path, shape: &Hash) -> PathBuf {
         root.join("packs")
-            .join(format!("{}.json", hex::encode(workspace.shape)))
+            .join(format!("{}.json", hex::encode(shape)))
     }
 
     /// The pack of `workspace`'s shape with its rows spelled under its
     /// base; `None` when there is none this binary can read.
     fn read(root: &Path, workspace: &Workspace) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path(root, workspace)).ok()?;
-        let base = json_text(&format!("{}/", workspace.base.display()));
+        Self::read_shape(root, &workspace.base, &workspace.shape)
+    }
+
+    /// The pack of the served shape `shape` ([`workspace::shape`]) with
+    /// its rows spelled under `base`: what [`Pack::read`] reads for a
+    /// load of that shape, read before the load.
+    pub(crate) fn read_shape(root: &Path, base: &Path, shape: &Hash) -> Option<Self> {
+        let text = std::fs::read_to_string(Self::path(root, shape)).ok()?;
+        let base = json_text(&format!("{}/", base.display()));
         let pack: Self = serde_json::from_str(&text.replace(PLACEHOLDER, &base)).ok()?;
         (pack.v == PACK_VERSION).then_some(pack)
     }
@@ -165,9 +172,15 @@ pub(crate) enum Probe {
 /// Looks every library of `workspace` up in the cache at `root`, plus
 /// the non-Dart entry.
 pub(crate) fn probe(root: &Path, workspace: &Workspace, mode: &[u8]) -> Probe {
+    probe_pack(Pack::read(root, workspace), workspace, mode)
+}
+
+/// [`probe`] in `pack`, the pack of `workspace`'s shape as
+/// [`Pack::read_shape`] read it.
+pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8]) -> Probe {
     use rayon::prelude::*;
 
-    let Some(mut pack) = Pack::read(root, workspace) else {
+    let Some(mut pack) = pack else {
         return Probe::Miss("no pack".into());
     };
     let by_rel: rustc_hash::FxHashMap<&str, &workspace::File> = workspace
@@ -373,7 +386,7 @@ pub(crate) fn persist(
     let mut value = serde_json::to_value(&pack).expect("a pack serializes");
     unbase(&mut value, &workspace.base.display().to_string())?;
     let text = serde_json::to_string(&value).expect("a pack serializes");
-    write(&Pack::path(root, workspace), text.as_bytes())
+    write(&Pack::path(root, &workspace.shape), text.as_bytes())
         .map_err(|_| Uncacheable::new("the pack write"))?;
     Ok(written)
 }

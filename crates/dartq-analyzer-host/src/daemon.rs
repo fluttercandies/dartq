@@ -2836,13 +2836,34 @@ impl Probe<'_> {
     ) {
         use crate::libcache::Probe;
         let loading = Instant::now();
-        let workspace = match load_workspace(
-            self.spec,
-            self.roots,
-            &probed.tree.snapshot,
-            pinned,
-            self.facts,
-        ) {
+        let root = crate::libcache::root();
+        // The pack is read while the tree loads: the shape it is filed
+        // under is the load's.
+        let filed = crate::libcache::base(self.roots).map(|base| {
+            let shape =
+                crate::libcache::workspace::shape(&base, self.roots, self.spec.packages.as_deref());
+            (base, shape)
+        });
+        let (loaded, pack) = rayon::join(
+            || {
+                load_workspace(
+                    self.spec,
+                    self.roots,
+                    &probed.tree.snapshot,
+                    pinned,
+                    self.facts,
+                )
+            },
+            || {
+                let (base, shape) = filed.as_ref()?;
+                Some((
+                    base,
+                    shape,
+                    crate::libcache::Pack::read_shape(&root, base, shape),
+                ))
+            },
+        );
+        let workspace = match loaded {
             Ok(workspace) => workspace,
             Err(why) => {
                 self.event(&format!(
@@ -2854,7 +2875,12 @@ impl Probe<'_> {
         };
         let loaded = loading.elapsed();
         let looking = Instant::now();
-        let found = crate::libcache::probe(&crate::libcache::root(), &workspace, self.mode);
+        let found = match pack {
+            Some((base, shape, pack)) if *base == workspace.base && *shape == workspace.shape => {
+                crate::libcache::probe_pack(pack, &workspace, self.mode)
+            }
+            _ => crate::libcache::probe(&root, &workspace, self.mode),
+        };
         let timings = format!(
             "walk {} ms, load {} ms{}, lookup {} ms",
             walked.as_millis(),

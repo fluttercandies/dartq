@@ -267,6 +267,16 @@ fn entries_round_trip_and_pin_what_their_rows_point_at() {
         panic!("a full hit");
     };
     assert_eq!(sorted(hit.clone()), sorted(map.clone()));
+    // The pack a probe reads before the load is the one it files.
+    let roots = vec![workspace.base.join("pkg")];
+    assert_eq!(super::base(&roots).as_ref(), Some(&workspace.base));
+    let shape = super::workspace::shape(&workspace.base, &roots, None);
+    assert_eq!(shape, workspace.shape);
+    let early = super::Pack::read_shape(store.path(), &workspace.base, &shape);
+    let Probe::Hit(early) = super::probe_pack(early, &workspace, b"mode") else {
+        panic!("a full hit from the pack read before the load");
+    };
+    assert_eq!(sorted(early), sorted(hit.clone()));
     let render = |files: Vec<CachedFile>| crate::server::render_cached(files, &[], None, dummy);
     assert_eq!(render(hit), render(map.clone()), "the same report bytes");
     assert!(matches!(
