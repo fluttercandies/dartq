@@ -230,30 +230,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported on the file: they counted the mark where only the lint face
   read the file, so a fix patch's offsets there were one past the
   diagnostic's, and a line-1 ignore comment was inserted in front of the
-  mark. The write itself compares the
-  file again and replaces it by a rename, so a reader or a crash never
-  sees half a file and the new content is never readable by more users
-  than the old (a file with other hard links, another owner, extended
-  attributes such as a Finder tag, or an access control list is rewritten
-  in place instead, keeping them, and so is one in a folder that takes no
-  new file or one that may not be deleted); no temporary file is made in a
-  folder with an access control list (macOS) or a default one (Linux),
-  where a list denying the deletion of what the folder lets in kept the
-  temporary file behind: the file there is rewritten in place, or created
-  directly; a file it creates must still
-  be absent, on a file system without hard links too (FAT, exFAT, many
-  network shares, where `dartq init` failed), and a read-only file is
-  refused; a name near the 255-character limit is written like any other.
-  On Windows a file with other hard links, one another program holds
-  open without sharing its deletion, one with an access control entry of
-  its own (not inherited from its folder, or a list that inherits
-  nothing) or one with an alternate data stream (a download's
-  `Zone.Identifier`) is rewritten in place too, keeping them. `dartq
-  rename --write` refuses a file whose text differs from the analyzed one
-  at all (it compared lengths and the renamed sites), renames in a file
-  opening with a byte order mark, which it refused as changed, and writes
-  the same way, and so do `dartq init` and the `dartq ide` edits of editor
-  settings and `dartq.yaml`.
+  mark. The write itself compares the file again and replaces it by a
+  rename, so a reader or a crash never sees half a file and the new
+  content is never readable by more users than the old; on macOS a file's
+  extended attributes (a Finder tag, a quarantine mark) are copied onto
+  the new file byte for byte (a file with other hard links, another owner,
+  a resource fork, an access control list, or on Linux extended attributes
+  is rewritten in place instead, keeping them, which a crash during that
+  one write can leave half written, and so is one in a folder that takes
+  no new file or one that may not be deleted); no temporary file is made
+  in a folder with an access control list (macOS) or a default one
+  (Linux), where a list denying the deletion of what the folder lets in
+  kept the temporary file behind: the file there is rewritten in place, or
+  created directly; a file it creates must still be absent, on a file
+  system without hard links too (FAT, exFAT, many network shares, where
+  `dartq init` failed), and a read-only file is refused; a name near the
+  255-character limit is written like any other. On Windows a file with
+  other hard links, one another program holds open without sharing its
+  deletion, one with an access control entry of its own (not inherited
+  from its folder, or a list that inherits nothing) or one with an
+  alternate data stream (a download's `Zone.Identifier`) is rewritten in
+  place too, keeping them. `dartq rename --write` refuses a file whose
+  text differs from the analyzed one at all (it compared lengths and the
+  renamed sites), renames in a file opening with a byte order mark, which
+  it refused as changed, and writes the same way, and so do `dartq init`
+  and the `dartq ide` edits of editor settings and `dartq.yaml`.
 - On Dart 3.12 the plugin sidecar's host runs with its result cache
   again: a hook meant for the 3.13 plugin server had been added to the
   3.12 one's, whose anchor that server lacks, so every 3.12 host was

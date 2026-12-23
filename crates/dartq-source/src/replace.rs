@@ -25,20 +25,27 @@ pub enum Replaced {
 /// The new content goes to a synced sibling first, the file is re-read
 /// and compared byte for byte, and a rename puts the sibling in place:
 /// a reader, or a crash, sees the old file or the new one. A symlink is
-/// written through, and the permission bits stay. A rename would lose
-/// what the file is beyond its bytes and permission bits — other hard
-/// links, another owner, extended attributes (a Finder tag, a quarantine
-/// mark), an access control list, on Windows an explicit access control
-/// entry or an alternate data stream — and cannot happen where the folder
-/// takes no new file or the file may not be deleted; such a file is
-/// compared and rewritten in place through one descriptor instead, which
-/// a crash midway can leave half written. No sibling is made in a folder
-/// that may keep it (one with an access control list, which can deny
-/// removing what it took, or on Linux a default one, which a sibling
-/// would bring the file): the file there is rewritten in place, or
-/// created directly. A creation links the synced
-/// sibling into place, which fails when the name exists; where the file
-/// system has no hard links, it creates the name itself, exclusively.
+/// written through, and the permission bits stay; on macOS so do the
+/// extended attributes (a Finder tag, a quarantine mark), copied onto
+/// the sibling. A rename would lose what else the file is beyond its
+/// bytes — other hard links, another owner, a resource fork, extended
+/// attributes elsewhere, an access control list, on Windows an explicit
+/// access control entry or an alternate data stream — and cannot happen
+/// where the folder takes no new file or the file may not be deleted;
+/// such a file is compared and rewritten in place through one
+/// descriptor instead, which a crash midway can leave half written. No
+/// sibling is made in a folder that may keep it (one with an access
+/// control list, which can deny removing what it took, or on Linux a
+/// default one, which a sibling would bring the file): the file there
+/// is rewritten in place, or created directly. A creation links the
+/// synced sibling into place, which fails when the name exists; where
+/// the file system has no hard links, it creates the name itself,
+/// exclusively.
+///
+/// The in-place cases stay in place: other hard links share the inode a
+/// rename replaces, an access control list copied onto a sibling can
+/// deny that sibling's rename or removal, and a folder that takes no
+/// new file has no room for one.
 ///
 /// What no compare-then-write can exclude without the other writer's
 /// cooperation is a write landing between the final comparison and the
@@ -156,17 +163,15 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
     // A file this process may not write stays as it is, whatever the
     // folder allows: the open is the permission check. The descriptor
     // closes before the rename, which Windows refuses over an open file.
-    let current = {
+    let (current, extra) = {
         let target = fs::OpenOptions::new().read(true).write(true).open(real)?;
         let current = target.metadata()?;
-        if !single_link(&target, &current)
-            || has_extended_metadata(&target, real)
-            || !takes_siblings(real)
-        {
+        let extra = extra_metadata(&target, real);
+        if !single_link(&target, &current) || extra == Extra::Kept || !takes_siblings(real) {
             drop(target);
             return rewrite_in_place(real, expected, contents);
         }
-        current
+        (current, extra)
     };
     let (tmp, mut file) = match sibling(real, Some(&current)) {
         Ok(sibling) => sibling,
@@ -182,6 +187,9 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
         }
         file.write_all(contents)?;
         file.set_permissions(current.permissions())?;
+        if extra == Extra::Copied && copy_attributes(real, &file).is_err() {
+            return rewrite_in_place(real, expected, contents);
+        }
         file.sync_all()?;
         if fs::read(real)? != expected {
             return Ok(Replaced::Changed);
@@ -365,14 +373,35 @@ fn same_owner(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     true
 }
 
+/// The extended attributes the system gives every new file, which a
+/// sibling has of its own.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+const SYSTEM_GIVEN: [&[u8]; 2] = [b"com.apple.provenance", b"security.selinux"];
+
+/// What a renamed sibling would not carry of the file beyond its bytes,
+/// permission bits and owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extra {
+    /// Nothing.
+    None,
+    /// Extended attributes [`copy_attributes`] puts on the sibling.
+    Copied,
+    /// What only an in-place write keeps.
+    Kept,
+}
+
 /// Whether the file carries extended attributes or an access control
 /// list, which a renamed sibling would not. The attributes the system
 /// gives every new file (macOS's `com.apple.provenance`, `security.selinux`
-/// on Linux) do not count; a list that cannot be read counts.
+/// on Linux) do not count; a list that cannot be read counts. macOS
+/// copies the attributes onto the sibling; Linux lists an access control
+/// list among them, and a file with any is written in place.
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-fn has_extended_metadata(file: &fs::File, real: &Path) -> bool {
+fn extra_metadata(file: &fs::File, real: &Path) -> Extra {
     use std::os::fd::AsRawFd as _;
-    const SYSTEM_GIVEN: [&[u8]; 2] = [b"com.apple.provenance", b"security.selinux"];
+    if has_acl(real) {
+        return Extra::Kept;
+    }
     let fd = file.as_raw_fd();
     let list = |buf: &mut [u8]| {
         // Safety: `fd` is open for the call; `buf` is valid for writes
@@ -394,15 +423,27 @@ fn has_extended_metadata(file: &fs::File, real: &Path) -> bool {
         buf.truncate(len);
         Ok(buf)
     });
-    let attributes = match names {
-        Ok(names) => names
-            .split(|&byte| byte == 0)
-            .any(|name| !name.is_empty() && !SYSTEM_GIVEN.contains(&name)),
-        Err(error) => error
-            .raw_os_error()
-            .is_none_or(|code| code != libc::ENOTSUP && code != libc::EOPNOTSUPP),
+    let names = match names {
+        Ok(names) => names,
+        Err(error) => {
+            return match error.raw_os_error() {
+                Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => Extra::None,
+                _ => Extra::Kept,
+            };
+        }
     };
-    attributes || has_acl(real)
+    let mut names = names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty() && !SYSTEM_GIVEN.contains(name))
+        .peekable();
+    if names.peek().is_none() {
+        Extra::None
+    } else if cfg!(target_os = "macos") && names.all(|name| name != b"com.apple.ResourceFork") {
+        // A resource fork reads in pieces; the copy takes values whole.
+        Extra::Copied
+    } else {
+        Extra::Kept
+    }
 }
 
 /// An explicit access control entry (one the file did not inherit from
@@ -411,8 +452,12 @@ fn has_extended_metadata(file: &fs::File, real: &Path) -> bool {
 /// downloaded file's `Zone.Identifier`), which a rename leaves behind.
 /// What cannot be read counts.
 #[cfg(windows)]
-fn has_extended_metadata(_: &fs::File, real: &Path) -> bool {
-    windows::explicit_access(real) || windows::named_streams(real)
+fn extra_metadata(_: &fs::File, real: &Path) -> Extra {
+    if windows::explicit_access(real) || windows::named_streams(real) {
+        Extra::Kept
+    } else {
+        Extra::None
+    }
 }
 
 #[cfg(not(any(
@@ -421,29 +466,97 @@ fn has_extended_metadata(_: &fs::File, real: &Path) -> bool {
     target_os = "android",
     windows
 )))]
-fn has_extended_metadata(_: &fs::File, _: &Path) -> bool {
-    false
+fn extra_metadata(_: &fs::File, _: &Path) -> Extra {
+    Extra::None
+}
+
+/// Copies `real`'s extended attributes onto the sibling `tmp`, byte for
+/// byte (`copyfile` rewrites a quarantine mark's fields), all but the
+/// ones the system gave each file itself.
+#[cfg(target_os = "macos")]
+fn copy_attributes(real: &Path, tmp: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(real.as_os_str().as_bytes())?;
+    let sized = |len: isize| usize::try_from(len).map_err(|_| io::Error::last_os_error());
+    // Safety: `path` is NUL-terminated; a null buffer asks for the size.
+    let len = sized(unsafe { libc::listxattr(path.as_ptr(), std::ptr::null_mut(), 0, 0) })?;
+    let mut names = vec![0u8; len];
+    // Safety: `names` is valid for writes of its length.
+    let len = sized(unsafe { libc::listxattr(path.as_ptr(), names.as_mut_ptr().cast(), len, 0) })?;
+    names.truncate(len);
+    for name in names.split(|&byte| byte == 0) {
+        if name.is_empty() || SYSTEM_GIVEN.contains(&name) {
+            continue;
+        }
+        let name = std::ffi::CString::new(name)?;
+        // Safety: both strings are NUL-terminated; a null buffer asks for
+        // the value's size, then `value` is valid for writes of it.
+        let len = sized(unsafe {
+            libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, 0)
+        })?;
+        let mut value = vec![0u8; len];
+        let len = sized(unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                len,
+                0,
+                0,
+            )
+        })?;
+        // Safety: the descriptor is open; `value` holds `len` bytes.
+        if unsafe {
+            libc::fsetxattr(
+                tmp.as_raw_fd(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                len,
+                0,
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_attributes(_: &Path, _: &fs::File) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 /// macOS keeps a file's access control list outside its listed extended
-/// attributes; Linux lists it among them.
+/// attributes; Linux lists it among them. A list that cannot be read
+/// counts. (`copyfile`'s check counts a quarantine mark as a list.)
 #[cfg(target_os = "macos")]
 fn has_acl(real: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
+    const ACL_TYPE_EXTENDED: u32 = 0x100;
+    const ACL_FIRST_ENTRY: i32 = 0;
+    unsafe extern "C" {
+        fn acl_get_file(path: *const libc::c_char, kind: u32) -> *mut libc::c_void;
+        fn acl_get_entry(acl: *mut libc::c_void, id: i32, entry: *mut *mut libc::c_void) -> i32;
+        fn acl_free(object: *mut libc::c_void) -> i32;
+    }
     let Ok(path) = std::ffi::CString::new(real.as_os_str().as_bytes()) else {
         return true;
     };
-    // Safety: `path` is NUL-terminated; COPYFILE_CHECK copies nothing and
-    // takes no destination or state.
-    let found = unsafe {
-        libc::copyfile(
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            libc::COPYFILE_CHECK | libc::COPYFILE_ACL,
-        )
-    };
-    found != 0
+    // Safety: `path` is NUL-terminated; the list the call returns is
+    // freed once below.
+    let acl = unsafe { acl_get_file(path.as_ptr(), ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT);
+    }
+    let mut entry = std::ptr::null_mut();
+    // Safety: `acl` is the live list; `entry` receives a pointer into it.
+    let any = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0;
+    // Safety: `acl` came from `acl_get_file` and is freed once.
+    unsafe { acl_free(acl) };
+    any
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -849,8 +962,9 @@ mod tests {
         usize::try_from(len).ok().map(|len| value[..len].to_vec())
     }
 
-    /// A file with an extended attribute keeps it, and its inode: the
-    /// write goes in place, compared like any other.
+    /// A file with an extended attribute keeps it: macOS copies it onto
+    /// the renamed sibling, elsewhere the write goes in place (the inode
+    /// stays), compared like any other.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn extended_attributes_survive() {
@@ -868,6 +982,14 @@ mod tests {
             fs::remove_dir_all(&dir).ok();
             return;
         }
+        // A download's quarantine mark, which `copyfile` handles apart.
+        #[cfg(target_os = "macos")]
+        let quarantined = std::process::Command::new("xattr")
+            .args(["-w", "com.apple.quarantine", "0081;5f000000;dartq;"])
+            .arg(&file)
+            .status()
+            .expect("xattr")
+            .success();
         let inode = fs::metadata(&file).expect("stat").ino();
         assert_eq!(
             replace_if_unchanged(&file, Some(b"old"), b"new").expect("write"),
@@ -875,7 +997,23 @@ mod tests {
         );
         assert_eq!(fs::read(&file).expect("read"), b"new");
         assert_eq!(get_xattr(&file, name).as_deref(), Some(b"tag".as_slice()));
-        assert_eq!(fs::metadata(&file).expect("stat").ino(), inode);
+        #[cfg(target_os = "macos")]
+        if quarantined {
+            let mark = std::process::Command::new("xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&file)
+                .output()
+                .expect("xattr");
+            assert_eq!(
+                String::from_utf8_lossy(&mark.stdout).trim(),
+                "0081;5f000000;dartq;"
+            );
+        }
+        assert_eq!(
+            fs::metadata(&file).expect("stat").ino() == inode,
+            cfg!(not(target_os = "macos")),
+            "renamed on macOS, in place elsewhere"
+        );
         assert_eq!(
             replace_if_unchanged(&file, Some(b"old"), b"x").expect("write"),
             Replaced::Changed
