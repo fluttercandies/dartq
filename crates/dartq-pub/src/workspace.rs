@@ -151,6 +151,23 @@ pub fn find_workspace_root(from: &Path) -> Result<WorkspaceLayout, PubError> {
 /// working directory (#2593 — `Path::parent` cannot ascend past `"."`).
 /// Lexical only: the caller's symlink spelling survives, so the walk's
 /// answers keep the spelling they were asked with.
+/// The root [`find_workspace_root`] finds for `from`, without loading the
+/// members of a root that is the first pubspec met — `from`'s own, with
+/// no `resolution`: they can fail the walk but never move the root.
+///
+/// # Errors
+///
+/// [`find_workspace_root`]'s, except the member errors of such a root.
+pub fn find_workspace_root_dir(from: &Path) -> Result<PathBuf, PubError> {
+    let start = walk_start(from);
+    if start.join("pubspec.yaml").is_file()
+        && load_pubspec(&start)?.resolution == Resolution::Unspecified
+    {
+        return Ok(start);
+    }
+    find_workspace_root(from).map(|layout| layout.root)
+}
+
 pub(crate) fn walk_start(from: &Path) -> PathBuf {
     if from.is_absolute() {
         normalize(from)
@@ -588,6 +605,46 @@ mod tests {
         let nested = dir.join("lib").join("src");
         std::fs::create_dir_all(&nested).expect("mkdir");
         assert_eq!(find_workspace_root(&nested).expect("layout").root, dir);
+    }
+
+    /// The root directory alone: a root met first is the root even when a
+    /// member fails the walk; from a member, or below the root, the walk's
+    /// own root.
+    #[test]
+    fn the_root_dir_skips_a_first_met_roots_members() {
+        let root = temp_dir("ws-dir");
+        write(
+            &root.join("pubspec.yaml"),
+            "name: ws_root\nenvironment:\n  sdk: ^3.5.0\nworkspace:\n  - pkg_b\n  - pkg_c\n",
+        );
+        write(
+            &root.join("pkg_b").join("pubspec.yaml"),
+            "name: pkg_b\nenvironment:\n  sdk: ^3.5.0\nresolution: workspace\n",
+        );
+        write(&root.join("pkg_c").join("pubspec.yaml"), "name: [\n");
+        assert!(find_workspace_root(&root).is_err(), "a broken member");
+        assert_eq!(find_workspace_root_dir(&root).expect("root"), root);
+        write(
+            &root.join("pkg_c").join("pubspec.yaml"),
+            "name: pkg_c\nenvironment:\n  sdk: ^3.5.0\nresolution: workspace\n",
+        );
+        for from in [root.join("pkg_b"), root.join("pkg_b/lib"), root.join("lib")] {
+            std::fs::create_dir_all(&from).expect("mkdir");
+            assert_eq!(
+                find_workspace_root_dir(&from).expect("root"),
+                find_workspace_root(&from).expect("layout").root
+            );
+        }
+        assert_eq!(
+            find_workspace_root_dir(&root.join("pkg_b")).expect("root"),
+            root
+        );
+        write(&root.join("pubspec.yaml"), "name: [\n");
+        assert!(
+            find_workspace_root_dir(&root).is_err(),
+            "the root's own pubspec"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

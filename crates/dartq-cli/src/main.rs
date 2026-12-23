@@ -2699,8 +2699,9 @@ fn resolve_targets(paths: &[PathBuf]) -> Result<Vec<TargetKind>, PathBuf> {
 /// floor at the nearest pubspec dir. Other findings keep the input dir —
 /// `open_engine` reproduces the refusal as the usage-tier error.
 fn workspace_root_of(dir: &Path) -> PathBuf {
-    match dartq_pub::find_workspace_root(dir) {
-        Ok(workspace) => workspace.root,
+    // The root alone: a root's member errors land on `dir` either way.
+    match dartq_pub::find_workspace_root_dir(dir) {
+        Ok(root) => root,
         Err(dartq_pub::PubError::NoRoot(_)) => dir.to_path_buf(),
         // The nearest-pubspec floor: the first ancestor carrying a
         // `pubspec.yaml` is the root `assemble` picks for this arm.

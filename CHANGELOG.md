@@ -119,6 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
+- Finding the analysis root of a run started at a workspace root no
+  longer loads every member's pubspec: a root met first is the root
+  whatever its members hold (8 ms of every run over 82 members).
 - A library-cache probe derives the entry keys of every library and
   checks the entries it takes all at once, comparing content hashes
   without allocating: 12 ms instead of 20 ms over 23k libraries. The

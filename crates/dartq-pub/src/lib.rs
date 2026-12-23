@@ -135,7 +135,10 @@ pub use universe::{
     enclosing_universe, scan,
 };
 pub use version::{LanguageVersion, Version, VersionConstraint, VersionRange};
-pub use workspace::{WorkspaceLayout, find_workspace_root, normalize, workspace_ref_mismatches};
+pub use workspace::{
+    WorkspaceLayout, find_workspace_root, find_workspace_root_dir, normalize,
+    workspace_ref_mismatches,
+};
 
 /// Errors from parsing or consuming pub artifacts.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
