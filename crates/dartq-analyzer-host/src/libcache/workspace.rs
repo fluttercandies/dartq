@@ -719,6 +719,12 @@ fn add(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     crate::add(hasher, bytes);
 }
 
+/// [`add`]'s leg appended to `out`, for a hasher to take later.
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
 fn finish(hasher: &blake3::Hasher) -> Hash {
     let mut out = [0u8; 16];
     out.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
@@ -1034,19 +1040,28 @@ fn environment(
         }
         None => add(&mut hasher, b"-"),
     }
-    for (file, bytes) in files.iter().zip(read) {
-        if file.dart {
-            continue;
-        }
-        add(&mut hasher, file.rel.as_bytes());
-        add(&mut hasher, &file.hash);
-        let name = file.path.file_name().and_then(|name| name.to_str());
-        if name.is_some_and(|name| name.starts_with("analysis_options")) {
-            includes(&mut hasher, &file.path, bytes, configs, resolver, 0)?;
-        }
-        if name == Some("pubspec.yaml") {
-            pubspec_paths(&mut hasher, &file.path, bytes)?;
-        }
+    // Each file's legs are gathered in parallel and hashed in file order:
+    // the digest of their concatenation is the serial one.
+    let legs: Vec<Result<Vec<u8>, Uncacheable>> = files
+        .par_iter()
+        .zip(read)
+        .filter(|(file, _)| !file.dart)
+        .map(|(file, bytes)| {
+            let mut legs = Vec::new();
+            put(&mut legs, file.rel.as_bytes());
+            put(&mut legs, &file.hash);
+            let name = file.path.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(|name| name.starts_with("analysis_options")) {
+                includes(&mut legs, &file.path, bytes, configs, resolver, 0)?;
+            }
+            if name == Some("pubspec.yaml") {
+                pubspec_paths(&mut legs, &file.path, bytes)?;
+            }
+            Ok(legs)
+        })
+        .collect();
+    for legs in legs {
+        hasher.update(&legs?);
     }
     Ok(finish(&hasher))
 }
@@ -1094,7 +1109,7 @@ fn listing(dir: &Path) -> Vec<u8> {
 /// The options include chain of `path` outside the walk: each included
 /// file's content (or absence), recursively.
 fn includes(
-    hasher: &mut blake3::Hasher,
+    out: &mut Vec<u8>,
     path: &Path,
     bytes: &[u8],
     configs: &Configs,
@@ -1121,7 +1136,7 @@ fn includes(
         Some(_) => return Err(Uncacheable::new("an include that is not a uri")),
     };
     for uri in uris {
-        add(hasher, uri.as_bytes());
+        put(out, uri.as_bytes());
         let targets: Vec<PathBuf> = if let Some(rest) = uri.strip_prefix("package:") {
             let Some((name, rest)) = rest.split_once('/') else {
                 continue;
@@ -1142,13 +1157,13 @@ fn includes(
                 // includes join from its own entry.
                 continue;
             }
-            add(hasher, target.as_os_str().as_encoded_bytes());
+            put(out, target.as_os_str().as_encoded_bytes());
             let print = fingerprint(&target);
-            add(hasher, &print);
+            put(out, &print);
             if print.first() == Some(&b'f')
                 && let Ok(bytes) = std::fs::read(&target)
             {
-                includes(hasher, &target, &bytes, configs, resolver, depth + 1)?;
+                includes(out, &target, &bytes, configs, resolver, depth + 1)?;
             }
         }
     }
@@ -1161,11 +1176,7 @@ fn includes(
 /// an absent one also fingerprints its directory and that directory's
 /// subdirectories' same-named entries (the asset variant lookup), and a
 /// wildcard pattern its literal prefix.
-fn pubspec_paths(
-    hasher: &mut blake3::Hasher,
-    path: &Path,
-    bytes: &[u8],
-) -> Result<(), Uncacheable> {
+fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Uncacheable> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
     };
@@ -1200,13 +1211,13 @@ fn pubspec_paths(
             None => string.as_str(),
         };
         let target = lexical(&dir.join(literal));
-        add(hasher, string.as_bytes());
+        put(out, string.as_bytes());
         let kind = std::fs::metadata(&target);
         match kind {
-            Ok(meta) if meta.is_dir() => add(hasher, &list(&target)),
-            Ok(_) => add(hasher, b"f"),
+            Ok(meta) if meta.is_dir() => put(out, &list(&target)),
+            Ok(_) => put(out, b"f"),
             Err(_) => {
-                add(hasher, b"n");
+                put(out, b"n");
                 // Only an asset is looked up among its directory's
                 // resolution variants.
                 if !assets.contains(&string) {
@@ -1219,11 +1230,11 @@ fn pubspec_paths(
                     continue;
                 }
                 let names = list(parent);
-                add(hasher, &names);
+                put(out, &names);
                 for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
                     if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                         let variant = entry.path().join(name);
-                        add(hasher, &[u8::from(variant.exists())]);
+                        put(out, &[u8::from(variant.exists())]);
                     }
                 }
             }

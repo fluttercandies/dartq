@@ -112,6 +112,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   walked (a tree whose package configs name others walks those after
   it), and the freshness archive is written while the plugin mode is
   decided.
+- A daemon-less answer from the library cache gathers what each
+  `pubspec.yaml` and `analysis_options.yaml` names on disk (the
+  environment the cached rows hold under) for all of them at once
+  instead of one after another: 10 ms instead of 21 ms over 100
+  packages.
 - Finding the pinned folders no longer compares each package folder with
   every other: with hundreds of packages that took 13 ms of every
   daemon-less answer and of every live check. Checking that a restored
