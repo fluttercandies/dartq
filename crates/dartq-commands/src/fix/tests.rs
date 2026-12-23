@@ -2331,6 +2331,74 @@ fn engine_pass_fixes_a_semantic_only_file() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A file opening with a BOM: the engine analyzes the text past it, the
+/// patch rows and the apply's basis are the file's. A file the engine
+/// rows come from (`a.dart`, a parser row) and one only the lint face
+/// reads (`b.dart`) put the same lint edit at the same offset, past the
+/// BOM, and the applied text keeps it.
+#[test]
+fn bom_files_patch_in_the_file_coordinates() {
+    use crate::workspace::test_fixture::workspace;
+
+    let bom = "\u{FEFF}";
+    let with_engine_row = format!("{bom}var a = new Object();\nexternal class C {{}}\n");
+    let lint_only = format!("{bom}var a = new Object();\n");
+    let root = workspace(
+        "fix_bom",
+        &[
+            (
+                "analysis_options.yaml",
+                "linter:\n  rules:\n    - unnecessary_new\n",
+            ),
+            ("lib/a.dart", &with_engine_row),
+            ("lib/b.dart", &lint_only),
+        ],
+    );
+    let root = root.canonicalize().expect("canonical root");
+    let mut hosts = PluginHosts::empty();
+    let sets = collect_set(
+        std::slice::from_ref(&root.join("lib")),
+        &mut hosts,
+        Some(&root.join("sdk")),
+    )
+    .expect("collect");
+    for (file, source, expected) in [
+        (
+            "a.dart",
+            &with_engine_row,
+            format!("{bom}var a = Object();\nclass C {{}}\n"),
+        ),
+        ("b.dart", &lint_only, format!("{bom}var a = Object();\n")),
+    ] {
+        let set = sets
+            .iter()
+            .find(|set| set.path.ends_with(file))
+            .unwrap_or_else(|| panic!("{file} carries rows: {sets:?}"));
+        assert_eq!(set.basis, dartq_source::content_hash(source.as_bytes()));
+        let new = set
+            .fixes
+            .iter()
+            .find(|fix| fix.rule == "unnecessary_new")
+            .expect("the lint row");
+        assert_eq!((new.edit.offset, new.edit.length), (9, 4), "{file}");
+        let edits: Vec<Edit> = set
+            .fixes
+            .iter()
+            .filter(|fix| fix.role == FixRole::Primary)
+            .map(|fix| fix.edit.clone())
+            .collect();
+        let (patched, outcomes) = apply(source, &edits);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == EditOutcome::Applied),
+            "{file}: {outcomes:?}"
+        );
+        assert_eq!(patched, expected, "{file}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
 // -----------------------------------------------------------------------
 // Breadth: the mechanically-provable table additions (one golden per
 // new family; the goldens above are the regression set proving the

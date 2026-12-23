@@ -184,9 +184,10 @@ pub fn collect_set_with_evidence(
             eprintln!("{}", rejection_notice(path));
             continue;
         }
-        // A file the engine rows came from keeps the engine's text: every
-        // row of the set is computed from that one snapshot, which is what
-        // the apply stage compares the file against.
+        // A file the engine rows came from keeps the engine's text (with
+        // the file's BOM, if any, back in front): every row of the set is
+        // computed from that one snapshot, which is what the apply stage
+        // compares the file against.
         let text = match analyzed.remove(path) {
             Some(text) => text,
             None if !semantic_rows.is_empty() => continue,

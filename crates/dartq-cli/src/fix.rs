@@ -1048,6 +1048,43 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
+    /// A BOM'd file's set is anchored past the BOM and compared against
+    /// the file's bytes: the apply keeps the BOM, and an edit since still
+    /// refuses the set.
+    #[test]
+    fn fix_apply_keeps_a_leading_bom() {
+        let root = std::env::temp_dir().join(format!("dq_cli_fix_bom_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("a.dart");
+        let source = "\u{FEFF}void f() { var a = new B(); }\n";
+        let lines = LineIndex::new(source);
+        let mut set = unnecessary_new_fix(&path);
+        set.basis = content_hash(source.as_bytes());
+        set.fixes[0].edit = fix::anchored_edit(source, &lines, 20, 4, "");
+        let per_file = vec![set];
+
+        let edited = "\u{FEFF}void f() { var a = new B(); }\nvar added = 1;\n";
+        fs::write(&path, edited).expect("write");
+        let mut out = Vec::new();
+        apply_and_report(&per_file, false, crate::OutputFormat::Lon, &mut out);
+        assert!(String::from_utf8(out).expect("utf-8").contains("stale:1"));
+        assert_eq!(fs::read_to_string(&path).expect("read"), edited);
+
+        fs::write(&path, source).expect("write");
+        let mut out = Vec::new();
+        assert_eq!(
+            apply_and_report(&per_file, false, crate::OutputFormat::Lon, &mut out),
+            exit::CLEAN
+        );
+        assert!(String::from_utf8(out).expect("utf-8").contains("applied:1"));
+        assert_eq!(
+            fs::read(&path).expect("read"),
+            "\u{FEFF}void f() { var a = B(); }\n".as_bytes()
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// A file edited after the rows were computed is refused whole, even
     /// where every anchor still holds: the edit since may change what the
     /// fix means, and the concurrent bytes stay as they were written. A

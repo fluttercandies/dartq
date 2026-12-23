@@ -218,14 +218,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   apply writes only while the file still holds exactly that text: any
   change since, a deletion included, reports the file's rows `stale` and
   leaves it as it is, where an edit that left the anchors intact was
-  applied over. The write itself compares the file again and replaces it
-  by a rename, so a reader or a crash never sees half a file (a file with
-  other hard links, or another owner, is rewritten in place instead); a
-  file it creates must still be absent, and a read-only file is refused.
-  `dartq rename --write` refuses a file whose text differs from the
-  analyzed one at all (it compared lengths and the renamed sites) and
-  writes the same way, and so do `dartq init` and the `dartq ide`
-  edits of editor settings and `dartq.yaml`.
+  applied over. A file opening with a byte order mark keeps it, and its
+  rows count it in their offsets and columns, as they did before, whether
+  or not the engine reported on the file. The write itself compares the
+  file again and replaces it by a rename, so a reader or a crash never
+  sees half a file (a file with other hard links, or another owner, is
+  rewritten in place instead); a file it creates must still be absent, and
+  a read-only file is refused. `dartq rename --write` refuses a file whose
+  text differs from the analyzed one at all (it compared lengths and the
+  renamed sites), renames in a file opening with a byte order mark, which
+  it refused as changed, and writes the same way, and so do `dartq init`
+  and the `dartq ide` edits of editor settings and `dartq.yaml`.
 - On Dart 3.12 the plugin sidecar's host runs with its result cache
   again: a hook meant for the 3.13 plugin server had been added to the
   3.12 one's, whose anchor that server lacks, so every 3.12 host was

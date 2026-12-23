@@ -438,22 +438,28 @@ pub fn patched_text(
         return Ok(disk_text.to_owned());
     }
     let path = engine.file_table().path(file).expect("edited file path");
-    // The edit set belongs to the analyzed text: a disk text that differs
-    // at all is drift — refused, since an edit since the analysis may add
-    // or remove references the set does not know about.
-    if engine.content(file) != Some(disk_text.as_bytes()) {
+    // The edit set belongs to the analyzed text (the engine reads a file
+    // past one leading BOM, which the write keeps): a disk text that
+    // differs at all is drift — refused, since an edit since the analysis
+    // may add or remove references the set does not know about.
+    let (bom, text) = match disk_text.strip_prefix('\u{FEFF}') {
+        Some(text) => ("\u{FEFF}", text),
+        None => ("", disk_text),
+    };
+    if engine.content(file) != Some(text.as_bytes()) {
         return Err(RenameError::Stale(path.to_owned()));
     }
     let old = target.name;
-    let mut patched = disk_text.to_owned();
+    let mut patched = text.to_owned();
     for edit in edits.iter().rev() {
-        let start = index.utf16_to_byte(disk_text, edit.range.offset) as usize;
-        let end = index.utf16_to_byte(disk_text, edit.range.offset + edit.range.length) as usize;
-        if disk_text.get(start..end) != Some(old) {
+        let start = index.utf16_to_byte(text, edit.range.offset) as usize;
+        let end = index.utf16_to_byte(text, edit.range.offset + edit.range.length) as usize;
+        if text.get(start..end) != Some(old) {
             return Err(RenameError::Stale(path.to_owned()));
         }
         patched.replace_range(start..end, new_name);
     }
+    patched.insert_str(0, bom);
     Ok(patched)
 }
 
@@ -1231,6 +1237,21 @@ mod tests {
             "the cross-file use renamed in place"
         );
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A file opening with a BOM renames past it and keeps it.
+    #[test]
+    fn patched_text_keeps_a_leading_bom() {
+        let root = workspace("rename_bom", &[("lib/a.dart", "\u{FEFF}void fa() {}\n")]);
+        let (mut engine, _) = open_engine(&root, Some(&root.join("sdk"))).expect("engine");
+        let a = canonical(&root, "lib/a.dart");
+        let run = rename(&mut engine, &a, Anchor::Utf16Offset(5), "gb").expect("rename");
+        let text = std::fs::read_to_string(&a).expect("read");
+        assert_eq!(
+            patched_text(&run, run.edits[0].file, &text, "gb").expect("patch"),
+            "\u{FEFF}void gb() {}\n"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

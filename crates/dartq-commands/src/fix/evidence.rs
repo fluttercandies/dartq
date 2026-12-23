@@ -157,7 +157,27 @@ pub(crate) fn semantic_fix_diagnostics(
             imports.insert(path.clone(), context);
         }
     }
+    // The engine analyzed the text past a file's leading BOM, while the
+    // patch document and the apply's comparison are the file's: such a
+    // file's text takes the BOM back and its rows move past it (one
+    // UTF-16 unit). A file that changed meanwhile fails the comparison
+    // either way.
+    for (path, text) in &mut texts {
+        if starts_with_bom(path) {
+            text.insert(0, '\u{FEFF}');
+            for row in rows.get_mut(path).into_iter().flatten() {
+                row.range.offset += 1;
+            }
+        }
+    }
     (rows, evidence, imports, texts)
+}
+
+fn starts_with_bom(path: &Path) -> bool {
+    let mut head = [0; 3];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut head))
+        .is_ok_and(|()| head == [0xEF, 0xBB, 0xBF])
 }
 
 // ---------------------------------------------------------------------------
