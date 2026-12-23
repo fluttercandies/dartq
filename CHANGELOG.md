@@ -116,7 +116,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pubspec.yaml` and `analysis_options.yaml` names on disk (the
   environment the cached rows hold under) for all of them at once
   instead of one after another, and within a pubspec each string it
-  names: 6 ms instead of 21 ms over 100 packages. The digests over every recorded and pinned file's identity
+  names: 6 ms instead of 21 ms over 88 packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
 - An answered-turn record pins the digest of the stamp set it was
@@ -132,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks the entries it takes all at once, comparing content hashes
   without allocating: 12 ms instead of 20 ms over 23k libraries. The
   miss it reports is the first one a check in library order meets.
+- The pubspecs whose asset, path and workspace reads pin a daemon-less
+  answer are parsed all at once: 2 ms instead of 8 ms over 88 pubspecs.
 - Deciding the plugin mode of an answer checks the nested
   `analysis_options.yaml` files and hashes the plugin packages' files all
   at once (7 ms instead of 12 ms with a dozen nested options files); the

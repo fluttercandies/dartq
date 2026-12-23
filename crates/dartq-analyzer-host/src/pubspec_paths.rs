@@ -45,6 +45,7 @@
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde_yaml::Value;
 
@@ -104,16 +105,20 @@ impl Reads {
         let mut reads = Self::default();
         let mut parsed = PARSED.lock();
         let parsed = parsed.get_or_insert_with(FxHashMap::default);
-        for (pubspec, stat) in snapshot.entries() {
-            if pubspec
-                .file_name()
-                .is_none_or(|name| name != "pubspec.yaml")
-            {
-                continue;
-            }
-            if parsed.get(pubspec).is_none_or(|(seen, _)| seen != stat) {
-                parsed.insert(pubspec.to_path_buf(), (*stat, Self::of_one(pubspec)));
-            }
+        let pubspecs: Vec<(&Path, &Stat)> = snapshot
+            .entries()
+            .filter(|(path, _)| path.file_name().is_some_and(|name| name == "pubspec.yaml"))
+            .collect();
+        // The pubspecs not parsed at their stat yet, all at once.
+        let fresh: Vec<(PathBuf, Stat, Self)> = pubspecs
+            .par_iter()
+            .filter(|(pubspec, stat)| parsed.get(*pubspec).is_none_or(|(seen, _)| seen != *stat))
+            .map(|(pubspec, stat)| (pubspec.to_path_buf(), **stat, Self::of_one(pubspec)))
+            .collect();
+        for (pubspec, stat, own) in fresh {
+            parsed.insert(pubspec, (stat, own));
+        }
+        for (pubspec, _) in pubspecs {
             let own = &parsed[pubspec].1;
             reads.reads.extend(own.reads.iter().cloned());
             if reads.unparsed.is_none() {
