@@ -268,10 +268,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery looked beside the link and found none, and through a version
   manager's shim (mise, asdf), whose SDK the manager names (`mise which
   dart`, `asdf which dart`): nothing is run through the shim, installed or
-  written. The answer is kept in dartq's cache (`shims/`) until a version
-  file in the folder or above it, a global config or the installed
-  versions change, and a manager that gives none within 3 s is given up on
-  with a line on stderr. A pre-release SDK's `--stats` line says the IDE
+  written. The answer is kept in dartq's cache (`shims/`) until something
+  mise or asdf read for it changes: their environment (`MISE_*`, `ASDF_*`,
+  a tool's version among them) or `PATH`; in the folder, every folder
+  above it and the home folder, the mise files (`mise.toml`,
+  `.mise.toml`, `mise.local.toml`, `mise.<env>.toml`, `.mise/`, `mise/`,
+  `.miserc.toml`, `.config/mise.toml`, `.config/mise/`, `.rtx.toml`), the
+  `.tool-versions` (or the name `ASDF_TOOL_VERSIONS_FILENAME` gives it)
+  and the version files a plugin may read for a tool with a `dart`
+  (`*-version`, `.fvmrc`, `.fvm/`, and what an installed plugin declares);
+  the global and system configs, which configs mise trusts, and the
+  plugins and versions installed. A mise config with a template, or one
+  that renames the config files, keeps no answer, nor does a plugin whose
+  version files cannot be read off its declaration. `dartq cache
+  stats|gc` count the kept answers (the `shims` face) and remove those
+  whose executable or folder is gone or that went a month unwritten. A
+  manager that gives no answer within 3 s is given up on with a line on
+  stderr. A pre-release SDK's `--stats` line says the IDE
   route refuses it (it ran per run without a word).
 - On Dart 3.14 and later the json face prints every context message's
   offsets as 0, as `dart analyze` does there: its dartdev reads the

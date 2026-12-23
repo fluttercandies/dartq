@@ -84,14 +84,21 @@ fn which(
     cache: Option<&Path>,
     timeout: Duration,
 ) -> Option<PathBuf> {
-    let stamp = stamp(manager, dart, cwd);
-    let entry = cache.map(|dir| dir.join(entry_name(dart, cwd)));
-    if let Some(path) = entry.as_deref().and_then(|entry| cached(entry, &stamp)) {
+    // A stamp that cannot pin the answer keeps nothing: the manager is
+    // asked every time.
+    let stamp = cache.and_then(|_| stamp(manager, dart, cwd));
+    let entry = stamp
+        .as_ref()
+        .and(cache)
+        .map(|dir| dir.join(entry_name(dart, cwd)));
+    if let (Some(entry), Some(stamp)) = (&entry, &stamp)
+        && let Some(path) = cached(entry, stamp)
+    {
         return Some(path);
     }
     let path = ask(manager, dart, cwd, timeout)?;
-    if let Some(entry) = &entry {
-        remember(entry, &stamp, &path);
+    if let (Some(entry), Some(stamp)) = (&entry, &stamp) {
+        remember(entry, stamp, &path);
     }
     Some(path)
 }
@@ -147,16 +154,31 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
     path.is_absolute().then_some(path)
 }
 
-/// What a manager's answer depends on, spelled out: the manager binary,
-/// the shim, the directory, the managers' environment variables, the
-/// version files in the directory and every folder above it and in the
-/// home folder (`.tool-versions`, `mise.toml` and its kin, `.config/mise`,
-/// a `*-version` file), the global configs, and the versions installed.
-/// Files are stamped by size, mtime and inode; a version file created or
-/// removed changes the listing.
-fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> String {
+/// What a manager's answer depends on, spelled out, as mise's and asdf's
+/// documentation lists it: the manager binary and the shim; the
+/// directory; the managers' environment (`MISE_*`, `RTX_*`, `ASDF_*`, a
+/// tool's version among them) with `PATH` (a `system` version) and the
+/// XDG folders; in the directory, every folder above it and the home
+/// folder, the mise and asdf files (`mise.toml`, `.mise.toml`,
+/// `mise.local.toml`, `mise.<env>.toml`, `.mise/`, `mise/`, `.miserc.toml`,
+/// `.config/mise.toml`, `.config/mise/`, `.config/miserc.toml`, `.rtx.toml`,
+/// `.tool-versions` or the name asdf's environment gives it) and the
+/// idiomatic version files a manager may read for a tool with a `dart`
+/// (`*-version`, `*version`, `.fvmrc`, `.fvm/`, and what an installed
+/// plugin declares); the global and system configs, mise's state (which
+/// configs are trusted), and the plugins and versions installed. Files are
+/// stamped by size, mtime and inode; a file created or removed changes
+/// the listing.
+///
+/// `None` where no stamp can pin the answer: a mise config with a
+/// template (which may run a command or read any file), one that renames
+/// the config files, and a plugin whose version files cannot be read off
+/// its declaration.
+fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> Option<String> {
     use std::fmt::Write as _;
-    let mut stamp = format!(
+    let mut stamp = Stamp::default();
+    let _ = write!(
+        stamp.text,
         "{}\n{}\n{}\n",
         manager.display(),
         dart.display(),
@@ -168,122 +190,365 @@ fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> String {
                 ["MISE_", "RTX_", "ASDF_"]
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
-                    || ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"].contains(&name)
+                    || [
+                        "HOME",
+                        "PATH",
+                        "XDG_CONFIG_HOME",
+                        "XDG_DATA_HOME",
+                        "XDG_STATE_HOME",
+                    ]
+                    .contains(&name)
             })
         })
         .collect();
     vars.sort();
     for (name, value) in &vars {
-        let _ = writeln!(stamp, "{}={}", name.display(), value.display());
+        let _ = writeln!(stamp.text, "{}={}", name.display(), value.display());
     }
-    stamp_file(&mut stamp, manager);
-    let tool_versions = std::env::var("ASDF_DEFAULT_TOOL_VERSIONS_FILENAME").ok();
+    stamp.file(manager);
+    stamp.file(dart);
+    let var = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
     let home = std::env::home_dir();
+    let at_home = |relative: &str| home.as_ref().map(|home| home.join(relative));
+    let config = var("XDG_CONFIG_HOME").or_else(|| at_home(".config"));
+    let data = var("XDG_DATA_HOME").or_else(|| at_home(".local/share"));
+    let state = var("XDG_STATE_HOME").or_else(|| at_home(".local/state"));
+    let mise_data = var("MISE_DATA_DIR").or_else(|| data.map(|data| data.join("mise")));
+    let asdf_data = var("ASDF_DATA_DIR").or_else(|| at_home(".asdf"));
+    // The plugins first: the version files they declare are looked for
+    // in every folder below.
+    let mut names: Vec<String> = [
+        "ASDF_TOOL_VERSIONS_FILENAME",
+        "ASDF_DEFAULT_TOOL_VERSIONS_FILENAME",
+        "MISE_DEFAULT_CONFIG_FILENAME",
+        "MISE_DEFAULT_TOOL_VERSIONS_FILENAME",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .collect();
+    for plugins in [&mise_data, &asdf_data]
+        .into_iter()
+        .flatten()
+        .map(|data| data.join("plugins"))
+    {
+        stamp.tree(&plugins, 3);
+        names.extend(declared_files(&plugins)?);
+    }
+    for installs in [&mise_data, &asdf_data].into_iter().flatten() {
+        stamp.tree(&installs.join("installs"), 1);
+    }
     let outside = home.as_deref().filter(|home| !cwd.starts_with(home));
     for dir in cwd.ancestors().chain(outside) {
-        stamp_versions(&mut stamp, dir, tool_versions.as_deref());
+        stamp.versions(dir, &names);
     }
-    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
-    let config = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|home| home.join(".config")));
-    let data = var("XDG_DATA_HOME")
-        .or_else(|| home.as_ref().map(|home| home.join(".local").join("share")));
     for file in [
         var("MISE_GLOBAL_CONFIG_FILE"),
-        var("ASDF_CONFIG_FILE"),
-        home.as_ref().map(|home| home.join(".asdfrc")),
+        var("MISE_SYSTEM_CONFIG_FILE"),
+        var("ASDF_CONFIG_FILE").or_else(|| at_home(".asdfrc")),
     ]
     .into_iter()
     .flatten()
     {
-        stamp_file(&mut stamp, &file);
+        stamp.config(&file, 0);
     }
     for dir in [
         var("MISE_CONFIG_DIR").or_else(|| config.map(|config| config.join("mise"))),
-        Some(PathBuf::from("/etc/mise")),
+        var("MISE_SYSTEM_CONFIG_DIR").or_else(|| Some(PathBuf::from("/etc/mise"))),
     ]
     .into_iter()
     .flatten()
     {
-        stamp_tree(&mut stamp, &dir, 2);
+        stamp.config(&dir, 3);
     }
-    for installs in [
-        var("MISE_DATA_DIR").or_else(|| data.map(|data| data.join("mise"))),
-        var("ASDF_DATA_DIR").or_else(|| home.as_ref().map(|home| home.join(".asdf"))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        stamp_tree(&mut stamp, &installs.join("installs"), 1);
+    if let Some(state) = var("MISE_STATE_DIR").or_else(|| state.map(|state| state.join("mise"))) {
+        stamp.tree(&state, 2);
     }
-    stamp
+    (!stamp.unpinned).then_some(stamp.text)
 }
 
-/// The version files in `dir`: their names, and the stamps of the files
-/// and of the mise folders' trees.
-fn stamp_versions(stamp: &mut String, dir: &Path, tool_versions: Option<&str>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut names: Vec<std::ffi::OsString> = entries
-        .filter_map(|entry| Some(entry.ok()?.file_name()))
-        .filter(|name| {
-            name.to_str().is_some_and(|name| {
-                name.contains("mise")
-                    || name.contains("tool-versions")
-                    || name.ends_with("-version")
-                    || name == ".config"
-                    || Some(name) == tool_versions
+/// A stamp in the making ([`stamp`]).
+#[derive(Default)]
+struct Stamp {
+    text: String,
+    /// A config the stamp cannot pin the answer of was met.
+    unpinned: bool,
+}
+
+impl Stamp {
+    /// The version files in `dir` (the names asdf's and mise's
+    /// environment and the installed plugins give them among them):
+    /// their names, and the stamps of the files and of their folders'
+    /// trees.
+    fn versions(&mut self, dir: &Path, names: &[String]) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut found: Vec<std::ffi::OsString> = entries
+            .filter_map(|entry| Some(entry.ok()?.file_name()))
+            .filter(|name| {
+                name.to_str().is_some_and(|name| {
+                    name == ".config"
+                        || name.contains("mise")
+                        || name.contains("rtx")
+                        || name.contains("tool-versions")
+                        || name.ends_with("version")
+                        || name.starts_with(".fvm")
+                        || names.iter().any(|named| named == name)
+                })
             })
-        })
-        .collect();
-    names.sort();
-    for name in names {
-        let path = dir.join(&name);
-        if name == ".config" {
-            stamp_versions(stamp, &path, None);
-        } else {
-            stamp_tree(stamp, &path, 2);
+            .collect();
+        found.sort();
+        for name in found {
+            let path = dir.join(&name);
+            if name == ".config" {
+                self.dot_config(&path);
+            } else if name.to_str().is_some_and(|name| name.starts_with(".fvm")) {
+                // fvm's folder links the SDKs: its own entries only.
+                self.tree(&path, 1);
+            } else {
+                self.config(&path, 3);
+            }
         }
     }
+
+    /// A project's `.config` folder: its mise entries only.
+    fn dot_config(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.contains("mise"))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        for path in found {
+            self.config(&path, 3);
+        }
+    }
+
+    /// [`Stamp::tree`] over a config file or folder, whose TOML files are
+    /// read too: a mise template (which may run a command or read any
+    /// file) and the settings that rename the config files leave the
+    /// stamp unpinned.
+    fn config(&mut self, path: &Path, depth: u32) {
+        const UNPINNED: [&str; 4] = [
+            "{{",
+            "{%",
+            "override_config_filenames",
+            "override_tool_versions_filenames",
+        ];
+        if !self.file(path) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "toml")
+                && let Ok(text) = std::fs::read_to_string(path)
+                && UNPINNED.iter().any(|mark| text.contains(mark))
+            {
+                self.unpinned = true;
+            }
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            self.config(&child, depth - 1);
+        }
+    }
+
+    /// `path`'s stamp and, `depth` levels down, its entries'.
+    fn tree(&mut self, path: &Path, depth: u32) {
+        if !self.file(path) || depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        let mut children: Vec<PathBuf> = entries
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            self.tree(&child, depth - 1);
+        }
+    }
+
+    /// Appends `path`'s stamp line; whether it is a folder.
+    fn file(&mut self, path: &Path) -> bool {
+        use std::fmt::Write as _;
+        let _ = write!(self.text, "{}", path.display());
+        let Ok(metadata) = std::fs::metadata(path) else {
+            self.text.push_str(" -\n");
+            return false;
+        };
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_nanos());
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
+        #[cfg(not(unix))]
+        let inode = 0;
+        let _ = writeln!(self.text, " {} {mtime} {inode}", metadata.len());
+        metadata.is_dir()
+    }
 }
 
-/// `path`'s stamp and, `depth` levels down, its entries'.
-fn stamp_tree(stamp: &mut String, path: &Path, depth: u32) {
-    let is_dir = stamp_file(stamp, path);
-    if !is_dir || depth == 0 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
+/// The version file names the plugins under `plugins` declare: an
+/// asdf plugin's `bin/list-legacy-filenames` (one `echo` of the
+/// names), a vfox plugin's `legacyFilenames` in `metadata.lua`. `None`
+/// when a declaration says them some other way.
+fn declared_files(plugins: &Path) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let Ok(entries) = std::fs::read_dir(plugins) else {
+        return Some(names);
     };
-    let mut children: Vec<PathBuf> = entries
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        .collect();
-    children.sort();
-    for child in children {
-        stamp_tree(stamp, &child, depth - 1);
+    for plugin in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+        if let Ok(script) = std::fs::read_to_string(plugin.join("bin/list-legacy-filenames")) {
+            let mut echoes = script
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'));
+            let words = echoes.next()?.strip_prefix("echo ")?;
+            if echoes.next().is_some() {
+                return None;
+            }
+            for word in words.split_whitespace() {
+                let word = word.trim_matches(|c| c == '"' || c == '\'');
+                if word.contains(['$', '`', '*', '?']) {
+                    return None;
+                }
+                names.push(word.split('/').next()?.to_owned());
+            }
+        }
+        if let Ok(metadata) = std::fs::read_to_string(plugin.join("metadata.lua"))
+            && let Some(at) = metadata.find("legacyFilenames")
+        {
+            let list = &metadata[at..];
+            let list = &list[list.find('{')? + 1..list.find('}')?];
+            for item in list
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+            {
+                let name = item
+                    .strip_prefix('"')
+                    .and_then(|item| item.strip_suffix('"'))
+                    .or_else(|| item.strip_prefix('\'')?.strip_suffix('\''))?;
+                names.push(name.split('/').next()?.to_owned());
+            }
+        }
+    }
+    Some(names)
+}
+
+/// The version managers' kept answers (`dartq/shims` in the cache
+/// folder): `dartq cache stats|gc`'s view of them.
+pub struct ManagerCache {
+    /// The folder.
+    pub root: PathBuf,
+}
+
+/// How long a torn answer write must age before `gc` removes it.
+const TMP_GRACE: Duration = Duration::from_hours(1);
+/// How long a kept answer stands unwritten before `gc` removes it: a
+/// stamp that held that long is asked again once at most.
+const ENTRY_AGE: Duration = Duration::from_hours(30 * 24);
+
+impl ManagerCache {
+    /// The folder under the cache root; `None` with neither
+    /// `XDG_CACHE_HOME` nor a home folder.
+    #[must_use]
+    pub fn discover() -> Option<Self> {
+        cache_dir().map(|root| Self { root })
+    }
+
+    /// `(entries, bytes)`: the kept answers and every byte under the
+    /// folder, torn writes included. Read-only.
+    #[must_use]
+    pub fn usage(&self) -> (u64, u64) {
+        self.files()
+            .fold((0, 0), |(entries, bytes), (path, len, _)| {
+                (entries + u64::from(!is_tmp(&path)), bytes + len)
+            })
+    }
+
+    /// Removes what no run reads again: answers whose executable or
+    /// folder is gone, answers unwritten for 30 days, unreadable ones,
+    /// and torn writes older than an hour. `(entries removed, bytes
+    /// freed)`; a file that cannot be removed is skipped.
+    #[must_use]
+    pub fn gc(&self) -> (u64, u64) {
+        let now = std::time::SystemTime::now();
+        let age = |mtime: std::time::SystemTime| now.duration_since(mtime).unwrap_or_default();
+        let mut removed = (0, 0);
+        for (path, len, mtime) in self.files().collect::<Vec<_>>() {
+            let dead = if is_tmp(&path) {
+                age(mtime) > TMP_GRACE
+            } else {
+                age(mtime) > ENTRY_AGE || !answer_stands(&path)
+            };
+            if dead && std::fs::remove_file(&path).is_ok() {
+                removed.0 += u64::from(!is_tmp(&path));
+                removed.1 += len;
+            }
+        }
+        removed
+    }
+
+    fn files(&self) -> impl Iterator<Item = (PathBuf, u64, std::time::SystemTime)> {
+        std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then(|| {
+                    (
+                        entry.path(),
+                        metadata.len(),
+                        metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    )
+                })
+            })
     }
 }
 
-/// Appends `path`'s stamp line; whether it is a folder.
-fn stamp_file(stamp: &mut String, path: &Path) -> bool {
-    use std::fmt::Write as _;
-    let _ = write!(stamp, "{}", path.display());
-    let Ok(metadata) = std::fs::metadata(path) else {
-        stamp.push_str(" -\n");
+fn is_tmp(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "tmp")
+}
+
+/// Whether the kept answer at `entry` can still be served: it reads, and
+/// the executable it names and the folder it was asked in are there.
+fn answer_stands(entry: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(entry) else {
         return false;
     };
-    let mtime = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_nanos());
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
-    #[cfg(not(unix))]
-    let inode = 0;
-    let _ = writeln!(stamp, " {} {mtime} {inode}", metadata.len());
-    metadata.is_dir()
+    let mut lines = text.lines();
+    let (Some(path), Some(_manager), Some(_dart), Some(cwd)) =
+        (lines.next(), lines.next(), lines.next(), lines.next())
+    else {
+        return false;
+    };
+    Path::new(path).exists() && Path::new(cwd).is_dir()
 }
 
 /// `$XDG_CACHE_HOME|~/.cache` + `dartq/shims`.
@@ -517,9 +782,120 @@ mod tests {
         std::fs::write(scratch.0.join("up/.config/mise/config.toml"), "").expect("write");
         assert_eq!(ask(), 6, "a nested mise config appeared");
         assert_eq!(ask(), 6);
+        let mut expected = 6;
+        for (file, why) in [
+            ("up/project/.fvmrc", "an fvm pin appeared"),
+            (
+                "up/project/.dart-version",
+                "an idiomatic version file appeared",
+            ),
+            ("up/mise.ci.toml", "an environment's config appeared"),
+            ("up/.miserc.toml", "a .miserc.toml appeared"),
+            ("up/.config/miserc.toml", "a .config/miserc.toml appeared"),
+            (
+                "up/.mise/conf.d/tools/mise.toml",
+                "a conf.d folder fragment appeared",
+            ),
+        ] {
+            std::fs::create_dir_all(scratch.0.join(file).parent().expect("dir")).expect("dir");
+            std::fs::write(scratch.0.join(file), "").expect("write");
+            expected += 1;
+            assert_eq!(ask(), expected, "{why}");
+            assert_eq!(ask(), expected, "{why}: kept");
+        }
+        // A template may run a command, and renamed config files are
+        // unknown: such a config keeps nothing.
+        for text in [
+            "[tools]\ndart = \"{{ exec(command='cat .v') }}\"\n",
+            "[settings]\noverride_config_filenames = [\"x.toml\"]\n",
+        ] {
+            std::fs::write(project.join("mise.toml"), text).expect("write");
+            expected += 1;
+            assert_eq!(ask(), expected);
+            expected += 1;
+            assert_eq!(ask(), expected, "not kept: {text}");
+        }
+        // The tree as it stood before: the answer kept then stands.
+        std::fs::remove_file(project.join("mise.toml")).expect("rm");
+        assert_eq!(ask(), expected, "kept again");
         std::fs::remove_file(&real).expect("rm");
         let _ = which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT);
-        assert_eq!(asked(), 7, "a vanished executable is asked again");
+        assert_eq!(
+            asked(),
+            expected + 1,
+            "a vanished executable is asked again"
+        );
+    }
+
+    /// `cache stats|gc`: the kept answers count; gc removes the ones no
+    /// run serves again (executable or folder gone, unreadable, a month
+    /// unwritten) and torn writes past an hour, and keeps the rest.
+    #[test]
+    fn the_kept_answers_are_counted_and_collected() {
+        let scratch = Scratch::new("gc");
+        let real = scratch.file("installs/dart/bin/dart", "");
+        let cwd = scratch.0.join("project");
+        std::fs::create_dir_all(&cwd).expect("dir");
+        let cache = ManagerCache {
+            root: scratch.0.join("shims"),
+        };
+        let entry = |name: &str, path: &Path, cwd: &Path| {
+            scratch.file(
+                &format!("shims/{name}"),
+                &format!("{}\nmise\nshims/dart\n{}\n", path.display(), cwd.display()),
+            )
+        };
+        let age = |path: &Path, secs: u64| {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(path)
+                .expect("open");
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(secs))
+                .expect("age");
+        };
+        entry("live", &real, &cwd);
+        entry("gone", &scratch.0.join("nothing"), &cwd);
+        entry("moved", &real, &scratch.0.join("nowhere"));
+        age(&entry("old", &real, &cwd), 31 * 24 * 3600);
+        scratch.file("shims/torn", "half");
+        let fresh = scratch.file("shims/live.1-0.tmp", "x");
+        age(&scratch.file("shims/live.1-1.tmp", "xy"), 7200);
+        let (entries, bytes) = cache.usage();
+        assert_eq!(entries, 5);
+        let (removed, freed) = cache.gc();
+        assert_eq!(removed, 4, "gone, moved, old, torn");
+        let (left, left_bytes) = cache.usage();
+        assert_eq!(left, 1);
+        assert_eq!(bytes - freed, left_bytes);
+        assert!(scratch.0.join("shims/live").exists());
+        assert!(fresh.exists(), "a write in flight stays");
+        assert!(!scratch.0.join("shims/live.1-1.tmp").exists());
+    }
+
+    /// The version files an installed plugin declares: an asdf plugin's
+    /// one `echo`, a vfox plugin's `legacyFilenames`; any other spelling
+    /// is unknown.
+    #[test]
+    fn plugins_declare_their_version_files() {
+        let scratch = Scratch::new("declared");
+        let plugins = scratch.0.join("plugins");
+        assert_eq!(declared_files(&plugins), Some(Vec::new()));
+        scratch.file(
+            "plugins/flutter/bin/list-legacy-filenames",
+            "#!/usr/bin/env bash\n\necho .fvmrc .fvm/fvm_config.json\n",
+        );
+        scratch.file(
+            "plugins/node/metadata.lua",
+            "PLUGIN = {}\nPLUGIN.legacyFilenames = {\n    \".nvmrc\",\n    '.node-version',\n}\n",
+        );
+        let mut names = declared_files(&plugins).expect("declared");
+        names.sort();
+        assert_eq!(names, [".fvm", ".fvmrc", ".node-version", ".nvmrc"]);
+        scratch.file(
+            "plugins/other/bin/list-legacy-filenames",
+            "#!/bin/sh\nfor f in a b; do echo \"$f\"; done\n",
+        );
+        assert_eq!(declared_files(&plugins), None);
     }
 
     /// A manager that hangs is killed at the timeout: no answer.

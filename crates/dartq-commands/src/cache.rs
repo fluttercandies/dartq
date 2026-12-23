@@ -19,6 +19,11 @@
 //!   plus one facts table per repository, collected least recently
 //!   written first down to the cache's cap.
 //!
+//! * `shims` — the version managers' kept answers (which `dart` a mise or
+//!   asdf shim runs in a folder, [`dartq_toolchain::ManagerCache`]): one
+//!   small file per shim and folder, collected when its executable or
+//!   folder is gone or it went a month unwritten.
+//!
 //! The session registry shares the cache root but holds runtime state, so
 //! it is an informational row only: outside every total, never touched.
 //!
@@ -83,6 +88,8 @@ pub struct CacheConfig {
     pub plugin_host: Option<PluginHostConfig>,
     /// The per-library result cache; `None` where it does not run.
     pub library: Option<LibraryConfig>,
+    /// The version managers' kept answers; `None` with no cache root.
+    pub shims: Option<PathBuf>,
 }
 
 /// Where the per-library result cache lives and the byte cap `gc`
@@ -169,6 +176,7 @@ impl CacheConfig {
             }),
             plugin_host: plugin_host_config(),
             library: library_config(),
+            shims: dartq_toolchain::ManagerCache::discover().map(|cache| cache.root),
         })
     }
 }
@@ -245,6 +253,13 @@ pub enum StatsRow {
         entries: u64,
         bytes: u64,
     },
+    /// The version managers' kept answers: `entries` are answers, `bytes`
+    /// everything under the root.
+    Shims {
+        root: PathBuf,
+        entries: u64,
+        bytes: u64,
+    },
     /// The session registry, for the record: `cache` is always `false`.
     Sessions {
         root: PathBuf,
@@ -270,7 +285,8 @@ impl StatsRow {
             Self::Snapshot { stats, .. } => (stats.entries, stats.bytes),
             Self::Content { entries, bytes, .. }
             | Self::PluginHost { entries, bytes, .. }
-            | Self::Library { entries, bytes, .. } => (*entries, *bytes),
+            | Self::Library { entries, bytes, .. }
+            | Self::Shims { entries, bytes, .. } => (*entries, *bytes),
             Self::Sessions { .. } | Self::Total { .. } | Self::Failed { .. } => (0, 0),
         }
     }
@@ -327,6 +343,12 @@ pub enum GcRow {
         entries_evicted: u64,
         bytes_freed: u64,
     },
+    /// The version managers' kept answers no run serves again.
+    Shims {
+        root: PathBuf,
+        entries_evicted: u64,
+        bytes_freed: u64,
+    },
     /// The sum over the faces that answered.
     Total { bytes_freed: u64, failed: u64 },
     /// A face that could not answer.
@@ -342,7 +364,8 @@ impl GcRow {
             Self::Snapshot { report, .. } => report.bytes_freed,
             Self::Content { bytes_freed, .. }
             | Self::PluginHost { bytes_freed, .. }
-            | Self::Library { bytes_freed, .. } => *bytes_freed,
+            | Self::Library { bytes_freed, .. }
+            | Self::Shims { bytes_freed, .. } => *bytes_freed,
             Self::Total { .. } | Self::Failed { .. } => 0,
         }
     }
@@ -363,6 +386,9 @@ pub fn stats(config: &CacheConfig) -> CacheReport<StatsRow> {
     }
     if let Some(library) = &config.library {
         faces.push(("library", Ok(library_row(library))));
+    }
+    if let Some(root) = &config.shims {
+        faces.push(("shims", Ok(shims_row(root))));
     }
     let mut rows: Vec<StatsRow> = faces
         .into_iter()
@@ -401,6 +427,9 @@ pub fn gc(config: &CacheConfig) -> CacheReport<GcRow> {
     }
     if let Some(library) = &config.library {
         faces.push(("library", Ok(library_gc_row(library))));
+    }
+    if let Some(root) = &config.shims {
+        faces.push(("shims", Ok(shims_gc_row(root))));
     }
     let mut rows: Vec<GcRow> = faces
         .into_iter()
@@ -590,6 +619,30 @@ fn plugin_host_gc_row(_: &PluginHostConfig) -> GcRow {
     unreachable!("no plugin host config off unix")
 }
 
+fn shims_row(root: &Path) -> StatsRow {
+    let (entries, bytes) = dartq_toolchain::ManagerCache {
+        root: root.to_path_buf(),
+    }
+    .usage();
+    StatsRow::Shims {
+        root: root.to_path_buf(),
+        entries,
+        bytes,
+    }
+}
+
+fn shims_gc_row(root: &Path) -> GcRow {
+    let (entries_evicted, bytes_freed) = dartq_toolchain::ManagerCache {
+        root: root.to_path_buf(),
+    }
+    .gc();
+    GcRow::Shims {
+        root: root.to_path_buf(),
+        entries_evicted,
+        bytes_freed,
+    }
+}
+
 /// The registry's records on disk, live or dead: a count of file names, so
 /// nothing is opened and nothing swept.
 fn sessions_row(cache_root: &Path) -> StatsRow {
@@ -677,6 +730,7 @@ mod tests {
                 cap_bytes: 1 << 30,
             }),
             library: None,
+            shims: None,
         }
     }
 
@@ -797,6 +851,51 @@ mod tests {
         }));
         assert!(!root.join("packs/old.json").exists());
         assert!(root.join("facts/new.json").exists());
+    }
+
+    /// The version managers' kept answers join the total; gc removes the
+    /// one whose executable is gone and keeps the live one.
+    #[test]
+    fn the_shims_face_counts_and_collects_its_answers() {
+        let scratch = Scratch::new("shims");
+        let mut config = config_at(&scratch.0);
+        let root = scratch.0.join("shims");
+        config.shims = Some(root.clone());
+        fs::create_dir_all(&root).expect("dir");
+        let dart = scratch.0.join("dart");
+        fs::write(&dart, b"").expect("dart");
+        let answer = |executable: &Path| {
+            format!(
+                "{}\nmise\nshims/dart\n{}\n",
+                executable.display(),
+                scratch.0.display()
+            )
+        };
+        fs::write(root.join("live"), answer(&dart)).expect("live");
+        fs::write(root.join("gone"), answer(&scratch.0.join("missing"))).expect("gone");
+        let gone = fs::metadata(root.join("gone")).expect("stat").len();
+        let report = stats(&config);
+        let total = |rows: &[StatsRow]| match rows.last() {
+            Some(StatsRow::Total { entries, .. }) => *entries,
+            other => panic!("total: {other:?}"),
+        };
+        assert!(report.rows.contains(&StatsRow::Shims {
+            root: root.clone(),
+            entries: 2,
+            bytes: fs::metadata(root.join("live")).expect("stat").len() + gone,
+        }));
+        let report = gc(&config);
+        assert!(report.rows.contains(&GcRow::Shims {
+            root: root.clone(),
+            entries_evicted: 1,
+            bytes_freed: gone,
+        }));
+        assert!(root.join("live").exists());
+        assert!(!root.join("gone").exists());
+        config.shims = None;
+        let without = total(&stats(&config).rows);
+        config.shims = Some(root);
+        assert_eq!(total(&stats(&config).rows), without + 1);
     }
 
     /// One row per face in print order, the session line outside the sums.
