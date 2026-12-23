@@ -250,8 +250,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery looked beside the link and found none, and through a version
   manager's shim (mise, asdf), whose SDK the manager names (`mise which
   dart`, `asdf which dart`): nothing is run through the shim, installed or
-  written. A pre-release SDK's `--stats` line says the IDE route refuses
-  it (it ran per run without a word).
+  written. The answer is kept in dartq's cache (`shims/`) until a version
+  file in the folder or above it, a global config or the installed
+  versions change, and a manager that gives none within 3 s is given up on
+  with a line on stderr. A pre-release SDK's `--stats` line says the IDE
+  route refuses it (it ran per run without a word).
 - On Dart 3.14 and later the json face prints every context message's
   offsets as 0, as `dart analyze` does there: its dartdev reads the
   diagnostics over LSP and looks the offsets up in a file named by a
