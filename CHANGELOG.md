@@ -102,7 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   files while it waits for the event history instead of after it.
 - Finding the pinned folders no longer compares each package folder with
   every other: with hundreds of packages that took 13 ms of every
-  daemon-less answer and of every live check.
+  daemon-less answer and of every live check. Checking that a restored
+  tree may be archived compares devices before paths (3 ms twice per
+  daemon-less answer over 29k files).
 
 ### Fixed
 

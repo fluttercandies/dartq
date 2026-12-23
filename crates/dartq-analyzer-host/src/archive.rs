@@ -339,8 +339,7 @@ fn archivable(snapshot: &Snapshot, plan: &WalkPlan, mark: &Mark) -> bool {
     snapshot.entries().all(|(path, stat)| {
         mark.streams
             .iter()
-            .filter(|stream| path.starts_with(&stream.spelling))
-            .all(|stream| stream.dev == stat.dev())
+            .all(|stream| stream.dev == stat.dev() || !path.starts_with(&stream.spelling))
     })
 }
 
