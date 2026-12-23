@@ -32,7 +32,8 @@ pub enum Replaced {
 /// takes no new file or the file may not be deleted; such a file is
 /// compared and rewritten in place through one descriptor instead, which
 /// a crash midway can leave half written. A creation links the synced
-/// sibling into place, which fails when the name exists.
+/// sibling into place, which fails when the name exists; where the file
+/// system has no hard links, it creates the name itself, exclusively.
 ///
 /// What no compare-then-write can exclude without the other writer's
 /// cooperation is a write landing between the final comparison and the
@@ -68,14 +69,66 @@ fn create(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
     let result = (|| {
         file.write_all(contents)?;
         file.sync_all()?;
-        match fs::hard_link(&tmp, real) {
-            Ok(()) => Ok(Replaced::Written),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Changed),
-            Err(error) => Err(error),
-        }
+        linked(fs::hard_link(&tmp, real), real, contents)
     })();
     let _ = fs::remove_file(&tmp);
     result
+}
+
+/// The creation link's outcome: a file system without hard links (FAT,
+/// exFAT, many network shares) creates the file under its name directly,
+/// still only while the name is absent.
+fn linked(linked: io::Result<()>, real: &Path, contents: &[u8]) -> io::Result<Replaced> {
+    match linked {
+        Ok(()) => Ok(Replaced::Written),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Changed),
+        Err(error) if no_hard_links(&error) => write_new(real, contents),
+        Err(error) => Err(error),
+    }
+}
+
+fn no_hard_links(error: &io::Error) -> bool {
+    use io::ErrorKind::{CrossesDevices, PermissionDenied, Unsupported};
+    // Linux's FAT driver refuses a link with EPERM, macOS's with ENOTSUP.
+    if matches!(
+        error.kind(),
+        Unsupported | PermissionDenied | CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    let codes = [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EMLINK];
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
+    #[cfg(windows)]
+    let codes = [1, 50];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
+}
+
+/// Creates `real` with `contents`, refusing an existing name; a failed
+/// write removes the file it created.
+fn write_new(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(real)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Ok(Replaced::Changed);
+        }
+        Err(error) => return Err(error),
+    };
+    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    if let Err(error) = written {
+        drop(file);
+        let _ = fs::remove_file(real);
+        return Err(error);
+    }
+    Ok(Replaced::Written)
 }
 
 fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced> {
@@ -539,6 +592,35 @@ mod tests {
         assert_eq!(fs::read(&file).expect("read"), b"new");
         let other = renamed(Err(io::Error::other("disk")), &file, b"new", b"x");
         assert_eq!(other.expect_err("other").kind(), io::ErrorKind::Other);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file system without hard links still creates the file, still
+    /// only while the name is absent, and leaves no sibling behind.
+    #[test]
+    fn creation_without_hard_links() {
+        let dir = scratch("nolinks");
+        let file = dir.join("new.dart");
+        let unsupported = || Err(io::Error::from(io::ErrorKind::Unsupported));
+        assert_eq!(
+            linked(unsupported(), &file, b"born").expect("create"),
+            Replaced::Written
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"born");
+        assert_eq!(
+            linked(unsupported(), &file, b"again").expect("create"),
+            Replaced::Changed
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"born");
+        #[cfg(unix)]
+        for code in [libc::EPERM, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EXDEV] {
+            assert!(no_hard_links(&io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!no_hard_links(&io::Error::other("disk")));
+        let other = linked(Err(io::Error::other("disk")), &dir.join("x.dart"), b"x");
+        assert_eq!(other.expect_err("other").kind(), io::ErrorKind::Other);
+        assert!(!dir.join("x.dart").exists());
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
         fs::remove_dir_all(&dir).ok();
     }
 }

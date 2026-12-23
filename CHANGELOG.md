@@ -226,12 +226,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes such as a Finder tag, or an access control list is rewritten
   in place instead, keeping them, and so is one in a folder that takes no
   new file or one that may not be deleted); a file it creates must still
-  be absent, and a read-only file is refused. `dartq rename --write`
-  refuses a file whose text differs from the analyzed one at all (it
-  compared lengths and the renamed sites), renames in a file opening with
-  a byte order mark, which it refused as changed, and writes the same way,
-  and so do `dartq init` and the `dartq ide` edits of editor settings and
-  `dartq.yaml`.
+  be absent, on a file system without hard links too (FAT, exFAT, many
+  network shares, where `dartq init` failed), and a read-only file is
+  refused. `dartq rename --write` refuses a file whose text differs from
+  the analyzed one at all (it compared lengths and the renamed sites),
+  renames in a file opening with a byte order mark, which it refused as
+  changed, and writes the same way, and so do `dartq init` and the `dartq
+  ide` edits of editor settings and `dartq.yaml`.
 - On Dart 3.12 the plugin sidecar's host runs with its result cache
   again: a hook meant for the 3.13 plugin server had been added to the
   3.12 one's, whose anchor that server lacks, so every 3.12 host was
