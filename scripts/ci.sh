@@ -244,6 +244,12 @@ fi
 # Untracked-reference gate: no tracked file — and no untracked candidate on
 # its way into the repo — may reference never-tracked local workspace
 # material (vendored checkouts, evidence/ledger paths, home paths).
-bash "$(dirname "$0")/untracked-ref-gate.sh"
-bash "$(dirname "$0")/test-registry-gate.sh"
+# The script runs without `set -e`: each gate's failure must stop it, or
+# "gate passed" prints over a failed gate.
+for gate in untracked-ref-gate test-registry-gate; do
+    if ! bash "$(dirname "$0")/$gate.sh"; then
+        echo "ci: $gate FAILED" >&2
+        exit 1
+    fi
+done
 echo "ci: gate passed"

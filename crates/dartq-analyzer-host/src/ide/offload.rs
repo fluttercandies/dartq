@@ -24,7 +24,7 @@
 //! `PluginManager.addPluginToContextRoot`): with the section blank it
 //! starts none, and every other diagnostic is the one it computes with
 //! plugins (the same argument as the daemon's sidecar,
-//! `m1-plugin-sidecar.md` §1). The overlay is set before the server first
+//! [`crate::sidecar`]). The overlay is set before the server first
 //! builds its contexts — LSP: right after `initialized`, whose handler
 //! awaits the IDE's `workspace/configuration` answer before
 //! `_refreshAnalysisRoots`; classic: before the first

@@ -679,7 +679,8 @@ fn overlay(state: &mut State<Legacy>, spelled: &str, change: &Value) -> Result<(
 /// The IDE's overlays for the plugin sidecar: each file's text after the
 /// change (`LegacyAnalysisServer.updateContent` hands the plugins the
 /// same change), and the options file's change rewritten for the server
-/// as an add of its text with the plugins blanked (§2.2): the IDE's
+/// as an add of its text with the plugins blanked (the server must not
+/// start the plugins the sidecar runs): the IDE's
 /// text after the change, or the disk's when it removed its overlay.
 fn offload_overlays(state: &mut State<Legacy>, message: &Value) -> Effect {
     let Some(offload) = state.offload.clone() else {

@@ -606,7 +606,8 @@ enum Moved<'a> {
 /// overlay (`_notifyPluginsOverlayChanged`), the open Dart documents as
 /// the priority files (the server's priority set is its open documents),
 /// and for the options file the server's copy rewritten with its plugins
-/// blanked — the IDE's own text otherwise as the IDE sent it (§2.2).
+/// blanked (the server must not start the plugins the sidecar runs) —
+/// the IDE's own text otherwise as the IDE sent it.
 fn document_moved(state: &mut State<Lsp>, uri: &str, closed: bool) -> Effect {
     moved_as(
         state,

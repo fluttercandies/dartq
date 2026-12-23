@@ -1033,8 +1033,9 @@ fn republish<W: Wire>(session: &Session<W>, change: impl FnOnce(&mut Lists) -> V
     let _ = out.flush();
 }
 
-/// The sidecar cannot serve (§2.7): the server gets its options file
-/// back and rebuilds its contexts with the plugins, the IDE sees the
+/// The sidecar cannot serve (`reason` says why: its host faulted or
+/// exited, or the options no longer admit it): the server gets its
+/// options file back and rebuilds its contexts with the plugins, the IDE sees the
 /// server's own lists again, and the session's plugin workspace refuses
 /// queries. The server's plugin isolate then publishes as stock.
 fn fallback<W: Wire>(session: &Session<W>, reason: &str) {
@@ -1842,7 +1843,8 @@ fn answer<W: Wire>(
         let offload = session.state.lock().offload.clone();
         if let Some(offload) = &offload {
             // The sidecar re-reads the pinned bytes after everything it
-            // was sent: its answer is that round's plugin analysis (§2.6).
+            // was sent: its answer is that round's plugin analysis, never
+            // an earlier one.
             let pinned = pinned.clone();
             offload.barrier(pinned, Instant::now() + SETTLE)?;
             plugin_rows(&session.state.lock(), &aims, &mut files)?;
