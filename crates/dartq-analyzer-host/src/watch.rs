@@ -64,7 +64,11 @@
 //! target); the watcher arms an extra recursive watch on each target
 //! the last walk recorded ([`crate::snapshot::WalkPlan::links`]), and
 //! any dirty path touching a link falls back to the walk — reachability
-//! under a link's spelling is never guessed.
+//! under a link's spelling is never guessed. What no stream reports —
+//! the target of a link to a file changing (the event names the target,
+//! or nothing outside the watched trees), a dangling link's target
+//! appearing — is re-probed on every journal check
+//! ([`crate::snapshot::links_moved`]), and a probe that moved walks.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::fs;
@@ -244,6 +248,10 @@ pub(crate) enum WalkReason {
     /// The served root set changed (pool join/evict) — re-plan and
     /// re-walk once.
     Rebase,
+    /// A symbolic link the last walk met moved where no event reports it
+    /// (`crate::snapshot::links_moved`): a dangling one resolved, or a
+    /// file reached through one changed.
+    Links,
 }
 
 /// A duration in whole milliseconds, saturating rather than wrapping past
@@ -261,14 +269,17 @@ fn count_changed(diff: &Diff) -> u32 {
 /// when it exists or can be created — a walked `root` creates the tree
 /// outright (every Dart template gitignores `.dart_tool`, and dartq's
 /// own session layout already lives there), a link target only reuses
-/// an existing `.dart_tool` — else `dir` itself. Sweeping stale
+/// an existing `.dart_tool` — else `dir` itself. A `dir` that is gone
+/// is never created again: a vanished path dependency's folder is an
+/// analyzer input (`crate::pubspec_paths`). Sweeping stale
 /// `.dartq-fresh-*` files in the chosen dir clears a crashed request's
 /// leftovers.
 pub(crate) fn cookie_dir(dir: &Path, root: bool) -> PathBuf {
-    let tool = dir.join(".dart_tool").join("dartq");
-    let chosen = if tool.is_dir()
-        || ((root || dir.join(".dart_tool").is_dir()) && fs::create_dir_all(&tool).is_ok())
-    {
+    let dot = dir.join(".dart_tool");
+    let tool = dot.join("dartq");
+    // One level at a time: `dir` itself is never made.
+    let made = |path: &Path| fs::create_dir(path).is_ok() || path.is_dir();
+    let chosen = if tool.is_dir() || ((root || dot.is_dir()) && made(&dot) && made(&tool)) {
         tool
     } else {
         dir.to_path_buf()
@@ -1004,7 +1015,7 @@ impl Freshness {
     /// `check`'s opening step. A failed landing (the take panicked)
     /// walks right here: the serial construction the daemon always
     /// paid.
-    fn settle_priming(&mut self) {
+    pub(crate) fn settle_priming(&mut self) {
         self.release_priming();
         let Some(priming) = self.priming.take() else {
             return;
@@ -1433,6 +1444,11 @@ impl Freshness {
             } else {
                 WalkReason::StreamLost
             });
+        }
+        // What a link reaches can change with no event under the
+        // watched trees: the take decides.
+        if crate::snapshot::links_moved(&self.plan, &self.snapshot) {
+            return self.walk_check(WalkReason::Links);
         }
         // Dirs the last request merged join the dirty set one more
         // time — a new dir's own watch may not have been armed when its
@@ -2972,6 +2988,57 @@ mod tests {
         let diff = freshness.check(&tree.roots());
         assert!(diff.rebuild, "a deleted Dart file rebuilds");
         assert_eq!(*freshness.snapshot(), oracle(&tree));
+
+        drop(freshness);
+        fs::remove_dir_all(&tree.base).ok();
+    }
+
+    /// What a link reaches moves with no event under the watched trees —
+    /// a linked file's target outside them edited, a dangling link's
+    /// target created — and the check still surfaces it, through a walk:
+    /// the journal path re-probes the links the last walk met.
+    #[cfg(unix)]
+    #[test]
+    fn links_moving_out_of_sight_surface() {
+        let _serial = serial();
+        let tree = Tree::build("links");
+        let outside = tree.base.join("outside");
+        fs::create_dir_all(&outside).expect("outside");
+        fs::write(outside.join("o.dart"), "var o = 1;\n").expect("target");
+        let linked = tree.app.join("lib/olink.dart");
+        std::os::unix::fs::symlink(outside.join("o.dart"), &linked).expect("file link");
+        std::os::unix::fs::symlink(tree.base.join("later"), tree.app.join("lib/later"))
+            .expect("dangling link");
+        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
+        generous_wait(&mut freshness);
+        assert!(freshness.armed(), "the watcher arms over a real tree");
+        assert!(freshness.check(&tree.roots()).is_empty(), "quiet");
+        assert_eq!(freshness.plan().linked_files, vec![linked.clone()]);
+        assert_eq!(freshness.plan().dangling, vec![tree.app.join("lib/later")]);
+
+        fs::write(outside.join("o.dart"), "var o = 'edited';\n").expect("edit target");
+        let diff = freshness.check(&tree.roots());
+        assert_eq!(diff.changed, vec![linked], "the linked file changed");
+        assert_eq!(
+            freshness.last_check().walk_reason,
+            Some(WalkReason::Links),
+            "through a walk"
+        );
+        assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
+
+        fs::create_dir_all(tree.base.join("later")).expect("target dir");
+        fs::write(tree.base.join("later/x.dart"), "var x = 1;\n").expect("x");
+        let diff = freshness.check(&tree.roots());
+        assert_eq!(diff.moved, vec![tree.base.join("later/x.dart")], "{diff:?}");
+        assert!(freshness.plan().dangling.is_empty());
+        assert!(
+            freshness
+                .plan()
+                .links
+                .contains(&(tree.base.join("later"), tree.app.join("lib/later")))
+        );
+        assert_eq!(*freshness.snapshot(), oracle(&tree));
+        assert!(freshness.check(&tree.roots()).is_empty(), "quiet again");
 
         drop(freshness);
         fs::remove_dir_all(&tree.base).ok();

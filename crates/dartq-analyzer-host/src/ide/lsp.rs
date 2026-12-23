@@ -1926,6 +1926,28 @@ mod tests {
         }
     }
 
+    /// Each of the baseline cases over its own LSP session
+    /// ([`crate::ide::legacy::tests::baseline_case`]).
+    #[test]
+    #[ignore = "drives a Dart 3.12 or 3.13 language server; run with DARTQ_IDE=1 and XDG_CACHE_HOME set to a scratch dir"]
+    fn live_baseline_inputs() {
+        for case in crate::ide::legacy::tests::BASELINE_CASES {
+            let Some((dart, sdk, root)) = crate::ide::legacy::tests::live_fixture() else {
+                return;
+            };
+            crate::ide::legacy::tests::prepare(&root, case);
+            let aims = [Aim::Dir(root.clone())];
+            let oracle = || taught(&sdk, &root, &aims);
+            let (mut ide, proxy) = vscode(&dart, &root);
+            let ask = || super::super::ask(&root, &aims, &sdk);
+            crate::ide::legacy::tests::baseline_case(&root, case, ask, oracle);
+            ide.request("shutdown", Value::Null);
+            ide.notify("exit", Value::Null);
+            let _ = ide.to.lock().shutdown(std::net::Shutdown::Write);
+            assert_eq!(proxy.join().expect("the proxy"), 0);
+        }
+    }
+
     /// The live round trip: a Dart 3.12 or 3.13 language server behind the
     /// proxy, a fake VS Code in front, and every answer checked against
     /// the resident path's report over the same tree.

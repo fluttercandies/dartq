@@ -801,7 +801,9 @@ fn baseline<W: Wire>(
             Ok(inputs) => session.state.lock().inputs = inputs,
             Err(reason) => session.refuse(reason),
         }
-        if let Some(reason) = paths_differ(&freshness, &diff.moved, &session.state.lock().inputs) {
+        // The state's lock ends with the statement: `refuse` takes it.
+        let differ = paths_differ(&freshness, &diff.moved, &session.state.lock().inputs);
+        if let Some(reason) = differ {
             session.refuse(reason);
         }
         if candidate {
@@ -1904,6 +1906,10 @@ fn check<W: Wire>(session: &Arc<Session<W>>) -> Result<bool, String> {
     }
     let mut state = session.state.lock();
     state.accumulate(diff);
+    // No event reports a path pubspec validation reads.
+    if state.inputs_changed.is_none() {
+        state.inputs_changed = state.inputs.read_moved();
+    }
     if let Some(reason) = differ {
         state.refuse(reason.clone());
         return Err(reason);
@@ -1924,8 +1930,10 @@ fn check<W: Wire>(session: &Arc<Session<W>>) -> Result<bool, String> {
 /// it: a case-only rename on a case-insensitive file system (or one
 /// between Unicode normalizations on a normalization-insensitive one),
 /// whose old spelling still opens the file. A link whose target holds
-/// neither — a framework's `Versions/Current`, a `node_modules` package,
-/// a link that dangles — changes nothing either side analyzes.
+/// neither — a framework's `Versions/Current`, a `node_modules` package
+/// — changes nothing either side analyzes, nor does a link while it
+/// dangles: the check walks once one resolves
+/// (`crate::snapshot::links_moved`), and what it reaches is judged here.
 fn paths_differ(
     freshness: &Freshness,
     moved: &[PathBuf],
@@ -2729,10 +2737,7 @@ pub(super) mod tests {
         let mut state = State::<Lsp>::default();
         register_folder(&mut state, "/w");
         state.first_idle = Some(1);
-        state.inputs = super::super::inputs::Inputs::Known {
-            chains: rustc_hash::FxHashSet::default(),
-            manifests: false,
-        };
+        state.inputs = super::super::inputs::Inputs::known(rustc_hash::FxHashSet::default(), false);
         state.accumulate(Diff {
             changed: vec![PathBuf::from("/w/lib/a.dart")],
             touched: vec![PathBuf::from("/w/lib/t.dart")],
@@ -2770,10 +2775,7 @@ pub(super) mod tests {
         });
         assert!(state.inputs_changed.is_some(), "unknown inputs");
         let mut state = State::<Lsp> {
-            inputs: super::super::inputs::Inputs::Known {
-                chains: rustc_hash::FxHashSet::default(),
-                manifests: false,
-            },
+            inputs: super::super::inputs::Inputs::known(rustc_hash::FxHashSet::default(), false),
             ..State::default()
         };
         state.accumulate(Diff {
@@ -2832,10 +2834,7 @@ pub(super) mod tests {
             let _ = freshness.check(&roots);
             freshness
         };
-        let inputs = super::super::inputs::Inputs::Known {
-            chains: rustc_hash::FxHashSet::default(),
-            manifests: false,
-        };
+        let inputs = super::super::inputs::Inputs::known(rustc_hash::FxHashSet::default(), false);
         let differ = |freshness: &mut Freshness| {
             let diff = freshness.check(&roots);
             paths_differ(freshness, &diff.moved, &inputs)
@@ -2905,6 +2904,34 @@ pub(super) mod tests {
         std::os::unix::fs::symlink(&outside, root.join("lib/odir")).expect("dir link");
         let reason = differ(&mut freshness).expect("a linked folder");
         assert!(reason.contains("lib/odir"), "{reason}");
+    }
+
+    /// An options include reached through a link to a folder inside the
+    /// workspace is an input below a followed link: the session refuses
+    /// from its baseline on.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_include_breaks_path_identity_at_the_baseline() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("real");
+        std::fs::write(root.join("pubspec.yaml"), "name: w\n").expect("pubspec");
+        std::fs::create_dir_all(root.join("cfg_real")).expect("dir");
+        std::fs::write(root.join("cfg_real/lints.yaml"), "linter: {}\n").expect("lints");
+        std::os::unix::fs::symlink("cfg_real", root.join("shared")).expect("link");
+        std::fs::write(
+            root.join("analysis_options.yaml"),
+            "include: shared/lints.yaml\n",
+        )
+        .expect("options");
+        let roots = [root.clone()];
+        let mut freshness = Freshness::new(&roots, None, Path::new("/nonexistent-sdk"));
+        let diff = freshness.check(&roots);
+        let inputs = super::super::inputs::Inputs::of(&freshness).expect("watched");
+        let reason = paths_differ(&freshness, &diff.moved, &inputs).expect("refused");
+        assert!(
+            reason.contains("lints.yaml") && reason.contains(PATHS_DIFFER),
+            "{reason}"
+        );
     }
 
     pub(in crate::ide) fn refusals<W: Wire>(state: &State<W>, folder: &str) -> Vec<String> {

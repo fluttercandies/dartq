@@ -30,7 +30,9 @@
 //!   entry on another device than its streamed dir (a mount point) is
 //!   never archived; files with several links (they can change through a
 //!   name outside the tree) are re-stat'ed on every restore, as are the
-//!   out-of-tree config files no stream covers.
+//!   out-of-tree config files no stream covers, and the files the walk
+//!   reached through a symbolic link to a file and the links that dangled
+//!   (`crate::snapshot::links_moved`) are re-probed: one that moved walks.
 //!
 //! The replayed paths feed [`Snapshot::take_into`] — the journal merge
 //! the live watcher uses, which re-stats files, re-walks named dirs, and
@@ -49,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use crate::snapshot::{Snapshot, WalkPlan};
 
 /// The archive format; any other is a miss.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// How long a replay may take before the restore walks instead.
 #[cfg(target_os = "macos")]
@@ -250,6 +252,15 @@ fn replayed(
     dirty.dedup();
     let unwatched = crate::watch::unwatched_of(&plan);
     let (diff, _) = snapshot.take_into(&mut plan, &dirty, &unwatched, true);
+    // What a link reaches can change with no event the history holds.
+    if crate::snapshot::links_moved(&plan, &snapshot) {
+        return Ok(walked_fallback(
+            roots,
+            packages,
+            sdk_home,
+            "a symbolic link moved",
+        ));
+    }
     // A package config that moved can name roots the merge does not walk.
     let mut walked = plan.walked.clone();
     walked.sort();

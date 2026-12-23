@@ -13,6 +13,13 @@
 //! [`crate::snapshot::recorded`] rule, dot entries included), taken in
 //! parallel per directory, symlinked directories followed once per
 //! target.
+//!
+//! The paths pubspec validation asks about ([`crate::pubspec_paths`])
+//! are pinned the same way, at the granularity the validators read them:
+//! no watcher reports an asset folder that vanishes as an input. Reads
+//! that are unknown (a pubspec that does not parse) pin nothing that
+//! could ever match: every fold and every stamp set differs from the
+//! last.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +33,7 @@ use crate::snapshot::{Snapshot, Stat, recorded};
 #[derive(Debug, Default)]
 pub(crate) struct Pinned {
     dirs: Vec<Dir>,
+    reads: crate::pubspec_paths::Observed,
 }
 
 /// One pinned directory as its walk found it.
@@ -75,7 +83,14 @@ impl Pinned {
     pub(crate) fn take(dirs: &[PathBuf]) -> Self {
         Self {
             dirs: dirs.par_iter().map(|path| Dir::walk(path)).collect(),
+            reads: crate::pubspec_paths::Observed::default(),
         }
+    }
+
+    /// This set with what pubspec validation's `reads` show now.
+    pub(crate) fn reading(mut self, reads: &crate::pubspec_paths::Reads) -> Self {
+        self.reads = reads.observe();
+        self
     }
 
     /// Every recorded file with its stat, in path order.
@@ -93,12 +108,21 @@ impl Pinned {
     /// The stamps an answered-turn record pins, as
     /// [`Snapshot::stamps`] spells them.
     pub(crate) fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64)> {
-        self.entries()
+        let mut stamps: Vec<_> = self
+            .entries()
             .map(|(path, stat)| {
                 let (size, mtime, dev, ino) = stat.stamp();
                 (path.to_path_buf(), size, mtime, dev, ino)
             })
-            .collect()
+            .collect();
+        for (path, seen) in &self.reads.seen {
+            let [kind, dev, ino, mtime] = seen.legs();
+            stamps.push((path.clone(), kind, mtime, dev, ino));
+        }
+        if let Some(pubspec) = &self.reads.unparsed {
+            stamps.push((pubspec.clone(), u64::MAX, unique(), 0, 0));
+        }
+        stamps
     }
 
     /// Folds every directory and every file's identity (size, mtime,
@@ -115,6 +139,27 @@ impl Pinned {
                 }
             }
         }
+        self.fold_reads(hasher);
+    }
+
+    /// Folds what pubspec validation's reads showed into `hasher`; reads
+    /// that are unknown fold a word no other fold does.
+    pub(crate) fn fold_reads(&self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.reads.seen.len() as u64).to_le_bytes());
+        for (path, seen) in &self.reads.seen {
+            crate::add(hasher, path.as_os_str().as_encoded_bytes());
+            for leg in seen.legs() {
+                hasher.update(&leg.to_le_bytes());
+            }
+        }
+        if self.reads.unparsed.is_some() {
+            hasher.update(&unique().to_le_bytes());
+        }
+    }
+
+    /// The pubspec whose validation's reads are unknown, if any.
+    pub(crate) fn unparsed(&self) -> Option<&Path> {
+        self.reads.unparsed.as_deref()
     }
 
     /// Whether `path` lies in a pinned directory.
@@ -122,6 +167,21 @@ impl Pinned {
         let at = self.dirs.partition_point(|dir| dir.path.as_path() <= path);
         at > 0 && path.starts_with(&self.dirs[at - 1].path)
     }
+}
+
+/// A word no earlier call returned: what an unknown read pins.
+fn unique() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+        });
+    nanos
+        ^ SEQ
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .rotate_left(48)
+        ^ u64::from(std::process::id()).rotate_left(32)
 }
 
 impl Dir {

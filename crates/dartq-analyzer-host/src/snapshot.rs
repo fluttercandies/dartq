@@ -270,7 +270,15 @@ pub(crate) fn merge_target(plan: &WalkPlan, path: &Path) -> Option<PathBuf> {
         .map(|(canonical, _)| canonical)
         .filter(|canonical| path.starts_with(canonical))
         .max_by_key(|canonical| canonical.as_os_str().len())
-        .or_else(|| plan.walked.iter().find(|root| path.starts_with(root)))?;
+        .or_else(|| {
+            // The innermost walked root: a package root inside a dot
+            // folder of another (a synthetic package under `.dart_tool`)
+            // is walked on its own.
+            plan.walked
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.as_os_str().len())
+        })?;
     let rel = path.strip_prefix(base).expect("prefix checked");
     let mut rest = rel.components();
     while let Some(component) = rest.next() {
@@ -306,6 +314,52 @@ pub(crate) fn moves(plan: &WalkPlan, path: &Path) -> bool {
     })
 }
 
+/// Whether a symbolic link the last walk met moved where no event under
+/// the watched trees reports it: a link that dangled resolves, or a
+/// file reached through a link no longer has the stat `snapshot` holds
+/// for it (its target was edited, replaced or removed). The caller
+/// walks: the take decides what the link reaches now.
+pub(crate) fn links_moved(plan: &WalkPlan, snapshot: &Snapshot) -> bool {
+    plan.dangling.iter().any(|link| fs::metadata(link).is_ok())
+        || plan
+            .linked_files
+            .iter()
+            .any(|file| stat(file) != snapshot.stat_of(file))
+}
+
+/// Whether `diff` — the change from a snapshot whose walk followed the
+/// directory links `before` to the one `after` plans — reaches through a
+/// followed link to a directory: the followed links differ, or a changed,
+/// moved or touched file lies below a link's target. The walk spells such
+/// a file under the target, where the analyzer spells it under the link
+/// (and under the target too, when the target is analyzed itself), so a
+/// server can be handed no change for it by path: it needs a fresh read
+/// of the tree.
+pub(crate) fn reached_through_links(
+    before: &[(PathBuf, PathBuf)],
+    after: &WalkPlan,
+    diff: &Diff,
+) -> bool {
+    let sorted = |links: &[(PathBuf, PathBuf)]| {
+        let mut links = links.to_vec();
+        links.sort();
+        links.dedup();
+        links
+    };
+    sorted(before) != sorted(&after.links)
+        || diff
+            .changed
+            .iter()
+            .chain(&diff.moved)
+            .chain(&diff.touched)
+            .any(|path| {
+                before
+                    .iter()
+                    .chain(&after.links)
+                    .any(|(target, _)| path.starts_with(target))
+            })
+}
+
 /// Everything a freshness pass needs precomputed — the walked root set
 /// (analysis roots plus the local package roots the reachable configs
 /// name) and the individually stat'ed config files. Computed once per
@@ -337,6 +391,17 @@ pub(crate) struct WalkPlan {
     /// OS does not report events through a symlink) and maps the reported
     /// canonical paths back to the walk's lexical spelling.
     pub(crate) links: Vec<(PathBuf, PathBuf)>,
+    /// The recorded files the last walk reached through a symbolic link
+    /// to a file, as it spelled them. An edit of the target names the
+    /// target alone (or nothing, outside the watched trees), so every
+    /// check re-stats them ([`links_moved`]).
+    #[serde(default)]
+    pub(crate) linked_files: Vec<PathBuf>,
+    /// The symbolic links the last walk met that resolve to nothing, as
+    /// it spelled them: their target appearing is no event under the
+    /// walked trees, so every check re-probes them ([`links_moved`]).
+    #[serde(default)]
+    pub(crate) dangling: Vec<PathBuf>,
     roots: Vec<PathBuf>,
     packages: Option<PathBuf>,
     sdk_home: PathBuf,
@@ -427,7 +492,7 @@ fn plan_of(
     let nested: Vec<PathBuf> = nested_source
         .iter()
         .flat_map(|e| package_roots(e))
-        .filter(|p| local(p) && !walked.iter().any(|outer| p.starts_with(outer)))
+        .filter(|p| local(p) && !walked.iter().any(|outer| reaches(outer, p)))
         .collect();
     walked.extend(nested);
     let watched: Vec<bool> = files
@@ -439,6 +504,8 @@ fn plan_of(
         configs: files,
         watched,
         links: Vec::new(),
+        linked_files: Vec::new(),
+        dangling: Vec::new(),
         roots: roots.to_vec(),
         packages: packages.map(Path::to_path_buf),
         sdk_home: sdk_home.to_path_buf(),
@@ -525,7 +592,7 @@ impl Snapshot {
                         || links.iter().any(|(target, _)| e.path.starts_with(target))
                 })
                 .flat_map(|e| package_roots(&e.path))
-                .filter(|p| local(p) && !plan.walked.iter().any(|outer| p.starts_with(outer))),
+                .filter(|p| local(p) && !plan.walked.iter().any(|outer| reaches(outer, p))),
         );
         walked.sort();
         walked.dedup();
@@ -829,15 +896,27 @@ impl Snapshot {
             .collect();
         let mut entries = Vec::new();
         let visited = Mutex::new(FxHashSet::default());
-        let found = Mutex::new(Vec::new());
+        let found = Mutex::new(Links::default());
         walk(dir, dir, false, &visited, &found, &mut entries);
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         entries.dedup_by(|a, b| a.path == b.path);
-        for link in found.into_inner() {
+        let found = found.into_inner();
+        for link in found.dirs {
             if !plan.links.contains(&link) {
                 plan.links.push(link);
             }
         }
+        // The subtree's file and dangling links are what this walk met;
+        // one left outside it by a link it no longer reaches is a stale
+        // probe at worst — a stat that matches, or one more walk.
+        let replace = |held: &mut Vec<PathBuf>, met: Vec<PathBuf>| {
+            held.retain(|path| !path.starts_with(dir));
+            held.extend(met);
+            held.sort();
+            held.dedup();
+        };
+        replace(&mut plan.linked_files, found.files);
+        replace(&mut plan.dangling, found.dangling);
         // The emitted set is the subtree's truth. Anything under `dir`
         // it no longer spells is gone; anything it spells under a
         // link's canonical upserts wherever it lands — the same inode
@@ -972,7 +1051,7 @@ impl Snapshot {
 /// [`Snapshot::take`], without the package roots and configs around them.
 pub(crate) fn dart_files(roots: &[PathBuf]) -> Vec<(PathBuf, Stat)> {
     let visited = Mutex::new(FxHashSet::default());
-    let links = Mutex::new(Vec::new());
+    let links = Mutex::new(Links::default());
     let mut entries = Vec::new();
     for root in roots {
         walk(root, root, false, &visited, &links, &mut entries);
@@ -1053,7 +1132,7 @@ pub(crate) fn tree_digest(roots: &[PathBuf]) -> u64 {
 fn take_parts(snapshot: &mut Snapshot, plan: &mut WalkPlan) {
     let local = local_filter(&plan.sdk_home);
     let visited = Mutex::new(FxHashSet::default());
-    let links = Mutex::new(Vec::new());
+    let links = Mutex::new(Links::default());
     let mut entries = walk_all(plan.walked.clone(), &visited, &links);
     // Nested packages (a monorepo under one root) resolve through their
     // own configs: their local roots outside the walked set join it.
@@ -1061,7 +1140,7 @@ fn take_parts(snapshot: &mut Snapshot, plan: &mut WalkPlan) {
         .iter()
         .filter(|e| e.path.ends_with(".dart_tool/package_config.json"))
         .flat_map(|e| package_roots(&e.path))
-        .filter(|p| local(p) && !plan.walked.iter().any(|outer| p.starts_with(outer)))
+        .filter(|p| local(p) && !plan.walked.iter().any(|outer| reaches(outer, p)))
         .collect();
     if !nested.is_empty() {
         plan.walked.extend(nested.iter().cloned());
@@ -1078,22 +1157,57 @@ fn take_parts(snapshot: &mut Snapshot, plan: &mut WalkPlan) {
     entries.par_sort_unstable_by(|a, b| a.path.cmp(&b.path));
     entries.dedup_by(|a, b| a.path == b.path);
     *snapshot = Snapshot(entries);
-    plan.links = links.into_inner();
+    drop(local);
+    links.into_inner().install(plan);
+}
+
+/// Whether a walk of `outer` reaches `path`: it lies below `outer` with
+/// no dot folder on the way.
+fn reaches(outer: &Path, path: &Path) -> bool {
+    path.strip_prefix(outer).is_ok_and(|rest| {
+        !rest
+            .components()
+            .any(|part| part.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
+    })
+}
+
+/// What a walk met through symbolic links: the directories it followed
+/// — `(canonical target, lexical path)` — the recorded files it reached
+/// through a link to a file, and the links that resolve to nothing, both
+/// as it spelled them.
+#[derive(Default)]
+struct Links {
+    dirs: Vec<(PathBuf, PathBuf)>,
+    files: Vec<PathBuf>,
+    dangling: Vec<PathBuf>,
+}
+
+impl Links {
+    /// Moves what was met into `plan`, replacing what it held.
+    fn install(self, plan: &mut WalkPlan) {
+        plan.links = self.dirs;
+        plan.linked_files = self.files;
+        plan.dangling = self.dangling;
+        plan.linked_files.sort();
+        plan.dangling.sort();
+    }
 }
 
 /// Walks `paths` (directories or files) in parallel, outermost first so a
-/// nested path is never walked twice. `links` collects the symlinked
-/// directories the walk followed — `(canonical target, lexical path)`.
+/// nested path is never walked twice — unless the outer walk never reaches
+/// it, below a dot folder (a synthetic package under `.dart_tool`, whose
+/// files the analyzer reads as a dependency). `links` collects what the
+/// walk met through symbolic links.
 fn walk_all(
     mut paths: Vec<PathBuf>,
     visited: &Mutex<FxHashSet<PathBuf>>,
-    links: &Mutex<Vec<(PathBuf, PathBuf)>>,
+    links: &Mutex<Links>,
 ) -> Vec<Entry> {
     paths.sort();
     paths.dedup();
     let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
     for path in paths {
-        if !kept.iter().any(|outer| path.starts_with(outer)) {
+        if !kept.iter().any(|outer| reaches(outer, &path)) {
             kept.push(path);
         }
     }
@@ -1130,7 +1244,7 @@ fn walk(
     emit: &Path,
     known: bool,
     visited: &Mutex<FxHashSet<PathBuf>>,
-    links: &Mutex<Vec<(PathBuf, PathBuf)>>,
+    links: &Mutex<Links>,
     out: &mut Vec<Entry>,
 ) {
     let mut emit = emit.to_path_buf();
@@ -1141,7 +1255,10 @@ fn walk(
     };
     if let Some(canonical) = canonical {
         if canonical != emit {
-            links.lock().push((canonical.clone(), dir.to_path_buf()));
+            links
+                .lock()
+                .dirs
+                .push((canonical.clone(), dir.to_path_buf()));
             emit = canonical.clone();
         }
         if !visited.lock().insert(canonical) {
@@ -1182,6 +1299,9 @@ fn walk(
             entry.metadata()
         };
         let Ok(metadata) = metadata else {
+            if kind.is_symlink() {
+                links.lock().dangling.push(emit.join(&name));
+            }
             continue;
         };
         if metadata.is_dir() {
@@ -1189,6 +1309,9 @@ fn walk(
         } else if recorded(&path) {
             // Only analyzer inputs are recorded — the same predicate
             // the journal merge's insert arm applies.
+            if kind.is_symlink() {
+                links.lock().files.push(emit.join(&name));
+            }
             out.push(entry_of(emit.join(&name), &metadata));
         }
     }
@@ -1323,6 +1446,90 @@ pub(crate) fn lexical(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A package root below a dot folder of the walked root — a synthetic
+    /// package under `.dart_tool`, which the analyzer reads as a
+    /// dependency — is walked on its own, and an event there merges; the
+    /// rest of the dot folder stays out.
+    #[test]
+    fn a_package_under_a_dot_folder_is_walked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonical");
+        let write = |file: &str, text: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            fs::write(path, text).expect("write");
+        };
+        write("pubspec.yaml", "name: w\n");
+        write("lib/a.dart", "var a;");
+        write(
+            ".dart_tool/package_config.json",
+            r#"{"configVersion":2,"packages":[{"name":"w","rootUri":"../"},{"name":"flutter_gen","rootUri":"flutter_gen"}]}"#,
+        );
+        write(".dart_tool/flutter_gen/gen_l10n/l.dart", "var l;");
+        write(".dart_tool/build/generated/w/lib/g.dart", "var g;");
+        let (snapshot, plan) =
+            Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk"));
+        let l = root.join(".dart_tool/flutter_gen/gen_l10n/l.dart");
+        assert!(
+            snapshot.stat_of(&l).is_some(),
+            "the synthetic package is walked"
+        );
+        assert!(
+            snapshot
+                .stat_of(&root.join(".dart_tool/build/generated/w/lib/g.dart"))
+                .is_none(),
+            "the rest of .dart_tool is not"
+        );
+        assert_eq!(merge_target(&plan, &l), Some(l));
+        assert_eq!(
+            merge_target(&plan, &root.join(".dart_tool/build/generated/w/lib/g.dart")),
+            None
+        );
+    }
+
+    /// A change below a followed directory link's target, or a change of
+    /// the followed links themselves, reaches through links; a plain edit
+    /// or one of a linked file (spelled under its own name) does not.
+    #[test]
+    fn changes_through_directory_links_are_told_apart() {
+        let mut plan = plan_of(&[PathBuf::from("/w")], None, Path::new("/sdk"), None);
+        let links = vec![(PathBuf::from("/out"), PathBuf::from("/w/lib/odir"))];
+        plan.links.clone_from(&links);
+        let diff = |path: &str| Diff {
+            changed: vec![PathBuf::from(path)],
+            ..Diff::default()
+        };
+        assert!(!reached_through_links(
+            &links,
+            &plan,
+            &diff("/w/lib/a.dart")
+        ));
+        assert!(!reached_through_links(
+            &links,
+            &plan,
+            &diff("/w/lib/olink.dart")
+        ));
+        assert!(reached_through_links(&links, &plan, &diff("/out/o.dart")));
+        let moved = Diff {
+            moved: vec![PathBuf::from("/out/new.dart")],
+            ..Diff::default()
+        };
+        assert!(reached_through_links(&links, &plan, &moved));
+        assert!(
+            reached_through_links(&[], &plan, &Diff::default()),
+            "a link appeared"
+        );
+        plan.links.clear();
+        assert!(
+            reached_through_links(&links, &plan, &Diff::default()),
+            "a link went"
+        );
+        assert!(
+            reached_through_links(&links, &plan, &diff("/out/o.dart")),
+            "below the old one"
+        );
+    }
 
     #[test]
     fn dart_files_lists_the_walks_dart_files_with_their_stats() {

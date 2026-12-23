@@ -269,6 +269,12 @@ impl Table {
     /// identity the walk recorded; a read file must still carry that
     /// identity after the read.
     fn pinned_key(&mut self, pinned: &Pinned) -> Result<Hash, Uncacheable> {
+        if let Some(pubspec) = pinned.unparsed() {
+            return Err(Uncacheable::new(format!(
+                "{} does not parse: what its validation reads is unknown",
+                pubspec.display()
+            )));
+        }
         let entries: Vec<(&Path, [u64; 5])> = pinned
             .entries()
             .map(|(path, stat)| (path, stat.identity()))
@@ -293,6 +299,7 @@ impl Table {
             })
             .collect::<Result<_, _>>()?;
         let mut hasher = blake3::Hasher::new();
+        pinned.fold_reads(&mut hasher);
         for (&(path, identity), hash) in entries.iter().zip(&hashes) {
             add(&mut hasher, path.as_os_str().as_encoded_bytes());
             add(&mut hasher, hash);

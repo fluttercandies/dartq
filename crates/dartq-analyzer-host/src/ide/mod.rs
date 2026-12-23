@@ -55,10 +55,21 @@
 //!   file that appeared or vanished the moved set (below); a non-Dart
 //!   file the server or `dart analyze` reads changing (`inputs`: the
 //!   files the server's watcher rebuilds its contexts on, the options
-//!   include chains, the manifests when a chain enables their checks)
-//!   sticks the session to refusal (the server rebuilds contexts off its
+//!   include chains under both the chain's spelling and the one its links
+//!   resolve to, the manifests when a chain enables their checks), or a
+//!   path pubspec validation asks about appearing or vanishing (an
+//!   asset, a path dependency, a screenshot, a workspace member:
+//!   `crate::pubspec_paths`, re-probed on every check, as no event
+//!   reports them), sticks the session to refusal (the server rebuilds contexts off its
 //!   own watcher, with no barrier to wait on, or keeps what it read); the
-//!   copies a build directory writes count for nothing. The IDE's
+//!   copies a build directory writes count for nothing. Dart files in a
+//!   dot folder below the root are analyzed by neither side
+//!   (`ContextRootImpl._isExcluded`), but one a package config names as a
+//!   package root (a synthetic package under `.dart_tool`, such as
+//!   `flutter_gen`) both read as a dependency: the walk takes such a root
+//!   on its own, so its files are pinned like any other; the rest of a
+//!   dot folder (build_runner's `.dart_tool/build/generated` copies) no
+//!   one reads. The IDE's
 //!   documents — LSP open documents, classic overlays — are tracked edit
 //!   by edit exactly as the server applies them (`text`); any that
 //!   differs from its file refuses (`dart analyze` reads the disk, the
@@ -137,8 +148,20 @@
 //!   Dart file or an input (`inputs`), or a moved file is a link, lies
 //!   below one or outside the walked roots. A link into a tree of neither
 //!   (a framework's `Versions/Current`, a CocoaPods header folder, a
-//!   `node_modules` package) or one that dangles changes nothing either
-//!   side analyzes. A spelling the file system folds onto another (a
+//!   `node_modules` package) changes nothing either side analyzes; nor
+//!   does a link that dangles, while it dangles — neither side lists
+//!   anything through it. Its target can appear with no event either
+//!   side takes in (the server's watcher does not follow links, and
+//!   the freshness watcher streams no target that does not exist), so
+//!   every check re-probes the dangling links the last walk met and
+//!   walks once one resolves (`crate::snapshot::links_moved`): what it
+//!   reaches then falls under the rules above. A link to a file is spelled
+//!   under its own name by the walk, the server and `dart analyze` alike;
+//!   an edit of its target names the target alone — or nothing, outside
+//!   the watched trees — so every check also re-stats the files the walk
+//!   reached through such a link, and one whose stat moved surfaces, after
+//!   the walk that records it, as a changed file: pinned like any other.
+//!   A spelling the file system folds onto another (a
 //!   case-only rename on APFS or HFS+, a rename between Unicode
 //!   normalizations): the old name still opens the file, so the watcher
 //!   reports no `REMOVE` for it and the server keeps analyzing both

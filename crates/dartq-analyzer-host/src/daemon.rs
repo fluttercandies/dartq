@@ -1705,14 +1705,22 @@ impl Host {
         // — and a server that read other ones restarts.
         let live = self.server.is_some() && self.server_pinned.is_some();
         let dirs = (live && self.freshness.primed()).then(|| {
-            crate::pinned::dirs(
-                self.freshness.snapshot(),
+            let snapshot = self.freshness.snapshot();
+            let dirs = crate::pinned::dirs(
+                snapshot,
                 self.spec.packages.as_deref(),
                 &self.spec.sdk_root,
                 &self.spec.sdk_home(),
-            )
+            );
+            (dirs, crate::pubspec_paths::Reads::of(snapshot))
         });
         let skip = cold_freshness_skip(self.server.is_some(), self.freshness.primed());
+        // The links the baseline's walk followed; before the priming walk
+        // installs one there is no baseline to compare with.
+        let links = self
+            .freshness
+            .primed()
+            .then(|| self.freshness.plan().links.clone());
         let freshness = &mut self.freshness;
         let (diff, pinned) = rayon::join(
             || {
@@ -1722,7 +1730,7 @@ impl Host {
                     freshness.check_deferred(&roots)
                 }
             },
-            || dirs.map(|dirs| Pinned::take(&dirs)),
+            || dirs.map(|(dirs, reads)| Pinned::take(&dirs).reading(&reads)),
         );
         let pinned = pinned.or_else(|| {
             (live && self.freshness.primed())
@@ -1748,8 +1756,16 @@ impl Host {
         let mut moved = diff.moved.clone();
         moved.sort();
         moved.dedup();
+        // A change reached through a followed directory link is no path
+        // the server can be handed: it restarts.
+        let plan = self.freshness.plan();
+        let linked = crate::snapshot::reached_through_links(
+            links.as_deref().unwrap_or(&plan.links),
+            plan,
+            &diff,
+        );
         let (mut edits, moves) = match self.server.as_mut() {
-            Some(server) if !diff.inputs => {
+            Some(server) if !diff.inputs && !linked => {
                 let mut edits = crate::server::read_overlays(&diff.changed);
                 if self.freshness.primed() {
                     edits.extend(server.verify_overlays(self.freshness.snapshot()));
@@ -1759,6 +1775,7 @@ impl Host {
             _ => (Vec::new(), Vec::new()),
         };
         let rebuild = diff.inputs
+            || (self.server.is_some() && linked)
             || (self.server.is_some() && std::mem::take(&mut self.pinned_moved))
             || (self.server.is_some() && plugin_tree != self.plugin_tree)
             || ((!edits.is_empty() || !moved.is_empty())
@@ -1960,8 +1977,13 @@ impl Host {
         diff: &Diff,
     ) -> Result<(), Fault> {
         let roots = self.roots();
-        // Taken before the server reads anything.
+        // Taken before the server reads anything. Without a tree to take
+        // them over, the baseline walk is waited for: a server whose
+        // pinned inputs went unrecorded could never be held to them.
         self.pinned_moved = false;
+        if self.tree.is_none() {
+            self.freshness.settle_priming();
+        }
         let snapshot = if self.freshness.primed() {
             Some(self.freshness.snapshot())
         } else {
@@ -2505,7 +2527,10 @@ fn degradation_note(
         // see above), a journal answer, or a by-design walk — the
         // covering walk after an arm or a stream restart, a pool
         // rebase: none count, the streak starts over.
-        Some(WalkReason::First | WalkReason::Rebase | WalkReason::CookieTimeout) | None => {
+        Some(
+            WalkReason::First | WalkReason::Rebase | WalkReason::CookieTimeout | WalkReason::Links,
+        )
+        | None => {
             return (0, None);
         }
     };
@@ -2696,6 +2721,7 @@ fn pinned_of(spec: &Spec, snapshot: &crate::snapshot::Snapshot) -> Pinned {
         &spec.sdk_root,
         &spec.sdk_home(),
     ))
+    .reading(&crate::pubspec_paths::Reads::of(snapshot))
 }
 
 impl Probe<'_> {

@@ -1910,6 +1910,150 @@ pub(super) mod tests {
         );
     }
 
+    /// The workspaces [`baseline_case`] walks, each set up before its
+    /// session starts ([`prepare`]).
+    pub(in crate::ide) const BASELINE_CASES: [&str; 5] = [
+        "linked include",
+        "outside linked include",
+        "asset",
+        "dangling link",
+        "file link",
+    ];
+
+    /// Sets `root` up for one of [`BASELINE_CASES`].
+    pub(in crate::ide) fn prepare(root: &Path, case: &str) {
+        let base = root.parent().expect("a parent");
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        };
+        let include = || {
+            let options =
+                std::fs::read_to_string(root.join("analysis_options.yaml")).expect("read");
+            write(
+                &root.join("analysis_options.yaml"),
+                &format!("include: shared/lints.yaml\n{options}"),
+            );
+        };
+        match case {
+            "linked include" => {
+                write(
+                    &root.join("cfg_real/lints.yaml"),
+                    "linter:\n  rules:\n    - avoid_print\n",
+                );
+                std::os::unix::fs::symlink("cfg_real", root.join("shared")).expect("link");
+                include();
+            }
+            "outside linked include" => {
+                write(
+                    &base.join("outside_cfg/lints.yaml"),
+                    "linter:\n  rules:\n    - avoid_print\n",
+                );
+                std::os::unix::fs::symlink(base.join("outside_cfg"), root.join("shared"))
+                    .expect("link");
+                include();
+            }
+            "asset" => {
+                write(
+                    &root.join("pubspec.yaml"),
+                    "name: fx\nenvironment:\n  sdk: ^3.8.0\nflutter:\n  assets:\n    - assets/a.png\n",
+                );
+                write(&root.join("assets/a.png"), "png");
+            }
+            "dangling link" => {
+                std::os::unix::fs::symlink(base.join("later"), root.join("lib/later"))
+                    .expect("link");
+            }
+            "file link" => {
+                write(&base.join("outside2/o.dart"), "int o = 1;\n");
+                std::os::unix::fs::symlink(
+                    base.join("outside2/o.dart"),
+                    root.join("lib/olink.dart"),
+                )
+                .expect("link");
+            }
+            other => panic!("no case {other}"),
+        }
+    }
+
+    /// One of [`BASELINE_CASES`] over a session started on the prepared
+    /// workspace: an options include reached through a link refuses from
+    /// the start; an asset that vanishes, or a dangling link whose target
+    /// appears with a Dart file, refuses once it happens; an edit of a
+    /// linked file's target answers. Every fallback — `oracle` — sees the
+    /// change.
+    pub(in crate::ide) fn baseline_case(
+        root: &Path,
+        case: &str,
+        ask: impl Fn() -> Result<Report, String>,
+        oracle: impl Fn() -> Report,
+    ) {
+        let base = root.parent().expect("a parent");
+        let codes = |report: &Report| -> Vec<(String, String)> {
+            report
+                .rows
+                .iter()
+                .map(|row| (row.location.file.to_string(), row.code.clone()))
+                .collect()
+        };
+        let first = first_answer(&ask);
+        let lints = "linter:\n  rules:\n    - avoid_print\n    - prefer_double_quotes\n";
+        let refused = |reason: &str| {
+            let refused = ask().expect_err("refused");
+            assert!(refused.contains(reason), "{case}: {refused}");
+        };
+        match case {
+            "linked include" | "outside linked include" => {
+                let reason = first.expect_err("a linked include refuses from the start");
+                assert!(
+                    reason.contains(crate::ide::proxy::PATHS_DIFFER),
+                    "{case}: {reason}"
+                );
+                let target = if case == "linked include" {
+                    root.join("cfg_real/lints.yaml")
+                } else {
+                    base.join("outside_cfg/lints.yaml")
+                };
+                std::fs::write(target, lints).expect("edit");
+                assert!(
+                    codes(&oracle())
+                        .iter()
+                        .any(|(_, code)| code == "prefer_double_quotes"),
+                    "{case}: the fallback reads the edited include"
+                );
+                refused(crate::ide::proxy::PATHS_DIFFER);
+            }
+            "asset" => {
+                assert_eq!(first.expect("answers"), oracle());
+                std::fs::write(root.join("assets/a.png"), "a new png").expect("rewrite");
+                assert_eq!(ask().expect("a write moves no read"), oracle());
+                std::fs::remove_file(root.join("assets/a.png")).expect("rm");
+                assert!(codes(&oracle()).contains(&(
+                    root.join("pubspec.yaml").display().to_string(),
+                    "asset_does_not_exist".to_owned()
+                )));
+                refused(crate::ide::proxy::INPUTS_CHANGED);
+            }
+            "dangling link" => {
+                assert_eq!(first.expect("a dangling link answers"), oracle());
+                std::fs::create_dir_all(base.join("later")).expect("target");
+                std::fs::write(base.join("later/x.dart"), "int later = 'bad';\n").expect("x");
+                let later = root.join("lib/later/x.dart").display().to_string();
+                assert!(codes(&oracle()).iter().any(|(file, _)| *file == later));
+                refused(crate::ide::proxy::PATHS_DIFFER);
+            }
+            "file link" => {
+                assert_eq!(first.expect("a file link answers"), oracle());
+                std::fs::write(base.join("outside2/o.dart"), "int o = 'bad';\n").expect("edit");
+                let expected = oracle();
+                let linked = root.join("lib/olink.dart").display().to_string();
+                assert!(codes(&expected).iter().any(|(file, _)| *file == linked));
+                assert_eq!(ask().expect("an edited link target answers"), expected);
+            }
+            other => panic!("no case {other}"),
+        }
+    }
+
     /// The fake JetBrains client: one JSON line per message, string ids,
     /// every line it reads kept.
     struct JetBrains {
@@ -2036,6 +2180,24 @@ pub(super) mod tests {
             let ask = || super::super::ask(&root, &aims, &sdk);
             first_answer(ask).expect("the first idle answers");
             path_identity_refuses(&root, paths, ask, || oracle(&sdk, &root, &aims));
+            ide.request("server.shutdown", json!({}));
+            assert_eq!(proxy.join().expect("the proxy"), 0);
+        }
+    }
+
+    /// Each of [`BASELINE_CASES`] over its own session.
+    #[test]
+    #[ignore = "drives a Dart 3.12 or 3.13 analysis server; run with XDG_CACHE_HOME set to a scratch dir"]
+    fn live_baseline_inputs() {
+        for case in BASELINE_CASES {
+            let Some((dart, sdk, root)) = live_fixture() else {
+                return;
+            };
+            prepare(&root, case);
+            let aims = [Aim::Dir(root.clone())];
+            let (mut ide, proxy) = jetbrains(&dart, &root);
+            let ask = || super::super::ask(&root, &aims, &sdk);
+            baseline_case(&root, case, ask, || oracle(&sdk, &root, &aims));
             ide.request("server.shutdown", json!({}));
             assert_eq!(proxy.join().expect("the proxy"), 0);
         }

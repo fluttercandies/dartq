@@ -39,9 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Unicode normalizations). The refusal names the link or the file; only
   the rename's suggests restarting the IDE's analysis server. Links into
   trees of neither — a macOS build's framework `Versions/Current`,
-  CocoaPods headers, `node_modules` — and dangling links no longer refuse,
-  nor do two Dart files whose names differ only by case where the file
-  system holds both.
+  CocoaPods headers, `node_modules` — no longer refuse, nor do two Dart
+  files whose names differ only by case where the file system holds both.
+  A dangling link answers while it dangles and refuses once its target
+  appears with a Dart file; an edit of a linked file's target is pinned
+  like any edit. An options include reached through a symbolic link to a
+  folder refuses from the start.
 - A Dart file deleted and created again, or replaced by a rename, is
   pinned at once. On Linux, where the IDE server's watcher hands a lone
   deletion on through a timer, a pin of a changed or moved file first
@@ -70,9 +73,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time.
 - `dartq ide status` lists a `next` step for each refusal the user can act
   on, and `--stats` appends it to its `ide not used` line.
+- The IDE SDK matrix: the live tests' skip audit reads skips where
+  `--nocapture` prints them and passes a run that skips nothing; on a
+  case-sensitive file system the path-identity test checks that two names
+  differing by case answer instead of skipping; `ide_proxy_signals` runs
+  on 3.11 without a sidecar; a parity step on a line refused at the
+  version gate whose answer differs from `dart analyze` just as dartq's
+  own does with the integration off is a warning, not a failure; the
+  upstream facts read on 3.13.7 are recorded.
 
 ### Fixed
 
+- The paths pubspec validation checks for existence — `flutter.assets`
+  entries (with their resolution-variant folders), `path` dependencies and
+  their `pubspec.yaml`, `screenshots`, `workspace` members — are analyzer
+  inputs: one appearing or vanishing restarts the resident daemon's
+  analysis server, misses the answer record and the library cache, and
+  refuses the IDE session, where all of them kept the earlier
+  `asset_does_not_exist`-family answer. A write into an existing asset or
+  asset folder moves nothing.
+- The IDE route: an options include reached through a symbolic link to a
+  folder counts under the spelling the link resolves to, so its edit no
+  longer goes unseen; such a session refuses from the start, and one whose
+  target lies outside the workspace refuses as unwatched.
+- Freshness sees what a symbolic link reaches changing where no event says
+  so: a dangling link whose target appears, and the target of a link to a
+  file edited, replaced or removed (outside the watched trees, or through
+  an alias inside them). Every check re-probes them and walks when one
+  moved — the resident daemon, the IDE route, and the daemon-less restore
+  (the freshness archive format is now 2).
+- The resident daemon restarts its analysis server for a change below a
+  followed symbolic link to a folder, or when such a link appears, goes
+  or is retargeted: the overlay it pushed under the target's spelling
+  never reached the files the server analyzes under the link, so files
+  added to or edited in a linked folder went unreported.
+- Freshness walks a package root inside a dot folder of the workspace (a
+  synthetic package such as `flutter_gen` under `.dart_tool`), whose files
+  the analyzer reads as a dependency; their edits were seen only once the
+  server's own watcher caught up.
+- The sync cookie no longer creates a watched folder that vanished again
+  (a deleted path dependency's folder), which turned `path_does_not_exist`
+  into `path_pubspec_does_not_exist`.
+- A resident daemon whose server starts with neither a restored tree nor a
+  baseline walk waits for the walk first, so that server is held to its
+  pinned inputs; they went unchecked for its whole life.
+- The IDE proxy no longer stops forwarding (the IDE's analysis hangs) when
+  the session refuses at its baseline because the walk's paths may differ
+  from the server's: the refusal took a lock the check still held.
+- The plugin sidecar admits a plugin's `diagnostics` only as a map of
+  legal severities: Dart 3.13 validates that value, and blanking the
+  `plugins:` section hid its warning.
 - Freshness: a file appearing below a followed symbolic link whose target
   path holds a dot-named folder (pnpm's `node_modules/.pnpm`) is no longer
   missed between full walks.
