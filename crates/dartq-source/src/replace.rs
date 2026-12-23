@@ -133,12 +133,17 @@ fn write_new(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
 
 fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced> {
     // A file this process may not write stays as it is, whatever the
-    // folder allows: the open is the permission check.
-    let target = fs::OpenOptions::new().write(true).open(real)?;
-    let current = target.metadata()?;
-    if has_extended_metadata(&target, real) {
-        return rewrite_in_place(real, expected, contents);
-    }
+    // folder allows: the open is the permission check. The descriptor
+    // closes before the rename, which Windows refuses over an open file.
+    let current = {
+        let target = fs::OpenOptions::new().read(true).write(true).open(real)?;
+        let current = target.metadata()?;
+        if !single_link(&target, &current) || has_extended_metadata(&target, real) {
+            drop(target);
+            return rewrite_in_place(real, expected, contents);
+        }
+        current
+    };
     let (tmp, mut file) = match sibling(real, Some(&current)) {
         Ok(sibling) => sibling,
         // The folder takes no new file; the file itself is writable.
@@ -148,7 +153,7 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
         Err(error) => return Err(error),
     };
     let result = (|| {
-        if !renamable(&current, &file.metadata()?) {
+        if !same_owner(&current, &file.metadata()?) {
             return rewrite_in_place(real, expected, contents);
         }
         file.write_all(contents)?;
@@ -166,16 +171,22 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
 }
 
 /// The rename's outcome: one the file or its folder refuses (the file
-/// may not be deleted) falls back to the in-place write.
+/// may not be deleted; on Windows, another program holds it open without
+/// sharing its deletion) falls back to the in-place write.
 fn renamed(
     renamed: io::Result<()>,
     real: &Path,
     expected: &[u8],
     contents: &[u8],
 ) -> io::Result<Replaced> {
+    // ERROR_SHARING_VIOLATION.
+    const SHARING_VIOLATION: i32 = 32;
     match renamed {
         Ok(()) => Ok(Replaced::Written),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                || (cfg!(windows) && error.raw_os_error() == Some(SHARING_VIOLATION)) =>
+        {
             rewrite_in_place(real, expected, contents)
         }
         Err(error) => Err(error),
@@ -220,16 +231,58 @@ fn sibling(real: &Path, current: Option<&fs::Metadata>) -> io::Result<(PathBuf, 
     Ok((tmp, file))
 }
 
-/// Whether a rename keeps what the file is: no other hard links, and the
-/// owner a file this process creates gets.
+/// Whether the file has no other hard links, which a rename would break
+/// away from it. Unknown counts as more.
 #[cfg(unix)]
-fn renamable(current: &fs::Metadata, ours: &fs::Metadata) -> bool {
+fn single_link(_: &fs::File, current: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    current.nlink() == 1 && current.uid() == ours.uid() && current.gid() == ours.gid()
+    current.nlink() == 1
+}
+
+#[cfg(windows)]
+fn single_link(target: &fs::File, _: &fs::Metadata) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    struct Information {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index: [u32; 2],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut core::ffi::c_void,
+            information: *mut Information,
+        ) -> i32;
+    }
+    let mut information = core::mem::MaybeUninit::<Information>::zeroed();
+    // Safety: the handle is open for the call, and the out pointer is
+    // valid for one `Information`, which the call fills on success.
+    unsafe {
+        GetFileInformationByHandle(target.as_raw_handle(), information.as_mut_ptr()) != 0
+            && information.assume_init().links == 1
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn single_link(_: &fs::File, _: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether a file this process creates gets the file's owner, which a
+/// rename keeps then.
+#[cfg(unix)]
+fn same_owner(current: &fs::Metadata, ours: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    current.uid() == ours.uid() && current.gid() == ours.gid()
 }
 
 #[cfg(not(unix))]
-fn renamable(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+fn same_owner(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     true
 }
 

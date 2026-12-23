@@ -230,11 +230,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   be absent, on a file system without hard links too (FAT, exFAT, many
   network shares, where `dartq init` failed), and a read-only file is
   refused; a name near the 255-character limit is written like any other.
-  `dartq rename --write` refuses a file whose text differs from the
-  analyzed one at all (it compared lengths and the renamed sites), renames
-  in a file opening with a byte order mark, which it refused as changed,
-  and writes the same way, and so do `dartq init` and the `dartq ide`
-  edits of editor settings and `dartq.yaml`.
+  On Windows a file with other hard links, or one another program holds
+  open without sharing its deletion, is rewritten in place too. `dartq
+  rename --write` refuses a file whose text differs from the analyzed one
+  at all (it compared lengths and the renamed sites), renames in a file
+  opening with a byte order mark, which it refused as changed, and writes
+  the same way, and so do `dartq init` and the `dartq ide` edits of editor
+  settings and `dartq.yaml`.
 - On Dart 3.12 the plugin sidecar's host runs with its result cache
   again: a hook meant for the 3.13 plugin server had been added to the
   3.12 one's, whose anchor that server lacks, so every 3.12 host was
