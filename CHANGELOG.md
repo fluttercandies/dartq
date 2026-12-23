@@ -222,7 +222,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows count it in their offsets and columns, as they did before, whether
   or not the engine reported on the file. The write itself compares the
   file again and replaces it by a rename, so a reader or a crash never
-  sees half a file (a file with other hard links, another owner, extended
+  sees half a file and the new content is never readable by more users
+  than the old (a file with other hard links, another owner, extended
   attributes such as a Finder tag, or an access control list is rewritten
   in place instead, keeping them, and so is one in a folder that takes no
   new file or one that may not be deleted); a file it creates must still

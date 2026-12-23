@@ -65,7 +65,7 @@ pub fn replace_if_unchanged(
 }
 
 fn create(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
-    let (tmp, mut file) = sibling(real)?;
+    let (tmp, mut file) = sibling(real, None)?;
     let result = (|| {
         file.write_all(contents)?;
         file.sync_all()?;
@@ -139,7 +139,7 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
     if has_extended_metadata(&target, real) {
         return rewrite_in_place(real, expected, contents);
     }
-    let (tmp, mut file) = match sibling(real) {
+    let (tmp, mut file) = match sibling(real, Some(&current)) {
         Ok(sibling) => sibling,
         // The folder takes no new file; the file itself is writable.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -184,7 +184,9 @@ fn renamed(
 
 /// A fresh sibling next to `real`: the process id and a counter keep
 /// concurrent writers (threads, processes) apart, `create_new` the rest.
-fn sibling(real: &Path) -> io::Result<(PathBuf, fs::File)> {
+/// A sibling for `current` is born with no permission `current` lacks,
+/// so the new content is never readable by more than the old.
+fn sibling(real: &Path, current: Option<&fs::Metadata>) -> io::Result<(PathBuf, fs::File)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let parent = real.parent().unwrap_or_else(|| Path::new("."));
     let name = real
@@ -195,10 +197,16 @@ fn sibling(real: &Path) -> io::Result<(PathBuf, fs::File)> {
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(current) = current {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        options.mode(current.permissions().mode() & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = current;
+    let file = options.open(&tmp)?;
     Ok((tmp, file))
 }
 
@@ -389,6 +397,14 @@ mod tests {
         let dir = scratch("links");
         let file = dir.join("a.dart");
         fs::write(&file, "old").expect("seed");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).expect("chmod");
+        // The sibling is born private: its mode is the file's (the umask
+        // only narrows it), before any byte of the new content lands.
+        let (tmp, born) =
+            sibling(&file, Some(&fs::metadata(&file).expect("stat"))).expect("sibling");
+        assert_eq!(born.metadata().expect("stat").mode() & 0o777, 0o600);
+        drop(born);
+        fs::remove_file(tmp).expect("rm");
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).expect("chmod");
         // Through a symlink: the target changes, the link stays a link.
         let link = dir.join("link.dart");
