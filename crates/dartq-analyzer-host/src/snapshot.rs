@@ -46,17 +46,25 @@ pub(crate) static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
 /// collide. A non-regular file or an unreadable path is `None`,
 /// identical to absent in `take` and to the walk's filtering.
 ///
-/// The ctime and link count ride along without taking part in equality:
-/// a metadata-only change (a chmod, a new hard link) re-analyzes
-/// nothing, but the library cache's identity proof needs the ctime a
-/// content write moves, and a file with several links can change through
-/// a path no event names (see [`crate::archive`]).
+/// Who may read the file (its permission bits, owner and group) takes
+/// part too: a chmod or chown moves only the ctime, yet it decides
+/// whether the analysis reads the file at all. The ctime and link count
+/// ride along without taking part in equality: another metadata-only
+/// change (a new hard link, an extended attribute) re-analyzes nothing,
+/// but the library cache's identity proof needs the ctime a content write
+/// moves, and a file with several links can change through a path no
+/// event names (see [`crate::archive`]).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stat {
     size: u64,
     mtime_ns: u64,
     dev: u64,
     ino: u64,
+    /// The permission bits and owner (`mode | uid << 16`, gid apart):
+    /// who may read the file decides what an analysis reads of it, and a
+    /// chmod or chown moves only the ctime.
+    access: u64,
+    gid: u64,
     ctime_ns: u64,
     nlink: u64,
 }
@@ -94,30 +102,47 @@ impl Stat {
         // records zeros on both sides of every comparison, so equality
         // there decides on (size, mtime) alone.
         #[cfg(unix)]
-        let (dev, ino, ctime_ns, nlink) = {
+        let (dev, ino, access, gid, ctime_ns, nlink) = {
             use std::os::unix::fs::MetadataExt as _;
             let ctime_ns = u64::try_from(metadata.ctime())
                 .unwrap_or(0)
                 .saturating_mul(1_000_000_000)
                 .saturating_add(u64::try_from(metadata.ctime_nsec()).unwrap_or(0));
-            (metadata.dev(), metadata.ino(), ctime_ns, metadata.nlink())
+            (
+                metadata.dev(),
+                metadata.ino(),
+                u64::from(metadata.mode() & 0o7777) | u64::from(metadata.uid()) << 16,
+                u64::from(metadata.gid()),
+                ctime_ns,
+                metadata.nlink(),
+            )
         };
         #[cfg(not(unix))]
-        let (dev, ino, ctime_ns, nlink) = (0, 0, 0, 1);
+        let (dev, ino, access, gid, ctime_ns, nlink) =
+            (0, 0, u64::from(metadata.permissions().readonly()), 0, 0, 1);
         Self {
             size: metadata.len(),
             mtime_ns,
             dev,
             ino,
+            access,
+            gid,
             ctime_ns,
             nlink,
         }
     }
 
     /// The stamp fields as [`Snapshot::stamps`] spells them: size,
-    /// mtime, dev, ino.
-    pub(crate) fn stamp(&self) -> (u64, u64, u64, u64) {
-        (self.size, self.mtime_ns, self.dev, self.ino)
+    /// mtime, dev, ino, and the access legs (permissions and owner, group).
+    pub(crate) fn stamp(&self) -> (u64, u64, u64, u64, u64, u64) {
+        (
+            self.size,
+            self.mtime_ns,
+            self.dev,
+            self.ino,
+            self.access,
+            self.gid,
+        )
     }
 
     /// The library cache's identity: size, mtime, ctime, dev, ino.
@@ -168,9 +193,10 @@ pub struct Diff {
     pub inputs: bool,
     /// Those inputs, by path.
     pub input_paths: Vec<PathBuf>,
-    /// Dart files whose stamp held while their status changed (ctime): a
-    /// chmod, or a file deleted and created again under a reused inode
-    /// with its size and mtime — a change no stamp sees.
+    /// Dart files whose stamp held while their status changed (ctime): an
+    /// extended attribute or a link count, or a file deleted and created
+    /// again under a reused inode with its size, mtime and access — a
+    /// change no stamp sees.
     pub touched: Vec<PathBuf>,
 }
 
@@ -1014,22 +1040,17 @@ impl Snapshot {
     }
 
     /// The walk's stamp set — every recorded path with its `(size,
-    /// mtime_ns, dev, ino)` facts, in the snapshot's path order: the
+    /// mtime_ns, dev, ino, access, gid)` facts, in the snapshot's path order: the
     /// exact set an answered-turn record pins and its probe re-derives
     /// (#4278). Both sides come from this one derivation, so the
     /// set-equality comparison never spells the facts two ways.
     #[must_use]
-    pub fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64)> {
+    pub fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64, u64, u64)> {
         self.0
             .iter()
             .map(|entry| {
-                (
-                    entry.path.to_path_buf(),
-                    entry.stat.size,
-                    entry.stat.mtime_ns,
-                    entry.stat.dev,
-                    entry.stat.ino,
-                )
+                let (size, mtime, dev, ino, access, gid) = entry.stat.stamp();
+                (entry.path.to_path_buf(), size, mtime, dev, ino, access, gid)
             })
             .collect()
     }
@@ -1680,7 +1701,8 @@ mod tests {
                 ..Diff::default()
             }
         );
-        // A status change the stamp does not see (a chmod) is a touch.
+        // Who may read the file is in the stamp: a chmod, which moves only
+        // the ctime, is a change — of a Dart file, and of an input.
         let file = dep.join("lib/d.dart");
         let mut mode = fs::metadata(&file).expect("meta").permissions();
         mode.set_readonly(true);
@@ -1689,13 +1711,37 @@ mod tests {
         assert_eq!(
             edited.diff(&again),
             Diff {
-                touched: vec![file.clone()],
+                changed: vec![file.clone()],
                 ..Diff::default()
             }
         );
         #[allow(clippy::permissions_set_readonly_false)]
         mode.set_readonly(false);
         fs::set_permissions(&file, mode).expect("chmod back");
+        let edited = take();
+        let pubspec = app.join("pubspec.yaml");
+        let mut mode = fs::metadata(&pubspec).expect("meta").permissions();
+        mode.set_readonly(true);
+        fs::set_permissions(&pubspec, mode.clone()).expect("chmod");
+        let diff = edited.diff(&take());
+        assert_eq!(diff.input_paths, vec![pubspec.clone()], "a chmod'ed input");
+        #[allow(clippy::permissions_set_readonly_false)]
+        mode.set_readonly(false);
+        fs::set_permissions(&pubspec, mode).expect("chmod back");
+        let edited = take();
+        // A status change the stamp does not see (a new hard link, outside
+        // the walk) is a touch.
+        let link = base.join("d.dart.link");
+        fs::hard_link(&file, &link).expect("link");
+        let linked = take();
+        assert_eq!(
+            edited.diff(&linked),
+            Diff {
+                touched: vec![file.clone()],
+                ..Diff::default()
+            }
+        );
+        fs::remove_file(&link).expect("unlink");
         let edited = take();
 
         // A BUILD file is an input: the server rebuilds on its change.
@@ -1769,7 +1815,7 @@ mod tests {
         });
         assert!(paths.contains(&app.join("lib/deep/b.dart").as_path()));
         assert!(paths.contains(&app.join("pubspec.yaml").as_path()));
-        for (path, size, mtime, dev, ino) in &first {
+        for (path, size, mtime, dev, ino, ..) in &first {
             assert!(*size > 0, "{}", path.display());
             assert!(*mtime > 0);
             #[cfg(unix)]
@@ -1805,7 +1851,7 @@ mod tests {
         let entry = swapped
             .iter()
             .find(|(path, ..)| path == &a)
-            .map(|(_, size, mtime, dev, ino)| (*size, *mtime, *dev, *ino))
+            .map(|(_, size, mtime, dev, ino, ..)| (*size, *mtime, *dev, *ino))
             .expect("a.dart re-stamped");
         assert_eq!((entry.0, entry.1), (size, mtime), "the stat legs hold");
         #[cfg(unix)]
@@ -1814,7 +1860,7 @@ mod tests {
             first
                 .iter()
                 .find(|(path, ..)| path == &a)
-                .map(|(_, _, _, dev, ino)| (*dev, *ino))
+                .map(|(_, _, _, dev, ino, ..)| (*dev, *ino))
                 .expect("a.dart stamped"),
             "a recreated file names a new inode"
         );

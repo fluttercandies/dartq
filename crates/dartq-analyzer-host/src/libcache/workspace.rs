@@ -53,7 +53,7 @@ use crate::snapshot::{Snapshot, lexical};
 pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-2";
 
 /// One walked stamp: path, size, mtime, dev, ino.
-pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64)>;
+pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64, u64, u64)>;
 
 /// What a workspace load reads beyond the walk.
 pub(crate) struct Inputs<'a> {

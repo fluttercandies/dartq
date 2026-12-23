@@ -1,6 +1,7 @@
 # legs/18-unseen-inputs.sh — what the analyzer reads that no event
 # announces, under one live resident daemon: a `flutter.assets` file and
-# a `path` dependency's folder that vanish and come back (pubspec
+# a `path` dependency's folder that vanish and come back, the missing
+# asset's folder closed and opened again (pubspec
 # validation checks them for existence), the target of a link to a file
 # edited outside the tree, a file with a second hard link outside the
 # tree written in place through that name, a dangling link to a folder whose target
@@ -96,6 +97,22 @@ flutter:
   rm "$UNSEEN_APP/assets/a.png"
   unseen_check asset-gone "an asset deleted"
   unseen_code asset-gone asset_does_not_exist
+  # The missing asset's folder closed (only its ctime moves): the
+  # validator's stat below it throws and the pubspec loses its
+  # diagnostics. Searchable again but not listable, the asset reads as
+  # absent once more; then open.
+  chmod 000 "$UNSEEN_APP/assets"
+  unseen_check asset-closed "an absent asset's folder closed"
+  if grep -qF asset_does_not_exist "$EVIDENCE/r18-asset-closed-oracle.out"; then
+    bad "asset-closed: dart analyze drops the pubspec's rows" \
+      "$(head -c 300 "$EVIDENCE/r18-asset-closed-oracle.out")"
+  else
+    ok "asset-closed: dart analyze drops the pubspec's rows"
+  fi
+  chmod 100 "$UNSEEN_APP/assets"
+  unseen_check asset-searchable "the folder searchable, not listable"
+  unseen_code asset-searchable asset_does_not_exist
+  chmod 755 "$UNSEEN_APP/assets"
   wf "$UNSEEN_APP/assets/a.png" "png"
   unseen_check asset-back "the asset back"
   mv "$work/repo/dep" "$work/repo/dep.moved"

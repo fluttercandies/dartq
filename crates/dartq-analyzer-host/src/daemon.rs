@@ -2657,7 +2657,7 @@ fn peak_persist_moved(
 /// One recorded file's stamp facts, the exact shape
 /// [`crate::snapshot::Snapshot::stamps`] derives — both sides of every
 /// comparison come from that one derivation.
-type Stamps = Vec<(PathBuf, u64, u64, u64, u64)>;
+type Stamps = Vec<(PathBuf, u64, u64, u64, u64, u64, u64)>;
 
 /// The daemon-less probe of one ask: restore the tree
 /// ([`crate::archive::restore`]), then the answered-turn record, then the
@@ -4072,8 +4072,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = record_path(dir.path(), &[7; 16]);
         let stamps: Stamps = vec![
-            (PathBuf::from("/w/a/lib/a.dart"), 6, 7, 8, 9),
-            (PathBuf::from("/w/a/pubspec.yaml"), 10, 11, 12, 13),
+            (PathBuf::from("/w/a/lib/a.dart"), 6, 7, 8, 9, 0, 0),
+            (PathBuf::from("/w/a/pubspec.yaml"), 10, 11, 12, 13, 0, 0),
         ];
         let line = write_record(
             &path,
@@ -4088,7 +4088,7 @@ mod tests {
 
         let moved: Stamps = stamps
             .iter()
-            .map(|(path, ..)| (path.clone(), 99, 99, 99, 99))
+            .map(|(path, ..)| (path.clone(), 99, 99, 99, 99, 99, 99))
             .collect();
         assert!(matches!(
             probe_record(&path, &moved),
@@ -4141,7 +4141,7 @@ mod tests {
     fn the_answer_frame_bytes_are_pinned() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = record_path(dir.path(), &[3; 16]);
-        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4)];
+        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
         let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
         write_record(&path, &stamps_line, b"head-", b"body").expect("write");
         let frame = std::fs::read(&path).expect("frame");
@@ -4171,7 +4171,7 @@ mod tests {
     fn the_probe_rejects_malformed_frames_and_moved_trees() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = record_path(dir.path(), &[5; 16]);
-        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4)];
+        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
         let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
         write_record(&path, &stamps_line, b"payload", b"").expect("write");
         let frame = std::fs::read(&path).expect("frame");
@@ -4214,7 +4214,7 @@ mod tests {
 
         // A moved tree stays the quiet stamps miss: the record survives.
         write_record(&path, &stamps_line, b"payload", b"").expect("rewrite");
-        let moved: Stamps = vec![(PathBuf::from("/w/a.dart"), 9, 9, 9, 9)];
+        let moved: Stamps = vec![(PathBuf::from("/w/a.dart"), 9, 9, 9, 9, 0, 0)];
         assert!(matches!(
             probe_record(&path, &moved),
             Err(RecordMiss::Stamps)
@@ -4267,7 +4267,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let answers = dir.path().join(RECORDS_DIR);
         std::fs::create_dir_all(&answers).expect("answers dir");
-        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4)];
+        let stamps: Stamps = vec![(PathBuf::from("/w/a.dart"), 1, 2, 3, 4, 0, 0)];
         let stamps_line = serde_json::to_vec(&stamps).expect("stamps");
         let mint = |key: u8| {
             let path = record_path(dir.path(), &[key; 16]);

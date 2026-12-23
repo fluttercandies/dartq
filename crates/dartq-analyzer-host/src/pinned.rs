@@ -107,20 +107,20 @@ impl Pinned {
 
     /// The stamps an answered-turn record pins, as
     /// [`Snapshot::stamps`] spells them.
-    pub(crate) fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64)> {
+    pub(crate) fn stamps(&self) -> Vec<(PathBuf, u64, u64, u64, u64, u64, u64)> {
         let mut stamps: Vec<_> = self
             .entries()
             .map(|(path, stat)| {
-                let (size, mtime, dev, ino) = stat.stamp();
-                (path.to_path_buf(), size, mtime, dev, ino)
+                let (size, mtime, dev, ino, access, gid) = stat.stamp();
+                (path.to_path_buf(), size, mtime, dev, ino, access, gid)
             })
             .collect();
         for (path, seen) in &self.reads.seen {
             let [kind, dev, ino, mtime] = seen.legs();
-            stamps.push((path.clone(), kind, mtime, dev, ino));
+            stamps.push((path.clone(), kind, mtime, dev, ino, 0, 0));
         }
         if let Some(pubspec) = &self.reads.unparsed {
-            stamps.push((pubspec.clone(), u64::MAX, unique(), 0, 0));
+            stamps.push((pubspec.clone(), u64::MAX, unique(), 0, 0, 0, 0));
         }
         stamps
     }

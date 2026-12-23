@@ -35,7 +35,11 @@
 //! absent until its target appears), and lists an absent asset's parent
 //! again for its variant folders, so nothing about the folders on the way
 //! is kept: a write into an existing asset or asset folder, or a file
-//! added beside an absent one, moves nothing.
+//! added beside an absent one, moves nothing. A path whose stat fails for
+//! another reason than its absence (a folder on the way that may not be
+//! searched, which a chmod makes so moving only its ctime) is kept with
+//! the error: the validator's check throws there, and the pubspec loses
+//! every diagnostic.
 
 use std::path::{Path, PathBuf};
 
@@ -71,6 +75,11 @@ pub(crate) enum Seen {
     Folder([u64; 2]),
     Other([u64; 2]),
     Absent,
+    /// A path whose stat fails otherwise (the OS error code): a folder on
+    /// the way that may not be searched. The validator's existence check
+    /// throws there, and `_analyzePubspecYaml` drops every pubspec
+    /// diagnostic with it — not what an absent path does.
+    Failed(u64),
 }
 
 /// What a workspace's reads show: path by path, or that they are unknown.
@@ -207,13 +216,22 @@ impl Reads {
                     let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
                         continue;
                     };
-                    let mut variants: Vec<PathBuf> = std::fs::read_dir(parent)
-                        .into_iter()
+                    // A folder the server's provider cannot list holds
+                    // no children to it (`OverlayResourceProvider`
+                    // swallows the listing's failure). A child is a
+                    // folder by its entry's type, a link by its target's
+                    // (`listSync(followLinks: true)`), no stat of its own.
+                    let Ok(listing) = std::fs::read_dir(parent) else {
+                        continue;
+                    };
+                    let mut variants: Vec<PathBuf> = listing
                         .flatten()
-                        .flatten()
-                        .map(|entry| entry.path())
-                        .filter(|child| child.is_dir())
-                        .map(|child| child.join(name))
+                        .filter(|entry| match entry.file_type() {
+                            Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
+                            Ok(kind) => kind.is_dir(),
+                            Err(_) => false,
+                        })
+                        .map(|entry| entry.path().join(name))
                         .collect();
                     variants.sort();
                     seen.extend(variants.into_iter().map(|path| {
@@ -236,7 +254,12 @@ impl Seen {
             Ok(meta) if meta.is_dir() => Self::Folder(identity(&meta)),
             Ok(meta) if meta.is_file() => Self::File(identity(&meta)),
             Ok(meta) => Self::Other(identity(&meta)),
-            Err(_) => Self::Absent,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Absent,
+            Err(error) => Self::Failed(
+                error
+                    .raw_os_error()
+                    .map_or(u64::MAX, |code| u64::try_from(code).unwrap_or(u64::MAX)),
+            ),
         }
     }
 
@@ -247,6 +270,7 @@ impl Seen {
             Self::Folder([dev, ino]) => [2, dev, ino, 0],
             Self::Other([dev, ino]) => [3, dev, ino, 0],
             Self::Absent => [4, 0, 0, 0],
+            Self::Failed(code) => [5, code, 0, 0],
         }
     }
 }
@@ -421,6 +445,55 @@ mod tests {
         // A variant appearing elsewhere for the missing asset moves too.
         write(&root.join("img/3.0x/b.png"), "png");
         assert_ne!(observe(&root), last, "a new variant");
+    }
+
+    /// Taking a folder's search permission fails the stats below it, which
+    /// the validator throws on, unlike an absent path's: the two read
+    /// apart. Its read permission alone moves what the listing shows.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_s_permissions_move_what_its_paths_show() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = std::fs::canonicalize(tmp.path()).expect("real");
+        write(
+            &root.join("pubspec.yaml"),
+            "name: w\nflutter:\n  assets:\n    - img/b.png\n",
+        );
+        write(&root.join("img/2.0x/b.png"), "png");
+        let mode = |bits| {
+            std::fs::set_permissions(root.join("img"), std::fs::Permissions::from_mode(bits))
+                .expect("chmod");
+        };
+        let open = observe(&root);
+        mode(0o000);
+        let closed = observe(&root);
+        mode(0o100);
+        let searchable = observe(&root);
+        mode(0o600);
+        let listable = observe(&root);
+        mode(0o755);
+        if std::fs::read_dir(root.join("img/2.0x")).is_ok() && closed == open {
+            eprintln!("skipped: permissions do not bind this process");
+            return;
+        }
+        let b = root.join("img/b.png");
+        assert!(
+            matches!(closed.seen[0], (ref path, Seen::Failed(_)) if *path == b),
+            "{closed:?}"
+        );
+        assert_eq!(
+            searchable.seen,
+            vec![(b.clone(), Seen::Absent)],
+            "nothing listed"
+        );
+        assert_ne!(closed, searchable, "a failed stat is not an absent path");
+        assert!(
+            matches!(listable.seen.as_slice(), [(_, Seen::Failed(_)), (variant, Seen::Failed(_))]
+                if *variant == root.join("img/2.0x/b.png")),
+            "listed by its entry, failed by its stat: {listable:?}"
+        );
+        assert_eq!(observe(&root), open, "the permissions back");
     }
 
     /// A missing path behind a link that dangles moves once it exists

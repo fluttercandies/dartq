@@ -178,6 +178,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   differed. `scripts/ide-parity.sh` now fails such a difference (it was
   an informational note when the integration-off answer differed the
   same way) and names it as the resident path's.
+- Freshness sees a chmod or chown, which moves only a file's ctime: who
+  may read a recorded file (its permission bits, owner and group) is part
+  of its stamp, so the resident daemon re-reads a Dart file and restarts
+  for an input such as `pubspec.yaml`, the IDE route pins or refuses, and
+  an answered-turn record misses — each kept the earlier answer. A path
+  pubspec validation checks whose stat fails for another reason than its
+  absence (a folder on the way closed by a chmod) reads apart from an
+  absent one, since the validator throws there and the pubspec loses
+  every diagnostic; an absent asset's variant folders are told by their
+  directory entries, as the validator lists them. Nothing is stat'ed
+  more than before.
 
 ## [0.1.38] - 2026-12-22
 
