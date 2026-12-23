@@ -13,6 +13,7 @@ keywords = ["dart", "sdk"]
 [dependencies]
 dartq-language = { workspace = true }
 dartq-source = { workspace = true }
+dartq-toolchain = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

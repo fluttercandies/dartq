@@ -75,21 +75,26 @@ pub struct Sdk {
 }
 
 impl Sdk {
-    /// The SDK behind the `dart` binary the toolchain resolved: the plain
-    /// SDK layout (`<sdk>/bin/dart`) or Flutter's wrapper script
-    /// (`<flutter>/bin/dart`, SDK at `<flutter>/bin/cache/dart-sdk`).
-    /// `None` when neither layout holds or the version does not parse.
+    /// The SDK behind the `dart` binary the toolchain resolved
+    /// ([`Sdk::root_of_dart`]). `None` when no layout holds or the version
+    /// does not parse (a pre-release).
     #[must_use]
     pub fn of_dart(dart: &Path) -> Option<Self> {
-        let bin = std::fs::canonicalize(dart).ok()?.parent()?.to_path_buf();
-        let root = [
-            bin.join("cache").join("dart-sdk"),
-            bin.parent()?.to_path_buf(),
-        ]
-        .into_iter()
-        .find(|root| root.join("bin").join("snapshots").is_dir())?;
+        let root = Self::root_of_dart(dart)?;
         let version = Version::parse(&std::fs::read_to_string(root.join("version")).ok()?)?;
         Some(Self { root, version })
+    }
+
+    /// The SDK root behind a `dart` binary: the plain SDK layout
+    /// (`<sdk>/bin/dart`) or Flutter's wrapper script (`<flutter>/bin/dart`,
+    /// SDK at `<flutter>/bin/cache/dart-sdk`) of its real path, or of what
+    /// a version manager's shim runs ([`dartq_toolchain::sdk_root_behind`]).
+    #[must_use]
+    pub fn root_of_dart(dart: &Path) -> Option<PathBuf> {
+        let root = dartq_toolchain::sdk_root_behind(dart, |root| {
+            root.join("bin").join("snapshots").is_dir()
+        })?;
+        Some(std::fs::canonicalize(&root).unwrap_or(root))
     }
 
     /// The analysis server command: the AOT snapshot under `dartaotruntime`

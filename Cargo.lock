@@ -690,6 +690,7 @@ version = "0.1.39"
 dependencies = [
  "dartq-language",
  "dartq-source",
+ "dartq-toolchain",
  "serde",
  "serde_json",
  "serde_yaml",

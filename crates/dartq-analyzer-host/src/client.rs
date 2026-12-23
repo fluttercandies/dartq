@@ -153,6 +153,20 @@ pub enum Outcome {
 #[must_use]
 pub fn analyze(request: &Request) -> Outcome {
     let Some(sdk) = Sdk::of_dart(&request.dart) else {
+        // A pre-release SDK runs per run, and the IDE route with it: say
+        // so where the route would have answered.
+        #[cfg(unix)]
+        if request.stats
+            && let Some(root) = Sdk::root_of_dart(&request.dart)
+            && crate::ide::mode_for(&request.roots) != crate::ide::Mode::Off
+        {
+            let version = std::fs::read_to_string(root.join("version")).unwrap_or_default();
+            let reason = format!(
+                "Dart {} is not a verified line (a pre-release)",
+                version.trim()
+            );
+            eprintln!("dartq analyze: {}", ide_not_used(&reason, false));
+        }
         return Outcome::PerRun {
             reason: None,
             sdk: None,

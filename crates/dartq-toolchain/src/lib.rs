@@ -62,6 +62,9 @@ pub mod guard;
 /// passthrough spawn for every non-`analyze` invocation.
 pub mod shim;
 
+mod sdk_root;
+pub use sdk_root::sdk_root_behind;
+
 /// One executable's resolution facts: its file name, the environment
 /// override, and the refusal's fix hint naming every way a user can point
 /// dartq at the real binary.

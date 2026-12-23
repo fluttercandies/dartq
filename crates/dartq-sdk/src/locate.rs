@@ -32,15 +32,13 @@ pub fn dart_sdk_root(root: &Path) -> Option<PathBuf> {
 
 /// The concrete Dart SDK root behind a `dart` executable: the plain layout
 /// (`<sdk>/bin/dart`) or Flutter's wrapper script (`<flutter>/bin/dart`,
-/// SDK at `<flutter>/bin/cache/dart-sdk`). `None` when the binary sits in
-/// neither layout.
+/// SDK at `<flutter>/bin/cache/dart-sdk`) of the binary's real path, or of
+/// what a version manager's shim runs
+/// ([`dartq_toolchain::sdk_root_behind`]). `None` when no layout holds.
 #[must_use]
 pub fn dart_sdk_root_of_dart(dart: &Path) -> Option<PathBuf> {
-    let bin = dart.parent()?;
-    dart_sdk_root(&bin.join("cache").join("dart-sdk")).or_else(|| {
-        let root = bin.parent()?;
-        dart_sdk_root(root)
-    })
+    let root = dartq_toolchain::sdk_root_behind(dart, |root| sdk_layout(root).is_some())?;
+    Some(fs::canonicalize(&root).unwrap_or(root))
 }
 
 /// `root` itself is a plain Dart SDK root.
@@ -167,5 +165,21 @@ mod tests {
             dart_sdk_root_of_dart(&scratch.0.join("loose/bin/dart")),
             None
         );
+    }
+
+    /// A `dart` linked into a `bin` folder on `PATH` (Homebrew, apt)
+    /// resolves to the SDK the link reaches, not the folder's parent.
+    #[cfg(unix)]
+    #[test]
+    fn linked_dart_binaries_resolve_to_their_sdk() {
+        let scratch = Scratch::new("linked");
+        let sdk = scratch.dart_sdk();
+        scratch.write("dart-sdk/bin/dart");
+        scratch.write("dart-sdk/version");
+        scratch.write("dart-sdk/lib/libraries.json");
+        let bin = scratch.0.join("usr/bin");
+        fs::create_dir_all(&bin).expect("bin");
+        std::os::unix::fs::symlink(sdk.join("bin/dart"), bin.join("dart")).expect("link");
+        assert_eq!(dart_sdk_root_of_dart(&bin.join("dart")), Some(sdk));
     }
 }

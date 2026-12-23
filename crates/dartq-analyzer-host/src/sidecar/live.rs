@@ -70,7 +70,13 @@ fn sdk() -> Option<Sdk> {
     let dart = std::env::var_os("DARTQ_TEST_DART")
         .map(PathBuf::from)
         .or_else(|| dartq_toolchain::find_dart(None))?;
-    let sdk = Sdk::of_dart(&dart)?;
+    let Some(sdk) = Sdk::of_dart(&dart) else {
+        match Sdk::root_of_dart(&dart) {
+            Some(_) => eprintln!("skipped: Dart behind {} is not 3.13", dart.display()),
+            None => eprintln!("skipped: no SDK behind {}", dart.display()),
+        }
+        return None;
+    };
     if (sdk.version.0, sdk.version.1) != (3, 13) {
         eprintln!("skipped: Dart {} is not 3.13", sdk.version);
         return None;

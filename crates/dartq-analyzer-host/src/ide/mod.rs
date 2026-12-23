@@ -360,7 +360,7 @@ pub(crate) const FIRST_ANALYSIS: &str = "the IDE has not finished its first anal
 pub fn next_step(reason: &str) -> Option<&'static str> {
     const RESTART: &str = "restart the IDE's analysis server (VS Code: \"Dart: Restart Analysis \
                            Server\"; JetBrains: the restart button of the Dart Analysis tool window)";
-    let steps: [(&str, &str); 14] = [
+    let steps: [(&str, &str); 15] = [
         (
             FIRST_ANALYSIS,
             "wait for the IDE's analysis (dartq analyze waits for it unless a warm resident \
@@ -383,6 +383,10 @@ pub fn next_step(reason: &str) -> Option<&'static str> {
         (
             "is not a verified legacy server",
             "run the IDE on Dart 3.11, 3.12 or 3.13",
+        ),
+        (
+            "is not a verified line (a pre-release)",
+            "run the IDE on a Dart 3.11, 3.12 or 3.13 release",
         ),
         (
             "is not a verified SDK line",
@@ -867,6 +871,10 @@ mod tests {
         assert!(step("the IDE opened 2 workspace folders").starts_with("open one folder"));
         assert!(step("/w/lib/a.dart has unsaved edits in the IDE").starts_with("save"));
         assert!(step("the IDE runs Dart 3.12.2 at /sdk").contains("IDE's SDK"));
+        assert!(
+            step("Dart 3.14.0-1.0.dev is not a verified line (a pre-release)")
+                .contains("3.13 release")
+        );
         #[cfg(unix)]
         {
             let link = format!(

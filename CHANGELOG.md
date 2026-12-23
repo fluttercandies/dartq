@@ -164,6 +164,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rows of a part its library dropped, where `dart analyze` reports none.
   A 3.12 host whose hooks cannot all go in is no longer built: the run
   takes the analysis server's own plugins.
+- The SDK behind the `dart` on `PATH` is found through a link to it
+  (Homebrew's `bin/dart`, apt's `/usr/bin/dart`), where the engine faces'
+  discovery looked beside the link and found none, and through a version
+  manager's shim (asdf, mise), whose SDK the VM itself names. A
+  pre-release SDK's `--stats` line says the IDE route refuses it (it ran
+  per run without a word).
 
 ## [0.1.38] - 2026-12-22
 

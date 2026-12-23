@@ -1584,7 +1584,15 @@ pub(super) mod tests {
             return None;
         };
         let Some(sdk) = Sdk::of_dart(&dart) else {
-            eprintln!("skipped: no SDK behind {}", dart.display());
+            match Sdk::root_of_dart(&dart) {
+                Some(root) => eprintln!(
+                    "skipped: Dart {} is not a verified line (a pre-release)",
+                    std::fs::read_to_string(root.join("version"))
+                        .unwrap_or_default()
+                        .trim()
+                ),
+                None => eprintln!("skipped: no SDK behind {}", dart.display()),
+            }
             return None;
         };
         if !<Legacy as Wire>::VERIFIED.contains(&(sdk.version.0, sdk.version.1)) {
