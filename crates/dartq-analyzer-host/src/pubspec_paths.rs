@@ -33,8 +33,9 @@
 //! again reads as moved), or that it does not exist. Every observation
 //! asks each path again, following links (one that dangles reads as
 //! absent until its target appears), and lists an absent asset's parent
-//! again for its variant folders, so nothing about the folders on the way
-//! is kept: a write into an existing asset or asset folder, or a file
+//! again for the variant folders holding its name, so nothing about the
+//! folders on the way is kept (a folder appearing there empty moves
+//! nothing): a write into an existing asset or asset folder, or a file
 //! added beside an absent one, moves nothing. A path whose stat fails for
 //! another reason than its absence (a folder on the way that may not be
 //! searched, which a chmod makes so moving only its ctime) is kept with
@@ -233,10 +234,13 @@ impl Reads {
                         })
                         .map(|entry| entry.path().join(name))
                         .collect();
+                    // Only a folder holding something of that name can
+                    // turn the answer: an empty one (or one holding other
+                    // names) is the validator's miss, as no folder is.
                     variants.sort();
-                    seen.extend(variants.into_iter().map(|path| {
+                    seen.extend(variants.into_iter().filter_map(|path| {
                         let now = Seen::of(&path);
-                        (path, now)
+                        (now != Seen::Absent).then_some((path, now))
                     }));
                 }
             }
@@ -442,7 +446,12 @@ mod tests {
             assert_ne!(now, last, "{what}");
             last = now;
         }
-        // A variant appearing elsewhere for the missing asset moves too.
+        // A folder appearing beside the missing asset without its name
+        // moves nothing (the validator still finds none); a variant
+        // appearing for it moves.
+        std::fs::create_dir_all(root.join("img/3.0x")).expect("empty folder");
+        write(&root.join("img/4.0x/other.png"), "png");
+        assert_eq!(observe(&root), last, "folders without the name");
         write(&root.join("img/3.0x/b.png"), "png");
         assert_ne!(observe(&root), last, "a new variant");
     }
