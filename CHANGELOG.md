@@ -236,7 +236,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   than the old (a file with other hard links, another owner, extended
   attributes such as a Finder tag, or an access control list is rewritten
   in place instead, keeping them, and so is one in a folder that takes no
-  new file or one that may not be deleted); a file it creates must still
+  new file or one that may not be deleted); no temporary file is made in a
+  folder with an access control list (macOS) or a default one (Linux),
+  where a list denying the deletion of what the folder lets in kept the
+  temporary file behind: the file there is rewritten in place, or created
+  directly; a file it creates must still
   be absent, on a file system without hard links too (FAT, exFAT, many
   network shares, where `dartq init` failed), and a read-only file is
   refused; a name near the 255-character limit is written like any other.

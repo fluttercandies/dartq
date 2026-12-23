@@ -31,7 +31,11 @@ pub enum Replaced {
 /// mark), an access control list — and cannot happen where the folder
 /// takes no new file or the file may not be deleted; such a file is
 /// compared and rewritten in place through one descriptor instead, which
-/// a crash midway can leave half written. A creation links the synced
+/// a crash midway can leave half written. No sibling is made in a folder
+/// that may keep it (one with an access control list, which can deny
+/// removing what it took, or on Linux a default one, which a sibling
+/// would bring the file): the file there is rewritten in place, or
+/// created directly. A creation links the synced
 /// sibling into place, which fails when the name exists; where the file
 /// system has no hard links, it creates the name itself, exclusively.
 ///
@@ -71,7 +75,17 @@ pub fn replace_if_unchanged(
 }
 
 fn create(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
-    let (tmp, mut file) = sibling(real, None)?;
+    if !takes_siblings(real) {
+        return write_new(real, contents);
+    }
+    let (tmp, mut file) = match sibling(real, None) {
+        Ok(sibling) => sibling,
+        // On Windows, a sibling this process could not delete again.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return write_new(real, contents);
+        }
+        Err(error) => return Err(error),
+    };
     let result = (|| {
         file.write_all(contents)?;
         file.sync_all()?;
@@ -144,7 +158,10 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
     let current = {
         let target = fs::OpenOptions::new().read(true).write(true).open(real)?;
         let current = target.metadata()?;
-        if !single_link(&target, &current) || has_extended_metadata(&target, real) {
+        if !single_link(&target, &current)
+            || has_extended_metadata(&target, real)
+            || !takes_siblings(real)
+        {
             drop(target);
             return rewrite_in_place(real, expected, contents);
         }
@@ -233,8 +250,63 @@ fn sibling(real: &Path, current: Option<&fs::Metadata>) -> io::Result<(PathBuf, 
     }
     #[cfg(not(unix))]
     let _ = current;
+    // Asking for the right to delete it proves the sibling can be removed
+    // again: a folder that grants its creation but not its deletion
+    // refuses the creation instead.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        options.access_mode(GENERIC_READ | GENERIC_WRITE | DELETE);
+    }
     let file = options.open(&tmp)?;
     Ok((tmp, file))
+}
+
+/// Whether a sibling of `real` may be made in its folder: one that the
+/// folder lets this process remove again, and that comes out with no
+/// access control entries the file lacks. macOS: a folder with an access
+/// control list may deny removing what it lets in (`deny delete_child`)
+/// or hand new files entries of their own, so no folder with one takes a
+/// sibling. Linux: a default access control list would become the
+/// file's. Windows asks for the right to delete at the sibling's
+/// creation ([`sibling`]).
+#[cfg(target_os = "macos")]
+fn takes_siblings(real: &Path) -> bool {
+    real.parent().is_some_and(|folder| !has_acl(folder))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn takes_siblings(real: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Some(Ok(folder)) = real
+        .parent()
+        .map(|folder| std::ffi::CString::new(folder.as_os_str().as_bytes()))
+    else {
+        return false;
+    };
+    // Safety: both strings are NUL-terminated; a null buffer of length 0
+    // asks for the value's size only.
+    let len = unsafe {
+        libc::getxattr(
+            folder.as_ptr(),
+            c"system.posix_acl_default".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // No such attribute, or a file system without any: no default list.
+    len < 0
+        && io::Error::last_os_error()
+            .raw_os_error()
+            .is_some_and(|code| [libc::ENODATA, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+fn takes_siblings(_: &Path) -> bool {
+    true
 }
 
 /// Whether the file has no other hard links, which a rename would break
@@ -634,6 +706,41 @@ mod tests {
         assert_eq!(fs::read(&file).expect("read"), b"new");
         assert!(!has_acl(&file), "a file without a list reads as one");
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A folder whose access control list lets a file in but not out
+    /// (`deny delete_child`) gets no sibling it would keep: a rewrite goes
+    /// in place, a creation is made directly.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folder_denying_removal_keeps_no_sibling() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = scratch("nodelete");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        let inode = fs::metadata(&file).expect("stat").ino();
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("chmod")
+                .args(args)
+                .arg(&dir)
+                .status()
+                .expect("chmod");
+            assert!(status.success(), "chmod {args:?}");
+        };
+        chmod(&["+a", "everyone deny delete_child"]);
+        let written = replace_if_unchanged(&file, Some(b"old"), b"new");
+        let stale = replace_if_unchanged(&file, Some(b"old"), b"x");
+        let created = replace_if_unchanged(&dir.join("b.dart"), None, b"born");
+        let left = leftovers(&dir);
+        chmod(&["-N"]);
+        assert_eq!(written.expect("write"), Replaced::Written);
+        assert_eq!(stale.expect("write"), Replaced::Changed);
+        assert_eq!(created.expect("create"), Replaced::Written);
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert_eq!(fs::metadata(&file).expect("stat").ino(), inode);
+        assert_eq!(fs::read(dir.join("b.dart")).expect("read"), b"born");
+        assert!(left.is_empty(), "{left:?}");
         fs::remove_dir_all(&dir).ok();
     }
 
