@@ -146,11 +146,6 @@ pub fn find_workspace_root(from: &Path) -> Result<WorkspaceLayout, PubError> {
     }
 }
 
-/// The absolute lexical spelling the ladder walks from: an absolute
-/// input is normalized in place, a relative one anchored to the process
-/// working directory (#2593 — `Path::parent` cannot ascend past `"."`).
-/// Lexical only: the caller's symlink spelling survives, so the walk's
-/// answers keep the spelling they were asked with.
 /// The root [`find_workspace_root`] finds for `from`, without loading the
 /// members of a root that is the first pubspec met — `from`'s own, with
 /// no `resolution`: they can fail the walk but never move the root.
@@ -168,6 +163,11 @@ pub fn find_workspace_root_dir(from: &Path) -> Result<PathBuf, PubError> {
     find_workspace_root(from).map(|layout| layout.root)
 }
 
+/// The absolute lexical spelling the ladder walks from: an absolute
+/// input is normalized in place, a relative one anchored to the process
+/// working directory (#2593 — `Path::parent` cannot ascend past `"."`).
+/// Lexical only: the caller's symlink spelling survives, so the walk's
+/// answers keep the spelling they were asked with.
 pub(crate) fn walk_start(from: &Path) -> PathBuf {
     if from.is_absolute() {
         normalize(from)
