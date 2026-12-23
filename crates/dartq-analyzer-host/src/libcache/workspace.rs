@@ -574,7 +574,7 @@ impl Workspace {
         }
         let stamps = snapshot.stamps();
         let files: Vec<File> = stamps
-            .iter()
+            .par_iter()
             .zip(&memo.files)
             .map(|((path, ..), &(hash, dart))| File {
                 path: path.clone(),
@@ -1192,50 +1192,60 @@ fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Unc
     strings.sort();
     strings.dedup();
     let dir = path.parent().expect("a pubspec's directory");
-    let mut listings: FxHashMap<PathBuf, Vec<u8>> = FxHashMap::default();
-    let mut list = |dir: &Path| {
-        listings
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| listing(dir))
-            .clone()
-    };
-    for string in strings {
-        if string.is_empty() || string.len() > 4096 || string.contains(['\n', '\0']) {
-            continue;
+    // Every string's legs at once, hashed in string order; a directory
+    // two strings name is listed once, both legs the first listing.
+    let listings: parking_lot::Mutex<FxHashMap<PathBuf, std::sync::Arc<Vec<u8>>>> =
+        parking_lot::Mutex::default();
+    let list = |dir: &Path| {
+        if let Some(listed) = listings.lock().get(dir) {
+            return std::sync::Arc::clone(listed);
         }
-        let literal = match string.find('*') {
-            Some(star) => string[..star].rsplit_once('/').map_or("", |(head, _)| head),
-            None => string.as_str(),
-        };
-        let target = lexical(&dir.join(literal));
-        crate::put(out, string.as_bytes());
-        let kind = std::fs::metadata(&target);
-        match kind {
-            Ok(meta) if meta.is_dir() => crate::put(out, &list(&target)),
-            Ok(_) => crate::put(out, b"f"),
-            Err(_) => {
-                crate::put(out, b"n");
-                // Only an asset is looked up among its directory's
-                // resolution variants.
-                if !assets.contains(&string) {
-                    continue;
-                }
-                let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
-                    continue;
-                };
-                if !parent.is_dir() {
-                    continue;
-                }
-                let names = list(parent);
-                crate::put(out, &names);
-                for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
-                    if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                        let variant = entry.path().join(name);
-                        crate::put(out, &[u8::from(variant.exists())]);
+        let listed = std::sync::Arc::new(listing(dir));
+        std::sync::Arc::clone(listings.lock().entry(dir.to_path_buf()).or_insert(listed))
+    };
+    let legs: Vec<Vec<u8>> = strings
+        .par_iter()
+        .map(|string| {
+            let mut out = Vec::new();
+            if string.is_empty() || string.len() > 4096 || string.contains(['\n', '\0']) {
+                return out;
+            }
+            let literal = match string.find('*') {
+                Some(star) => string[..star].rsplit_once('/').map_or("", |(head, _)| head),
+                None => string.as_str(),
+            };
+            let target = lexical(&dir.join(literal));
+            crate::put(&mut out, string.as_bytes());
+            match std::fs::metadata(&target) {
+                Ok(meta) if meta.is_dir() => crate::put(&mut out, &list(&target)),
+                Ok(_) => crate::put(&mut out, b"f"),
+                Err(_) => {
+                    crate::put(&mut out, b"n");
+                    // Only an asset is looked up among its directory's
+                    // resolution variants.
+                    if !assets.contains(string) {
+                        return out;
+                    }
+                    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+                        return out;
+                    };
+                    if !parent.is_dir() {
+                        return out;
+                    }
+                    crate::put(&mut out, &list(parent));
+                    for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
+                        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                            let variant = entry.path().join(name);
+                            crate::put(&mut out, &[u8::from(variant.exists())]);
+                        }
                     }
                 }
             }
-        }
+            out
+        })
+        .collect();
+    for leg in legs {
+        out.extend_from_slice(&leg);
     }
     Ok(())
 }

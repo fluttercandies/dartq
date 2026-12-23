@@ -115,8 +115,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A daemon-less answer from the library cache gathers what each
   `pubspec.yaml` and `analysis_options.yaml` names on disk (the
   environment the cached rows hold under) for all of them at once
-  instead of one after another: 10 ms instead of 21 ms over 100
-  packages. The digests over every recorded and pinned file's identity
+  instead of one after another, and within a pubspec each string it
+  names: 6 ms instead of 21 ms over 100 packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
 - An answered-turn record pins the digest of the stamp set it was
