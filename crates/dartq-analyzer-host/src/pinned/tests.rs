@@ -317,17 +317,16 @@ fn saved_listings_match_a_fresh_walk_in_a_later_process() {
 fn a_foreign_listings_file_is_a_miss() {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("listings.pinned");
+    let listing = super::Listing {
+        stamp: [0; 5],
+        entries: Vec::new(),
+    };
     let saved = |format: u32, binary: String| {
-        let saved = super::Saved {
+        let saved = super::Saving {
             format,
             binary,
-            dirs: vec![(
-                dir.path().as_os_str().to_owned(),
-                super::Listing {
-                    stamp: [0; 5],
-                    entries: Vec::new(),
-                },
-            )],
+            roots: vec![dir.path().as_os_str()],
+            dirs: vec![(dir.path().as_os_str(), &listing)],
         };
         let bytes = bincode_next::serde::encode_to_vec(&saved, bincode_next::config::standard())
             .expect("encode");
@@ -347,4 +346,56 @@ fn a_foreign_listings_file_is_a_miss() {
     );
     std::fs::write(&file, b"\x01\x02").expect("write");
     assert!(super::Listings::load(&file).map.is_empty(), "torn bytes");
+}
+
+/// The walk beside a restore takes the folders the last restore walked;
+/// a tree whose package configs name others since takes those instead —
+/// either way what a fresh walk finds.
+#[test]
+fn the_early_take_holds_only_for_the_folders_it_walked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(dir.path()).expect("canonical");
+    let (app, cache, sdk) = tree(&base);
+    let file = base.join("listings.pinned");
+    let found = |app: &Path| {
+        let snapshot = Snapshot::take(&[app.to_path_buf()], None, &sdk);
+        dirs(&snapshot, None, &sdk, &sdk)
+    };
+    let restore = |dirs: &[PathBuf]| {
+        let ((), early) = super::Early::beside(&file, || ());
+        early.finish(dirs, &file)
+    };
+    let first = found(&app);
+    let pinned = restore(&first);
+    assert_eq!(
+        digest(&pinned),
+        digest(&Pinned::take(&first)),
+        "no listings yet"
+    );
+    assert_eq!(super::Listings::load(&file).dirs(), first.as_slice());
+    write(&cache.join("lib/more.dart"), "int m = 1;\n");
+    let pinned = restore(&first);
+    assert_eq!(
+        digest(&pinned),
+        digest(&Pinned::take(&first)),
+        "the early take"
+    );
+
+    let other = base.join(".pub-cache/hosted/bar-2.0.0");
+    write(&other.join("lib/bar.dart"), "int b = 1;\n");
+    write(
+        &app.join(".dart_tool/package_config.json"),
+        &format!(
+            r#"{{"configVersion":2,"packages":[{{"name":"app","rootUri":"../"}},{{"name":"bar","rootUri":"file://{}","packageUri":"lib/"}}]}}"#,
+            other.display()
+        ),
+    );
+    let second = found(&app);
+    assert_eq!(second, vec![other.join("lib"), sdk.join("lib")]);
+    let pinned = restore(&second);
+    let files: Vec<&Path> = pinned.entries().map(|(path, _)| path).collect();
+    assert!(files.contains(&other.join("lib/bar.dart").as_path()));
+    assert!(!files.contains(&cache.join("lib/foo.dart").as_path()));
+    assert_eq!(digest(&pinned), digest(&Pinned::take(&second)), "a retake");
+    assert_eq!(super::Listings::load(&file).dirs(), second.as_slice());
 }

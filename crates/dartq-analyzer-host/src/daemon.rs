@@ -2706,25 +2706,31 @@ pub(crate) fn restore(
     history: bool,
 ) -> (crate::archive::Restored, Pinned, Duration) {
     let restoring = Instant::now();
-    let tree = crate::archive::restore(
-        &crate::archive::path(roots, spec.packages.as_deref()),
-        roots,
-        spec.packages.as_deref(),
-        &spec.sdk_home(),
-        history,
-    );
-    let pinned = if history {
-        // The listings the last restore of this tree kept: only the
-        // pinned folders whose stamp moved since are listed again.
-        let path = crate::pinned::listings_path(roots, spec.packages.as_deref());
-        let mut listings = crate::pinned::Listings::load(&path);
-        let pinned = Pinned::take_reusing(&pinned_dirs(spec, &tree.snapshot), &mut listings);
-        listings.save(&path);
-        pinned.reading(&crate::pubspec_paths::Reads::of(&tree.snapshot))
-    } else {
-        pinned_of(spec, &tree.snapshot)
+    let restore = || {
+        crate::archive::restore(
+            &crate::archive::path(roots, spec.packages.as_deref()),
+            roots,
+            spec.packages.as_deref(),
+            &spec.sdk_home(),
+            history,
+        )
     };
-    (tree, pinned, restoring.elapsed())
+    if !history {
+        let tree = restore();
+        let pinned = pinned_of(spec, &tree.snapshot);
+        return (tree, pinned, restoring.elapsed());
+    }
+    // The listings the last restore of this tree kept: only the pinned
+    // folders whose stamp moved since are listed again. The folders that
+    // restore walked are walked again while the tree restores; a tree
+    // whose package configs name others walks those after it.
+    let path = crate::pinned::listings_path(roots, spec.packages.as_deref());
+    let (tree, early) = crate::pinned::Early::beside(&path, restore);
+    let (pinned, reads) = rayon::join(
+        || early.finish(&pinned_dirs(spec, &tree.snapshot), &path),
+        || crate::pubspec_paths::Reads::of(&tree.snapshot),
+    );
+    (tree, pinned.reading(&reads), restoring.elapsed())
 }
 
 /// The pinned inputs ([`crate::pinned`]) of the tree `snapshot` holds,
@@ -2891,25 +2897,32 @@ pub(crate) fn answer_cold(
         version: parsed,
     };
     let (tree, pinned, walked) = restore(spec, &spec.roots, libraries);
-    if let Some(mark) = &tree.mark {
-        crate::archive::save(
-            &crate::archive::path(&spec.roots, spec.packages.as_deref()),
+    // The archive is written while the mode is decided.
+    let mode = std::thread::scope(|scope| {
+        if let Some(mark) = &tree.mark {
+            scope.spawn(|| {
+                crate::archive::save(
+                    &crate::archive::path(&spec.roots, spec.packages.as_deref()),
+                    &spec.roots,
+                    spec.packages.as_deref(),
+                    &spec.sdk_home(),
+                    &tree.snapshot,
+                    &tree.plan,
+                    mark,
+                );
+            });
+        }
+        // The nested options files off the restored tree, not a second
+        // walk: a divergence could only name a mode no daemon served — a
+        // miss.
+        let nested =
+            crate::sidecar::admit::nested_in(&tree.snapshot, &spec.roots, &tree.plan.links);
+        crate::sidecar::Sidecar::new(crate::sidecar::allowed(spec)).predicted_tag_with(
             &spec.roots,
-            spec.packages.as_deref(),
-            &spec.sdk_home(),
-            &tree.snapshot,
-            &tree.plan,
-            mark,
-        );
-    }
-    // The nested options files off the restored tree, not a second walk:
-    // a divergence could only name a mode no daemon served — a miss.
-    let nested = crate::sidecar::admit::nested_in(&tree.snapshot, &spec.roots, &tree.plan.links);
-    let mode = crate::sidecar::Sidecar::new(crate::sidecar::allowed(spec)).predicted_tag_with(
-        &spec.roots,
-        &sdk,
-        nested,
-    )?;
+            &sdk,
+            nested,
+        )
+    })?;
     let dir = spec.dir();
     std::fs::create_dir_all(&dir).ok()?;
     let files = Files::of(&dir);

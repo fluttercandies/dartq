@@ -107,7 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose mtime, ctime, device or inode moved is listed again — and only
   for folders on a local file system. A file of another format or
   another dartq binary lists everything again. Over 12k pinned files in
-  2.4k folders the pinned re-stat takes 15 ms instead of 50 ms.
+  2.4k folders the pinned re-stat takes 15 ms instead of 50 ms. It runs
+  while the event history replays, over the folders the last answer
+  walked (a tree whose package configs name others walks those after
+  it), and the freshness archive is written while the plugin mode is
+  decided.
 - Finding the pinned folders no longer compares each package folder with
   every other: with hundreds of packages that took 13 ms of every
   daemon-less answer and of every live check. Checking that a restored

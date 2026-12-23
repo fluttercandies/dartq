@@ -21,7 +21,7 @@
 //! could ever match: every fold and every stamp set differs from the
 //! last.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,9 +98,12 @@ fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
 /// in this process, or in a later one through [`Listings::load`].
 #[derive(Debug, Default)]
 pub(crate) struct Listings {
+    /// The pinned directories the last take walked.
+    dirs: Vec<PathBuf>,
     map: FxHashMap<PathBuf, Arc<Listing>>,
-    /// Whether the last take kept a listing the one before did not have,
-    /// or dropped one: what [`Listings::save`] would write moved.
+    /// Whether the last take walked other directories than the one
+    /// before, or kept a listing it did not have, or dropped one: what
+    /// [`Listings::save`] would write moved.
     moved: bool,
 }
 
@@ -135,11 +138,21 @@ fn settled(stamp: [u64; 5], now: u64) -> bool {
 const FORMAT: u32 = 1;
 
 /// The listings file: what one dartq binary listed.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Saved {
     format: u32,
     binary: String,
+    roots: Vec<OsString>,
     dirs: Vec<(OsString, Listing)>,
+}
+
+/// [`Saved`] as it is written, borrowed.
+#[derive(Serialize)]
+struct Saving<'a> {
+    format: u32,
+    binary: String,
+    roots: Vec<&'a OsStr>,
+    dirs: Vec<(&'a OsStr, &'a Listing)>,
 }
 
 impl Listings {
@@ -161,6 +174,7 @@ impl Listings {
             return Self::default();
         }
         Self {
+            dirs: saved.roots.into_iter().map(PathBuf::from).collect(),
             map: saved
                 .dirs
                 .into_iter()
@@ -170,41 +184,42 @@ impl Listings {
         }
     }
 
-    /// Writes these listings to `path` for a later process when the last
-    /// take moved them. Only listings of directories on a local file
-    /// system are written: a remote one's stat can be served from a
-    /// client cache while its entries change.
+    /// The pinned directories the last take walked.
+    pub(crate) fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
+    }
+
+    /// Writes these listings and the directories the last take walked to
+    /// `path` for a later process, when the take moved them. Only
+    /// listings of directories on a local file system are written: a
+    /// remote one's stat can be served from a client cache while its
+    /// entries change.
     pub(crate) fn save(&self, path: &Path) {
         if !self.moved {
             return;
         }
         let mut local: FxHashMap<u64, bool> = FxHashMap::default();
-        let mut dirs: Vec<(OsString, Listing)> = Vec::with_capacity(self.map.len());
-        for (dir, listing) in &self.map {
-            let dev = listing.stamp[3];
-            if *local
-                .entry(dev)
-                .or_insert_with(|| crate::archive::local(dir))
-            {
-                dirs.push((
-                    dir.clone().into_os_string(),
-                    Listing {
-                        stamp: listing.stamp,
-                        entries: listing.entries.clone(),
-                    },
-                ));
-            }
-        }
-        if dirs.is_empty() {
+        let dirs: Vec<(&OsStr, &Listing)> = self
+            .map
+            .iter()
+            .filter(|(dir, listing)| {
+                *local
+                    .entry(listing.stamp[3])
+                    .or_insert_with(|| crate::archive::local(dir))
+            })
+            .map(|(dir, listing)| (dir.as_os_str(), listing.as_ref()))
+            .collect();
+        if dirs.is_empty() && self.dirs.is_empty() {
             let _ = std::fs::remove_file(path);
             return;
         }
-        let saved = Saved {
+        let saving = Saving {
             format: FORMAT,
             binary: crate::binary_identity(),
+            roots: self.dirs.iter().map(|dir| dir.as_os_str()).collect(),
             dirs,
         };
-        match bincode_next::serde::encode_to_vec(&saved, bincode_next::config::standard()) {
+        match bincode_next::serde::encode_to_vec(&saving, bincode_next::config::standard()) {
             Ok(bytes) => {
                 let _ = crate::libcache::write(path, &bytes);
             }
@@ -219,6 +234,42 @@ impl Listings {
 /// `packages`) are kept: beside its freshness archive.
 pub(crate) fn listings_path(roots: &[PathBuf], packages: Option<&Path>) -> PathBuf {
     crate::archive::path(roots, packages).with_extension("pinned")
+}
+
+/// A take of the directories the listings saved at a path last walked,
+/// made before the tree that names the directories is known.
+pub(crate) struct Early {
+    listings: Listings,
+    pinned: Pinned,
+}
+
+impl Early {
+    /// Runs `during` (the restore of the tree) while the directories the
+    /// listings saved at `path` walked are walked again.
+    pub(crate) fn beside<T>(path: &Path, during: impl FnOnce() -> T) -> (T, Self) {
+        std::thread::scope(|scope| {
+            let early = scope.spawn(|| {
+                let mut listings = Listings::load(path);
+                let dirs = listings.dirs.clone();
+                let pinned = Pinned::take_reusing(&dirs, &mut listings);
+                Self { listings, pinned }
+            });
+            (during(), early.join().expect("the pinned walk"))
+        })
+    }
+
+    /// The pinned inputs of `dirs` (as [`dirs`] lists them for the tree):
+    /// the early take when it walked them, else a take of them now; the
+    /// listings are saved at `path` for the next restore.
+    pub(crate) fn finish(mut self, dirs: &[PathBuf], path: &Path) -> Pinned {
+        let pinned = if self.listings.dirs == dirs {
+            self.pinned
+        } else {
+            Pinned::take_reusing(dirs, &mut self.listings)
+        };
+        self.listings.save(path);
+        pinned
+    }
 }
 
 impl Pinned {
@@ -249,7 +300,9 @@ impl Pinned {
         };
         let read = read.into_inner();
         // Every kept listing not read again is one of the last take's.
-        listings.moved = fresh.into_inner() || read.len() != listings.map.len();
+        listings.moved =
+            listings.dirs != dirs || fresh.into_inner() || read.len() != listings.map.len();
+        listings.dirs = dirs.to_vec();
         listings.map = read;
         pinned
     }
