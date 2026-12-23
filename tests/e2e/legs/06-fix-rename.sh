@@ -85,16 +85,17 @@ int main() => 2;
   # The concurrent write must land between the engine pass's read of
   # main.dart and the apply. The fixture engineers that window open:
   # `analysis_options.yaml` excludes lib/src from the engine pass (the
-  # pre-window — spawn, assembly, a two-file engine pass — measures
-  # ~10 ms) while its `linter.rules` entry keeps the collect loop's
-  # enable set non-none, so every filler file under lib/src is
-  # stat+read+parsed by the loop (~0.25 s of window). The write at +50 ms
-  # lands well inside both margins. `cannot-ignore` keeps unused_import's
-  # ignore-comment offers out of the set, so the doc's single row is the
-  # mechanical import removal and the byte-exact verdicts below hold. A
-  # missed window (scheduling spike) answers no row (the write came
-  # first: the import is used) or `applied` (the run finished first),
-  # never a false `stale` — up to 4 attempts absorb only jitter.
+  # pre-window — spawn, SDK discovery, assembly, a two-file engine pass —
+  # measures 10 to 100 ms by machine and SDK layout) while its
+  # `linter.rules` entry keeps the collect loop's enable set non-none, so
+  # every filler file under lib/src is stat+read+parsed by the loop
+  # (~0.25 s or more of window). Each attempt writes later than the last
+  # (+50 ms up to +400 ms), so the write lands inside the window on any
+  # of them. `cannot-ignore` keeps unused_import's ignore-comment offers
+  # out of the set, so the doc's single row is the mechanical import
+  # removal and the byte-exact verdicts below hold. A missed window
+  # answers no row (the write came first: the import is used) or
+  # `applied` (the run finished first), never a false `stale`.
   leg_begin fix-stale "a file changed under the fix run is refused as stale, not clobbered"
   make_pkg "$base/st" "st"
   wf "$base/st/analysis_options.yaml" 'analyzer:
@@ -113,8 +114,8 @@ linter:
 int main() => 2;
 "
   gen_files "$base/st" 2500 stalefill 60
-  local attempt=0 stale_rc=0 doc=""
-  while [ "$attempt" -lt 4 ]; do
+  local attempt=0 stale_rc=0 doc="" delay
+  for delay in 0.05 0.1 0.15 0.2 0.3 0.4; do
     attempt=$((attempt + 1))
     wf "$base/st/lib/main.dart" "import 'helper.dart';
 
@@ -123,7 +124,7 @@ int main() => 2;
     "$DARTQ" fix "$base/st/lib" \
       >"$EVIDENCE/fix-stale-$attempt.out" 2>"$EVIDENCE/fix-stale-$attempt.err" &
     local fix_pid=$!
-    sleep 0.05
+    sleep "$delay"
     # The concurrent edit mid-collect: the import becomes used.
     wf "$base/st/lib/main.dart" "import 'helper.dart';
 
@@ -142,7 +143,7 @@ int main() => helper();
     ok "the lon document records the stale outcome"
   else
     bad "the lon document records the stale outcome" \
-      "attempts=4 out=$(head -c 300 "$EVIDENCE/fix-stale-4.out") err=$(head -c 200 "$EVIDENCE/fix-stale-4.err")"
+      "attempts=$attempt out=$(head -c 300 "$EVIDENCE/fix-stale-$attempt.out") err=$(head -c 200 "$EVIDENCE/fix-stale-$attempt.err")"
   fi
   assert_contains "$doc" "summary:{applied:0 stale:1}" \
     "the run applied nothing: the drifted row was refused whole"
