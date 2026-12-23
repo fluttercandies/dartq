@@ -135,10 +135,11 @@ legs_17_run() {
     return
   fi
   cp -Rp "$REPO_ROOT/tests/testface/flutter_pkg" "$fpkg"
-  # The flutter tool prints its update banner on the first run of a day
-  # (stdout, then stamped): this run takes it, so the byte-for-byte
-  # comparisons below never see it.
-  "$flutter" --version >/dev/null 2>&1
+  # The first `flutter test` of a package resolves it (its pub get prints
+  # to stdout), and the flutter tool prints its update banner on the first
+  # run of a day: this run takes both, so the byte-for-byte comparisons
+  # below never see them.
+  ( cd "$fpkg" && "$flutter" pub get ) >/dev/null 2>&1
   for suite in widget_test fail_widget_test; do
     oracle_run "faces-flutter-oracle-$suite" "$fpkg" "$flutter" test -r failures-only "test/$suite.dart"
     local want_rc=$DQ_RC
