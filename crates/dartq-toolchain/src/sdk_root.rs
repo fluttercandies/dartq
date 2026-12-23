@@ -6,32 +6,28 @@
 //! `/usr/lib/dart`, both reached through links from a `bin` folder on
 //! `PATH` — or Flutter's wrapper script `<flutter>/bin/dart`, whose SDK
 //! sits at `<flutter>/bin/cache/dart-sdk` (a Flutter checkout, fvm, the
-//! Flutter snap's checkout). A version manager's shim (asdf's script in a
-//! `shims` folder, mise's link to its own binary there) is in neither:
-//! which SDK it runs depends on the directory it runs in, so the only
-//! exact answer is the VM's own, `Platform.resolvedExecutable` of a
-//! one-line script run through the shim. It is asked only of a shim — a
-//! VM start costs a few hundred milliseconds, and any other binary in no
-//! layout is no SDK dartq can name.
+//! Flutter snap's checkout). A version manager's shim (mise's link to its
+//! own binary, asdf's script in a `shims` folder) is in neither: which SDK
+//! it runs depends on the directory it runs in, so the manager is asked —
+//! `mise which dart`, `asdf which dart` — the question that names the
+//! executable without running it, installing anything, or writing a file.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long the shim's VM may take to answer.
+/// How long the version manager may take to name the executable.
 const ASK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The SDK root behind `dart`: the first layout root `qualifies` accepts
-/// — the real binary's, else, for a binary in no layout, the one behind
-/// the executable the VM reports running. `None` when nothing qualifies.
+/// — the real binary's, else, for a version manager's shim, the one
+/// behind the executable the manager names. `None` when nothing
+/// qualifies.
 #[must_use]
 pub fn sdk_root_behind(dart: &Path, qualifies: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let real = std::fs::canonicalize(dart).unwrap_or_else(|_| dart.to_path_buf());
     layout_root(&real, &qualifies).or_else(|| {
-        if !is_shim(dart, &real) {
-            return None;
-        }
-        let resolved = resolved_executable(dart)?;
+        let resolved = which(&manager(dart, &real)?, dart)?;
         let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
         (resolved != real)
             .then(|| layout_root(&resolved, &qualifies))
@@ -51,32 +47,39 @@ fn layout_root(dart: &Path, qualifies: &impl Fn(&Path) -> bool) -> Option<PathBu
     .find(|root| qualifies(root))
 }
 
-/// Whether `dart` is a version manager's shim: it sits in a `shims`
-/// folder (asdf, mise) or resolves to the manager's own binary.
-fn is_shim(dart: &Path, real: &Path) -> bool {
-    let named = |path: &Path, names: &[&str]| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| names.contains(&name))
-    };
-    dart.parent().is_some_and(|dir| named(dir, &["shims"])) || named(real, &["mise", "rtx", "asdf"])
+/// The version manager whose shim `dart` is: mise's shim is a link to
+/// mise itself (`rtx` its former name); asdf's is a script in a `shims`
+/// folder that execs asdf (`exec <asdf> exec "dart" "$@"`).
+fn manager(dart: &Path, real: &Path) -> Option<PathBuf> {
+    let name = real.file_stem().and_then(|name| name.to_str());
+    if matches!(name, Some("mise" | "rtx")) {
+        return Some(real.to_path_buf());
+    }
+    if dart.parent()?.file_name()? != "shims" {
+        return None;
+    }
+    let script = std::fs::read_to_string(real).ok()?;
+    script.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next() == Some("exec")).then_some(())?;
+        let program = words.next()?;
+        (words.next() == Some("exec") && Path::new(program).file_name()? == "asdf")
+            .then(|| PathBuf::from(program))
+    })
 }
 
-/// The executable the VM `dart` starts reports running, or `None` when it
-/// does not run a script within [`ASK_TIMEOUT`].
-fn resolved_executable(dart: &Path) -> Option<PathBuf> {
-    let script = std::env::temp_dir().join(format!(
-        "dartq-resolved-executable-{}.dart",
-        std::process::id()
-    ));
-    std::fs::write(
-        &script,
-        "import 'dart:io';\nvoid main() => stdout.write(Platform.resolvedExecutable);\n",
-    )
-    .ok()?;
-    let answer = run(Command::new(dart).arg(&script));
-    let _ = std::fs::remove_file(&script);
-    let text = String::from_utf8(answer?).ok()?;
+/// The executable `manager` names for the shim `dart` in this directory,
+/// or `None` when it names none within [`ASK_TIMEOUT`].
+fn which(manager: &Path, dart: &Path) -> Option<PathBuf> {
+    let tool = dart.file_stem()?;
+    let answer = run(Command::new(manager)
+        .arg("which")
+        .arg(tool)
+        // Belt and braces: `which` installs nothing, whatever mise's
+        // settings say.
+        .env("MISE_AUTO_INSTALL", "0")
+        .env("MISE_NOT_FOUND_AUTO_INSTALL", "0"))?;
+    let text = String::from_utf8(answer).ok()?;
     let path = PathBuf::from(text.trim());
     path.is_absolute().then_some(path)
 }
@@ -173,35 +176,66 @@ mod tests {
         );
     }
 
-    /// A shim in no layout: the VM's answer names the SDK.
+    #[cfg(unix)]
+    fn script(scratch: &Scratch, relative: &str, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = scratch.file(relative, text);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// A shim in no layout: the manager's `which` names the SDK — mise
+    /// through the link its shim is, asdf through the script's `exec`.
     #[cfg(unix)]
     #[test]
-    fn a_shim_resolves_through_the_vm() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn a_shim_resolves_through_its_manager() {
         let scratch = Scratch::new("shim");
         let real = scratch.file("installs/dart/3.13.7/bin/dart", "");
         scratch.file("installs/dart/3.13.7/version", "3.13.7");
-        let shim = scratch.file(
-            "shims/dart",
-            &format!("#!/bin/sh\nprintf '%s' '{}'\n", real.display()),
+        let answer = format!(
+            "#!/bin/sh\n[ \"$1 $2\" = 'which dart' ] && printf '%s\\n' '{}'\n",
+            real.display()
         );
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mise = script(&scratch, "mise/bin/mise", &answer);
+        let shim = scratch.0.join("mise/shims/dart");
+        std::fs::create_dir_all(shim.parent().expect("shims")).expect("dir");
+        std::os::unix::fs::symlink(&mise, &shim).expect("link");
         assert_eq!(
             sdk_root_behind(&shim, sdk),
             Some(scratch.0.join("installs/dart/3.13.7"))
         );
-        // A shim that answers nothing (or fails) is no SDK, and a binary
-        // in no layout that is no shim is never run.
-        let broken = scratch.file("broken/shims/dart", "#!/bin/sh\nexit 3\n");
-        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        assert_eq!(sdk_root_behind(&broken, sdk), None);
-        let marker = scratch.0.join("ran");
-        let stub = scratch.file(
-            "tools/dart",
-            &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        let asdf = script(&scratch, "asdf/bin/asdf", &answer);
+        let shim = script(
+            &scratch,
+            "asdf/shims/dart",
+            &format!(
+                "#!/usr/bin/env bash\n# asdf-plugin: dart 3.13.7\nexec {} exec \"dart\" \"$@\"\n",
+                asdf.display()
+            ),
         );
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(
+            sdk_root_behind(&shim, sdk),
+            Some(scratch.0.join("installs/dart/3.13.7"))
+        );
+        // A manager that names nothing (or fails) is no SDK.
+        let failing = script(&scratch, "broken/bin/asdf", "#!/bin/sh\nexit 3\n");
+        let broken = script(
+            &scratch,
+            "broken/shims/dart",
+            &format!(
+                "#!/bin/sh\nexec {} exec \"dart\" \"$@\"\n",
+                failing.display()
+            ),
+        );
+        assert_eq!(sdk_root_behind(&broken, sdk), None);
+        // Neither a binary in no layout nor a `shims` script of another
+        // kind is ever run.
+        let marker = scratch.0.join("ran");
+        let touch = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+        let stub = script(&scratch, "tools/dart", &touch);
         assert_eq!(sdk_root_behind(&stub, sdk), None);
-        assert!(!marker.exists(), "a binary that is no shim is not run");
+        let other = script(&scratch, "other/shims/dart", &touch);
+        assert_eq!(sdk_root_behind(&other, sdk), None);
+        assert!(!marker.exists(), "nothing but a manager's which is run");
     }
 }

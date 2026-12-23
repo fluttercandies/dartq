@@ -248,9 +248,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The SDK behind the `dart` on `PATH` is found through a link to it
   (Homebrew's `bin/dart`, apt's `/usr/bin/dart`), where the engine faces'
   discovery looked beside the link and found none, and through a version
-  manager's shim (asdf, mise), whose SDK the VM itself names. A
-  pre-release SDK's `--stats` line says the IDE route refuses it (it ran
-  per run without a word).
+  manager's shim (mise, asdf), whose SDK the manager names (`mise which
+  dart`, `asdf which dart`): nothing is run through the shim, installed or
+  written. A pre-release SDK's `--stats` line says the IDE route refuses
+  it (it ran per run without a word).
 - On Dart 3.14 and later the json face prints every context message's
   offsets as 0, as `dart analyze` does there: its dartdev reads the
   diagnostics over LSP and looks the offsets up in a file named by a
