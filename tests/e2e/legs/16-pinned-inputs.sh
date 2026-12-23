@@ -188,6 +188,25 @@ legs_16_run() {
   pinned_check record-sdk "a record after the SDK's edit"
   pinned_served record-sdk "a record after the SDK's edit" -
 
+  # A library-cache hit records its answer: a tree the library cache
+  # covers but no record holds answers from a record from the next run.
+  export DARTQ_LIBRARY_CACHE=1 DARTQ_ANSWER_RECORD=0
+  pinned_check both-seed "the library cache's run over the edited SDK"
+  pinned_check both-covered "the library cache over the edited SDK"
+  pinned_served both-covered "the library cache over the edited SDK" 'library cache hit'
+  export DARTQ_ANSWER_RECORD=1
+  rm -f "$XDG_CACHE_HOME"/dartq/analyzer/caches/*/answers/*.answer
+  pinned_check both-library "a covered tree with no record"
+  pinned_served both-library "a covered tree with no record" 'library cache hit'
+  if history_has 'answer record saved'; then
+    ok "a covered tree with no record: the library-cache hit is recorded"
+  else
+    bad "a covered tree with no record: the library-cache hit is recorded" \
+      "$(history_events | tail -3)"
+  fi
+  pinned_check both-record "the covered tree again"
+  pinned_served both-record "the covered tree again" 'answer record hit'
+
   # An edit undone while the server analyzes: the capture is taken
   # (the probe's miss is logged) before the server starts, the edit and
   # its undo land before it settles.

@@ -2777,7 +2777,7 @@ impl Probe<'_> {
     /// Probes `tree` and its pinned inputs (restored in `walked`) for
     /// the ask.
     pub(crate) fn run(
-        self,
+        mut self,
         tree: crate::archive::Restored,
         pinned: &Pinned,
         walked: Duration,
@@ -2793,6 +2793,7 @@ impl Probe<'_> {
             counts: None,
             report_ms: 0,
         };
+        let mut record = None;
         if self.records {
             let stamps =
                 stamps_digest(probed.tree.snapshot.stamp_legs().chain(pinned.stamp_legs()));
@@ -2813,11 +2814,27 @@ impl Probe<'_> {
                         miss.as_str()
                     ));
                     probed.record_capture = Some(stamps);
+                    record = Some(path);
                 }
             }
         }
         if self.libraries {
             self.library_probe(&mut probed, pinned, aims, face, walked);
+        }
+        // A library-cache hit is a served answer under the probe's own
+        // stamps and mode: it is recorded like a server's render, or a
+        // tree the library cache covers never gets a record and every
+        // ask pays the library probe again.
+        if let (Some(wire), Some(path)) = (&probed.wire, record)
+            && let Some(stamps) = probed.record_capture.take()
+        {
+            let (head, body) = wire.pieces();
+            if write_record(&path, &stamps, head, body).is_ok() {
+                self.event(&format!(
+                    "dartq analyze: answer record saved ({} bytes)",
+                    wire.len()
+                ));
+            }
         }
         probed
     }
@@ -2827,7 +2844,7 @@ impl Probe<'_> {
     /// server's own render. A miss keeps the loaded tree as the capture
     /// the served render's entries are written under.
     fn library_probe(
-        self,
+        &mut self,
         probed: &mut Probed,
         pinned: &Pinned,
         aims: &[crate::Aim],

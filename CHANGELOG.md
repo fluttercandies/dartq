@@ -101,9 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each check now makes. The daemon-less restore re-stats the recorded
   files while it waits for the event history instead of after it.
 - A daemon-less `dartq analyze` over a 23k-file workspace with 12k pinned
-  files answers from the library cache in 76 ms instead of 0.1.38's
-  167 ms, and from an answered-turn record in 48 ms instead of 101 ms
-  (medians over alternating runs); a resident daemon's ask over an
+  files answers from the library cache in 80 ms instead of 0.1.38's
+  171 ms, and from an answered-turn record in 51 ms instead of 105 ms
+  (medians of 20 alternating runs each); a resident daemon's ask over an
   unchanged tree takes 55 ms instead of 78 ms. The items below are where
   the time went.
 - A daemon-less answer lists only the pinned folders whose stamp moved
@@ -157,6 +157,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A daemon-less answer from the library cache writes the answered-turn
+  record, as an answer from the analysis server does: a tree the library
+  cache already covered (one analyzed by an earlier dartq binary, or a
+  state the tree returned to) was never recorded, so every run paid the
+  library-cache probe again where the record answers in about half the
+  time.
 - The paths pubspec validation checks for existence — `flutter.assets`
   entries (with their resolution-variant folders), `path` dependencies and
   their `pubspec.yaml`, `screenshots`, `workspace` members — are analyzer
