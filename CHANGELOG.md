@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packages. The digests over every recorded and pinned file's identity
   hash one buffer each instead of seven small updates per file (5 ms
   less over 41k files).
+- A library-cache probe derives the entry keys of every library and
+  checks the entries it takes all at once, comparing content hashes
+  without allocating: 12 ms instead of 20 ms over 23k libraries. The
+  miss it reports is the first one a check in library order meets.
 - Deciding the plugin mode of an answer checks the nested
   `analysis_options.yaml` files and hashes the plugin packages' files all
   at once (7 ms instead of 12 ms with a dozen nested options files); the

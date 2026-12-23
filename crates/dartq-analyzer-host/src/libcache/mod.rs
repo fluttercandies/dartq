@@ -165,6 +165,8 @@ pub(crate) enum Probe {
 /// Looks every library of `workspace` up in the cache at `root`, plus
 /// the non-Dart entry.
 pub(crate) fn probe(root: &Path, workspace: &Workspace, mode: &[u8]) -> Probe {
+    use rayon::prelude::*;
+
     let Some(mut pack) = Pack::read(root, workspace) else {
         return Probe::Miss("no pack".into());
     };
@@ -173,26 +175,50 @@ pub(crate) fn probe(root: &Path, workspace: &Workspace, mode: &[u8]) -> Probe {
         .iter()
         .map(|file| (file.rel.as_str(), file))
         .collect();
-    let mut take = |key: String| -> Result<Entry, String> {
-        let entry = pack
-            .entries
-            .remove(&key)
-            .ok_or_else(|| format!("no entry {key}"))?
-            .entry;
+    // The non-Dart entry, then one per library, each taken out of the
+    // pack in turn up to the first key it lacks; the entries taken are
+    // checked all at once, and the first miss in that order is the one
+    // a check one entry after another meets.
+    let keys: Vec<String> = std::iter::once(keyed(&workspace.inputs_key, mode, "i"))
+        .chain(
+            workspace
+                .libraries
+                .par_iter()
+                .map(|library| keyed(&library.key, mode, "l"))
+                .collect::<Vec<_>>(),
+        )
+        .collect();
+    let mut entries = Vec::with_capacity(keys.len());
+    let mut lacked = None;
+    for key in &keys {
+        match pack.entries.remove(key) {
+            Some(packed) => entries.push(packed.entry),
+            None => {
+                lacked = Some(format!("no entry {key}"));
+                break;
+            }
+        }
+    }
+    let check = |at: usize, entry: Entry| -> Result<Vec<CachedFile>, String> {
         for (rel, hash) in &entry.deps {
-            if by_rel
-                .get(rel.as_str())
-                .map(|file| hex::encode(file.hash))
-                .as_deref()
-                != Some(hash.as_str())
-            {
+            let mut hex = [0u8; 32];
+            let moved = by_rel.get(rel.as_str()).is_none_or(|file| {
+                hex::encode_to_slice(file.hash, &mut hex).is_err() || hex != hash.as_bytes()
+            });
+            if moved {
                 return Err(format!("a row points into a changed file ({rel})"));
             }
         }
-        Ok(entry)
-    };
-    let mut files = Vec::new();
-    let mut add = |entry: Entry| -> Result<(), String> {
+        // `at` 0 is the non-Dart entry; library `at - 1` follows.
+        if let Some(library) = at.checked_sub(1).map(|at| &workspace.libraries[at]) {
+            let expected = library.units.iter().map(|&unit| &workspace.files[unit].rel);
+            if entry.units.len() != library.units.len()
+                || !entry.units.iter().map(|unit| &unit.rel).eq(expected)
+            {
+                return Err("an entry for other units".into());
+            }
+        }
+        let mut files = Vec::with_capacity(entry.units.len());
         for unit in entry.units {
             let Some(rows) = unit.rows else { continue };
             let file = by_rel
@@ -204,28 +230,24 @@ pub(crate) fn probe(root: &Path, workspace: &Workspace, mode: &[u8]) -> Probe {
                 served: unit.served,
             });
         }
-        Ok(())
+        Ok(files)
     };
-    let found = take(keyed(&workspace.inputs_key, mode, "i")).and_then(&mut add);
-    if let Err(miss) = found {
-        return Probe::Miss(miss);
-    }
-    for library in &workspace.libraries {
-        let entry = match take(keyed(&library.key, mode, "l")) {
-            Ok(entry) => entry,
+    let checked: Vec<Result<Vec<CachedFile>, String>> = entries
+        .into_par_iter()
+        .enumerate()
+        .map(|(at, entry)| check(at, entry))
+        .collect();
+    let mut files = Vec::new();
+    for checked in checked {
+        match checked {
+            Ok(found) => files.extend(found),
             Err(miss) => return Probe::Miss(miss),
-        };
-        let expected = library.units.iter().map(|&unit| &workspace.files[unit].rel);
-        if entry.units.len() != library.units.len()
-            || !entry.units.iter().map(|unit| &unit.rel).eq(expected)
-        {
-            return Probe::Miss("an entry for other units".into());
-        }
-        if let Err(miss) = add(entry) {
-            return Probe::Miss(miss);
         }
     }
-    Probe::Hit(files)
+    match lacked {
+        Some(miss) => Probe::Miss(miss),
+        None => Probe::Hit(files),
+    }
 }
 
 /// Writes the entries of `workspace` from a settled server's error map
