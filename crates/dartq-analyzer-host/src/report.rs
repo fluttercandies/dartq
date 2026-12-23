@@ -77,7 +77,7 @@ impl Row {
 /// `pkg/dartdev/lib/src/commands/analyze.dart`, `emitJsonFormat` and
 /// `getOffset`, 3.14.5 through the main branch of 2026-12-22). The json
 /// face's bytes are `dart analyze`'s, so the rows of such an SDK carry
-/// the same zeros ([`Row::zero_context_offsets`]).
+/// the same zeros.
 #[must_use]
 pub fn zeroes_context_offsets(version: crate::support::Version) -> bool {
     version >= crate::support::Version(3, 14, 0)
