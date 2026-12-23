@@ -8,7 +8,10 @@
 //! launch flags (`--cache`, `--disable-status-notification-debouncing`,
 //! …) and the `AnalysisError` fields the json face prints (`correction`,
 //! `contextMessages`, `url`, end positions) are identical from Dart 3.8.1
-//! through 3.13.7 — the floor is Dart 3.8.0. `analysis_server_plugin`
+//! through 3.13.7 — the floor is Dart 3.8.0. From 3.14 dartdev reads the
+//! diagnostics over LSP instead, and its json face prints the same fields
+//! but every context message's offsets as 0
+//! ([`crate::report::zeroes_context_offsets`]). `analysis_server_plugin`
 //! plugins (the top-level `plugins:` options key) load from Dart 3.9.0,
 //! the floor of the first published `analysis_server_plugin` package.
 

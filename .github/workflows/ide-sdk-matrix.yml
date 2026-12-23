@@ -13,8 +13,7 @@
 #     still equals `dart analyze` (ide-parity.sh's auto mode tells which;
 #     the live tests skip with a "not a verified line" notice); a step
 #     whose fallback differs from `dart analyze` just as dartq does with
-#     the integration off is the resident path's (or the oracle's) on that
-#     line, reported as a warning, not a failure.
+#     the integration off fails as the resident path's difference.
 # and on every SDK, `tools/ide-upstream check` compares the upstream facts
 # the proof rests on (tools/ide-upstream/facts.yaml) with the SDK's source
 # and the analysis_server_plugin its plugin isolate resolves: a value no
@@ -182,10 +181,6 @@ jobs:
           set -euo pipefail
           bash scripts/ide-parity.sh both target/release/dartq "$(command -v dart)" 2>&1 | tee "$LOGS/parity.log"
           grep -E '^modes: ' "$LOGS/parity.log" | sed 's/^/::notice::/'
-          # On a line refused at the version gate, a step whose answer
-          # differs from `dart analyze` exactly as dartq's own answer with
-          # the integration off does is not the IDE route's: informational.
-          { grep -E '^note: ' "$LOGS/parity.log" || true; } | sed 's/^note: /::warning::/'
       - name: Upstream facts (tools/ide-upstream)
         if: always()
         env:

@@ -170,6 +170,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manager's shim (asdf, mise), whose SDK the VM itself names. A
   pre-release SDK's `--stats` line says the IDE route refuses it (it ran
   per run without a word).
+- On Dart 3.14 and later the json face prints every context message's
+  offsets as 0, as `dart analyze` does there: its dartdev reads the
+  diagnostics over LSP and looks the offsets up in a file named by a
+  `file:` URI, which it cannot open, so they come out 0. dartq printed
+  the analysis server's real offsets, the only bytes in which its answer
+  differed. `scripts/ide-parity.sh` now fails such a difference (it was
+  an informational note when the integration-off answer differed the
+  same way) and names it as the resident path's.
 
 ## [0.1.38] - 2026-12-22
 

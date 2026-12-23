@@ -85,8 +85,6 @@ SETTINGS_TEXT = (
 VMOPTIONS_TEXT = '-Xmx4096m\n'
 
 FAILURES = []
-# Differences on an unverified line that are not the IDE route's (`step`).
-NOTES = []
 
 
 def fail(message):
@@ -531,26 +529,25 @@ def step(editor, name, expect_ide, env=None):
     if mode == 'fallback':
         expect_ide = False
     ok = rc == want_rc and rows == want_rows and took == expect_ide
-    # On a line the route refuses at the version gate, an answer that
-    # differs from the oracle exactly as dartq's own answer with the IDE
-    # integration off does is no finding of the IDE route's: the version
-    # gate held, and the difference is the resident path's (or the
-    # oracle's) on that line — informational.
-    informational = (
+    # An answer that differs from the oracle exactly as dartq's own answer
+    # with the IDE integration off does is no finding of the IDE route's
+    # (on a line refused at the version gate, the gate held) — but it is
+    # dartq's: the resident path's answer is not `dart analyze`'s. It
+    # fails, named as the resident path's.
+    resident = (
         not ok and mode == 'fallback' and not took
         and (not gated or VERSION_GATE in stderr)
         and integration_off(env) == (rc, rows))
     print('%s %-9s %-28s ide=%-5s rc=%d/%d rows=%d/%d %.2fs' % (
-        'ok  ' if ok else 'note' if informational else 'FAIL', editor, name, took, rc,
+        'ok  ' if ok else 'FAIL', editor, name, took, rc,
         want_rc, len(rows or []), len(want_rows), took_s), flush=True)
-    if informational:
-        NOTES.append('%s %s: differs from dart analyze with the integration off too' % (
-            editor, name))
-    elif rows != want_rows:
+    if rows != want_rows:
         missing = sorted(set(want_rows) - set(rows or []))
         extra = sorted(set(rows or []) - set(want_rows))
-        fail('%s %s: rows differ\n  missing: %s\n  extra: %s\n  stderr: %s' % (
-            editor, name, missing[:5], extra[:5], stderr.strip()[-800:]))
+        fail('%s %s: rows differ%s\n  missing: %s\n  extra: %s\n  stderr: %s' % (
+            editor, name,
+            ' (with the integration off too: the resident path differs)' if resident else '',
+            missing[:5], extra[:5], stderr.strip()[-800:]))
     elif rc != want_rc:
         fail('%s %s: exit %d, oracle %d' % (editor, name, rc, want_rc))
     elif took != expect_ide:
@@ -755,10 +752,7 @@ def main():
         fail('after disable the IDE route is still consulted: ' + off.stderr.strip()[-400:])
 
     print('modes: %s' % ', '.join('%s=%s' % item for item in sorted(MODES.items())))
-    for note in NOTES:
-        print('note: ' + note)
-    print('\n%s: %d failure(s), %d informational' % (
-        'PASS' if not FAILURES else 'FAIL', len(FAILURES), len(NOTES)))
+    print('\n%s: %d failure(s)' % ('PASS' if not FAILURES else 'FAIL', len(FAILURES)))
     sys.exit(1 if FAILURES else 0)
 
 

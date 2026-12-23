@@ -38,6 +38,15 @@ pub struct Row {
 }
 
 impl Row {
+    /// The context messages' offsets as `dart analyze` prints them where
+    /// [`zeroes_context_offsets`] holds: 0, the end offset with them.
+    pub(crate) fn zero_context_offsets(&mut self) {
+        for context in &mut self.context_messages {
+            context.location.offset = 0;
+            context.location.length = 0;
+        }
+    }
+
     /// Drops every string's spare capacity — a pushed row lives for the
     /// analysis's life, and serde's growth slack is dead bytes per row
     /// the resident daemon holds. The `Arc<str>` file paths are shared,
@@ -58,6 +67,20 @@ impl Row {
             context.message.shrink_to_fit();
         }
     }
+}
+
+/// Whether `dart analyze` of Dart `version` prints every context message's
+/// offsets as 0. From Dart 3.14 dartdev reads the diagnostics over LSP,
+/// which carries no offsets for a context message, and computes them from
+/// the file it names by `location.uri.toString()` — a `file:` URI, which
+/// no file read opens — so both are 0 (upstream Dart SDK source,
+/// `pkg/dartdev/lib/src/commands/analyze.dart`, `emitJsonFormat` and
+/// `getOffset`, 3.14.5 through the main branch of 2026-12-22). The json
+/// face's bytes are `dart analyze`'s, so the rows of such an SDK carry
+/// the same zeros ([`Row::zero_context_offsets`]).
+#[must_use]
+pub fn zeroes_context_offsets(version: crate::support::Version) -> bool {
+    version >= crate::support::Version(3, 14, 0)
 }
 
 /// An `AnalysisError` or context-message location. The line and column

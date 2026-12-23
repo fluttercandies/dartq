@@ -358,6 +358,9 @@ struct State {
     /// The IDE face's code table, fed by every pushed row
     /// ([`crate::ide::rows::Learner`]).
     codes: crate::ide::rows::Learner,
+    /// Every row's context offsets become 0, as the SDK's `dart analyze`
+    /// prints them ([`crate::report::zeroes_context_offsets`]).
+    zero_context_offsets: bool,
 }
 
 #[derive(Default)]
@@ -492,6 +495,8 @@ impl Server {
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let shared = Arc::new(Shared::default());
+        shared.state.lock().zero_context_offsets =
+            crate::report::zeroes_context_offsets(launch.sdk.version);
         let reader = Arc::clone(&shared);
         std::thread::spawn(move || read_messages(stdout, &reader));
         // The server's stderr is drained so a chatty server never blocks.
@@ -1849,6 +1854,9 @@ impl State {
     fn merge_plugin(&mut self, file: Arc<str>, mut rows: Vec<Row>) {
         for row in &mut rows {
             row.location.file = Arc::clone(&file);
+            if self.zero_context_offsets {
+                row.zero_context_offsets();
+            }
         }
         match self.files.get_mut(&file) {
             Some(errors) => {
@@ -2076,6 +2084,9 @@ fn apply(state: &mut State, message: Message<'_>) {
                     for row in &mut rows {
                         row.location.file = Arc::clone(&file);
                         row.shrink();
+                        if state.zero_context_offsets {
+                            row.zero_context_offsets();
+                        }
                     }
                     state.push_server(file, rows);
                 }
@@ -2337,6 +2348,35 @@ mod tests {
         assert_eq!(second.location.start_line, None);
         assert_eq!(second.message, "lint me");
         assert_eq!(second.code, "L1");
+    }
+
+    /// On an SDK whose `dart analyze` prints context offsets as 0 (Dart
+    /// 3.14 on), the pushed rows and the plugin rows carry 0; below it the
+    /// server's offsets stand.
+    #[test]
+    fn context_offsets_follow_the_sdk_s_dart_analyze() {
+        use crate::support::Version;
+        assert!(!crate::report::zeroes_context_offsets(Version(3, 13, 7)));
+        assert!(crate::report::zeroes_context_offsets(Version(3, 14, 0)));
+        assert!(crate::report::zeroes_context_offsets(Version(3, 14, 5)));
+        let line = r#"{"event":"analysis.errors","params":{"file":"/p/lib/a.dart","errors":[{"severity":"ERROR","type":"COMPILE_TIME_ERROR","location":{"file":"/p/lib/a.dart","offset":17,"length":1,"startLine":2,"startColumn":7,"endLine":2,"endColumn":8},"message":"The name 'A' is already defined.","code":"duplicate_definition","contextMessages":[{"message":"The first definition of this name.","location":{"file":"/p/lib/a.dart","offset":6,"length":1,"startLine":1,"startColumn":7,"endLine":1,"endColumn":8}}]}]}}"#;
+        for zero in [false, true] {
+            let mut state = State {
+                zero_context_offsets: zero,
+                ..State::default()
+            };
+            feed(&mut state, line);
+            let plugin = state.files["/p/lib/a.dart"].rows.clone();
+            state.merge_plugin("/p/lib/b.dart".into(), plugin);
+            for file in ["/p/lib/a.dart", "/p/lib/b.dart"] {
+                let row = &state.files[file].rows[0];
+                let context = &row.context_messages[0].location;
+                let expected = if zero { (0, 0) } else { (6, 1) };
+                assert_eq!((context.offset, context.length), expected, "{file}");
+                assert_eq!(context.start_line, Some(1), "lines and columns stand");
+                assert_eq!(row.location.offset, 17, "the row's own offset stands");
+            }
+        }
     }
 
     /// A watcher cycle that starts and ends before an `updateContent`
