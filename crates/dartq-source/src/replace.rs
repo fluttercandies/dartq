@@ -28,7 +28,8 @@ pub enum Replaced {
 /// written through, and the permission bits stay. A rename would lose
 /// what the file is beyond its bytes and permission bits — other hard
 /// links, another owner, extended attributes (a Finder tag, a quarantine
-/// mark), an access control list — and cannot happen where the folder
+/// mark), an access control list, on Windows an explicit access control
+/// entry or an alternate data stream — and cannot happen where the folder
 /// takes no new file or the file may not be deleted; such a file is
 /// compared and rewritten in place through one descriptor instead, which
 /// a crash midway can leave half written. No sibling is made in a folder
@@ -404,7 +405,22 @@ fn has_extended_metadata(file: &fs::File, real: &Path) -> bool {
     attributes || has_acl(real)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+/// An explicit access control entry (one the file did not inherit from
+/// its folder) or a list that does not inherit at all, which a sibling
+/// born with the folder's would drop; or an alternate data stream (a
+/// downloaded file's `Zone.Identifier`), which a rename leaves behind.
+/// What cannot be read counts.
+#[cfg(windows)]
+fn has_extended_metadata(_: &fs::File, real: &Path) -> bool {
+    windows::explicit_access(real) || windows::named_streams(real)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    windows
+)))]
 fn has_extended_metadata(_: &fs::File, _: &Path) -> bool {
     false
 }
@@ -433,6 +449,194 @@ fn has_acl(real: &Path) -> bool {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn has_acl(_: &Path) -> bool {
     false
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    const DACL_SECURITY_INFORMATION: u32 = 0x4;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const INHERITED_ACE: u8 = 0x10;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+    const ERROR_HANDLE_EOF: i32 = 38;
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+
+    /// `ACE_HEADER`.
+    #[repr(C)]
+    struct AceHeader {
+        kind: u8,
+        flags: u8,
+        size: u16,
+    }
+
+    /// `WIN32_FIND_STREAM_DATA`.
+    #[repr(C)]
+    struct StreamData {
+        size: i64,
+        name: [u16; 296],
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetFileSecurityW(
+            name: *const u16,
+            requested: u32,
+            descriptor: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorControl(
+            descriptor: *const c_void,
+            control: *mut u16,
+            revision: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *const c_void,
+            present: *mut i32,
+            dacl: *mut *mut c_void,
+            defaulted: *mut i32,
+        ) -> i32;
+        fn GetAclInformation(acl: *const c_void, info: *mut u32, length: u32, class: u32) -> i32;
+        fn GetAce(acl: *const c_void, index: u32, ace: *mut *mut c_void) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstStreamW(
+            name: *const u16,
+            level: u32,
+            data: *mut StreamData,
+            flags: u32,
+        ) -> *mut c_void;
+        fn FindNextStreamW(find: *mut c_void, data: *mut StreamData) -> i32;
+        fn FindClose(find: *mut c_void) -> i32;
+    }
+
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    fn last_error() -> Option<i32> {
+        std::io::Error::last_os_error().raw_os_error()
+    }
+
+    /// Whether `path`'s DACL holds an entry it did not inherit, or does
+    /// not inherit at all; unreadable counts.
+    pub(super) fn explicit_access(path: &Path) -> bool {
+        let name = wide(path);
+        let mut needed = 0u32;
+        // Safety: a null buffer of length 0 asks for the size in `needed`.
+        let sized = unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &raw mut needed,
+            )
+        };
+        if sized != 0 || last_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return true;
+        }
+        // u64 words keep the descriptor aligned for the reads below.
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let descriptor = buffer.as_mut_ptr().cast::<c_void>();
+        // Safety: `descriptor` is valid for `needed` bytes.
+        if unsafe {
+            GetFileSecurityW(
+                name.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                descriptor,
+                needed,
+                &raw mut needed,
+            )
+        } == 0
+        {
+            return true;
+        }
+        let (mut control, mut revision) = (0u16, 0u32);
+        // Safety: `descriptor` holds the descriptor the call filled.
+        if unsafe { GetSecurityDescriptorControl(descriptor, &raw mut control, &raw mut revision) }
+            == 0
+            || control & SE_DACL_PROTECTED != 0
+        {
+            return true;
+        }
+        let (mut present, mut defaulted) = (0i32, 0i32);
+        let mut dacl = std::ptr::null_mut();
+        // Safety: as above; `dacl` points into `buffer` on success.
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &raw mut present,
+                &raw mut dacl,
+                &raw mut defaulted,
+            )
+        } == 0
+        {
+            return true;
+        }
+        if present == 0 {
+            return false;
+        }
+        if dacl.is_null() {
+            // A null DACL, which grants everyone everything, is the
+            // file's own: a sibling gets the folder's.
+            return true;
+        }
+        // `ACL_SIZE_INFORMATION`: the entry count, then two byte counts.
+        let mut size = [0u32; 3];
+        // Safety: `dacl` is a valid ACL; `size` is the class-2 struct.
+        if unsafe { GetAclInformation(dacl, size.as_mut_ptr(), 12, 2) } == 0 {
+            return true;
+        }
+        (0..size[0]).any(|index| {
+            let mut ace = std::ptr::null_mut();
+            // Safety: `index` is below the ACL's entry count; every entry
+            // opens with an `ACE_HEADER`.
+            unsafe {
+                GetAce(dacl, index, &raw mut ace) == 0
+                    || (*ace.cast::<AceHeader>()).flags & INHERITED_ACE == 0
+            }
+        })
+    }
+
+    /// Whether `path` has a stream besides its unnamed data (`::$DATA`);
+    /// a file system with no streams has none, any other failure counts.
+    pub(super) fn named_streams(path: &Path) -> bool {
+        let name = wide(path);
+        let mut data = StreamData {
+            size: 0,
+            name: [0; 296],
+        };
+        // Safety: `name` is NUL-terminated; `data` is a valid out struct
+        // for the standard information level (0).
+        let find = unsafe { FindFirstStreamW(name.as_ptr(), 0, &raw mut data, 0) };
+        if find as isize == -1 {
+            return !matches!(
+                last_error(),
+                Some(ERROR_HANDLE_EOF | ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+            );
+        }
+        let unnamed: Vec<u16> = "::$DATA".encode_utf16().collect();
+        let named = loop {
+            let len = data.name.iter().position(|&unit| unit == 0).unwrap_or(296);
+            if data.name[..len] != unnamed[..] {
+                break true;
+            }
+            // Safety: `find` is the open search handle.
+            if unsafe { FindNextStreamW(find, &raw mut data) } == 0 {
+                break last_error() != Some(ERROR_HANDLE_EOF);
+            }
+        };
+        // Safety: `find` is open and closed once.
+        unsafe { FindClose(find) };
+        named
+    }
 }
 
 /// The in-place arm: one descriptor reads, compares and rewrites. A
