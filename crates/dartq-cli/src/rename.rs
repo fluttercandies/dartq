@@ -33,6 +33,7 @@ use clap::Args;
 use dartq_commands::rename::{self, Anchor, RenameError, RenameRun};
 use dartq_commands::workspace::open_engine;
 use dartq_diagnostics::FileLayoutProvider as _;
+use dartq_source::{Replaced, replace_if_unchanged};
 
 use crate::exit;
 
@@ -245,7 +246,7 @@ fn apply(
         }
         return Err(exit::USAGE);
     }
-    let mut staged: Vec<(PathBuf, String)> = Vec::new();
+    let mut staged: Vec<(PathBuf, String, String)> = Vec::new();
     // The rows sort path-major, so one file's edits are contiguous.
     for group in plan.edits.chunk_by(|a, b| a.file == b.file) {
         let path = plan.layout.file_path(group[0].file).to_owned();
@@ -266,17 +267,19 @@ fn apply(
                 return Err(exit::INTERNAL_ERROR);
             }
         };
-        staged.push((path, patched));
+        staged.push((path, text, patched));
     }
-    for (index, (path, patched)) in staged.iter().enumerate() {
-        if let Err(error) = fs::write(path, patched) {
-            eprintln!(
-                "dartq: internal error: writing {} failed: {error}",
-                path.display()
-            );
+    for (index, (path, text, patched)) in staged.iter().enumerate() {
+        let failure = match replace_if_unchanged(path, Some(text.as_bytes()), patched.as_bytes()) {
+            Ok(Replaced::Written) => None,
+            Ok(Replaced::Changed) => Some(RenameError::Stale(path.clone()).to_string()),
+            Err(error) => Some(format!("writing {} failed: {error}", path.display())),
+        };
+        if let Some(failure) = failure {
+            eprintln!("dartq: internal error: {failure}");
             let mutated: Vec<&str> = staged[..index]
                 .iter()
-                .map(|(path, _)| path.to_str().unwrap_or("-"))
+                .map(|(path, _, _)| path.to_str().unwrap_or("-"))
                 .collect();
             if !mutated.is_empty() {
                 eprintln!(

@@ -44,7 +44,7 @@ use dartq_commands::Verbosity;
 use dartq_commands::discover::DiscoverError;
 use dartq_commands::fix::{self, EditOutcome, FileFixSet, PluginHosts};
 use dartq_pub::PackageConfig;
-use dartq_source::{MAX_SOURCE_BYTES, OpenError};
+use dartq_source::{MAX_SOURCE_BYTES, OpenError, Replaced, content_hash, replace_if_unchanged};
 
 use crate::exit;
 
@@ -133,6 +133,12 @@ fn write_documents(
 /// the human listing use, and the order [`fix::apply`]'s outcomes report).
 /// The cross-file rows ([`fix::RuleFix::target`]) never ride the hit
 /// file's patch set — their edit addresses another file and stages whole.
+/// The number of rows a set reports: its built-in rows, then every plugin
+/// change's edits.
+fn row_count(set: &FileFixSet) -> usize {
+    set.fixes.len() + set.plugin.iter().map(|p| p.edits.len()).sum::<usize>()
+}
+
 fn edits_of(set: &FileFixSet) -> Vec<fix::Edit> {
     set.fixes
         .iter()
@@ -471,11 +477,15 @@ fn apply_and_report(
     format: crate::OutputFormat,
     out: &mut impl Write,
 ) -> u8 {
-    let mut staged: Vec<(&str, String, Vec<EditOutcome>)> = Vec::new();
+    // `(path, the text the rows were computed from, patched text)`.
+    let mut staged: Vec<(&str, String, String)> = Vec::new();
     // The cross-file rows: `(target, born content, set index, row index)`
     // — the write is the file coming into existence, and the set/row
     // indices let a late-appearing target flip its status to stale.
     let mut created: Vec<(&str, &str, usize, usize)> = Vec::new();
+    let mut statuses: Vec<Vec<EditOutcome>> = Vec::new();
+    // The sets whose file changed under the run: every row stale.
+    let mut drifted: Vec<usize> = Vec::new();
     if !dry_run {
         for (set_index, set) in per_file.iter().enumerate() {
             // Span-capacity gates (#1543 bypass face): this is the last
@@ -489,8 +499,9 @@ fn apply_and_report(
                 report_capacity(&set.path, metadata.len());
                 return exit::INTERNAL_ERROR;
             }
-            let text = match fs::read_to_string(&set.path) {
-                Ok(text) => text,
+            let text = match fs::read(&set.path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
                 Err(error) => {
                     eprintln!(
                         "dartq: internal error: reading {} failed: {error}",
@@ -499,10 +510,18 @@ fn apply_and_report(
                     return exit::INTERNAL_ERROR;
                 }
             };
-            if text.len() > MAX_SOURCE_BYTES {
-                report_capacity(&set.path, text.len() as u64);
-                return exit::INTERNAL_ERROR;
-            }
+            // The rows were computed from one snapshot of the file; any
+            // other content (an edit, a deletion) since refuses the whole
+            // set — an anchor that still matches proves nothing about
+            // what the edit means in the changed file.
+            let text = match String::from_utf8(text) {
+                Ok(text) if content_hash(text.as_bytes()) == set.basis => text,
+                _ => {
+                    drifted.push(set_index);
+                    statuses.push(vec![EditOutcome::Stale; row_count(set)]);
+                    continue;
+                }
+            };
             let edits = edits_of(set);
             let (patched, outcome) = fix::apply(&text, &edits);
             // Full row order for the report faces: the same-file rows take
@@ -511,7 +530,7 @@ fn apply_and_report(
             // follow. The `unwrap_or` arm is unreachable by construction —
             // `edits_of` mirrors exactly this partition — and reports
             // stale rather than lying applied if it ever moved.
-            let mut statuses = Vec::with_capacity(set.fixes.len());
+            let mut row_statuses = Vec::with_capacity(set.fixes.len());
             let mut same_file = outcome.into_iter();
             for (row_index, fix_row) in set.fixes.iter().enumerate() {
                 match &fix_row.target {
@@ -522,56 +541,69 @@ fn apply_and_report(
                             set_index,
                             row_index,
                         ));
-                        statuses.push(EditOutcome::Applied);
+                        row_statuses.push(EditOutcome::Applied);
                     }
-                    None => statuses.push(same_file.next().unwrap_or(EditOutcome::Stale)),
+                    None => row_statuses.push(same_file.next().unwrap_or(EditOutcome::Stale)),
                 }
             }
-            statuses.extend(same_file);
-            staged.push((&set.path, patched, statuses));
+            row_statuses.extend(same_file);
+            statuses.push(row_statuses);
+            if patched != text {
+                staged.push((&set.path, text, patched));
+            }
         }
     }
 
-    let mut statuses: Vec<Vec<EditOutcome>> = Vec::new();
-    for (index, (path, patched, outcome)) in staged.iter().enumerate() {
-        if let Err(error) = fs::write(path, patched) {
-            eprintln!("dartq: internal error: writing {path} failed: {error}");
-            let mutated: Vec<&str> = staged[..index].iter().map(|(path, _, _)| *path).collect();
-            if !mutated.is_empty() {
-                eprintln!(
-                    "dartq: partial write; files already mutated: {}",
-                    mutated.join(", ")
-                );
+    let mut mutated: Vec<&str> = Vec::new();
+    for (path, text, patched) in &staged {
+        match replace_if_unchanged(Path::new(path), Some(text.as_bytes()), patched.as_bytes()) {
+            Ok(Replaced::Written) => mutated.push(path),
+            Ok(Replaced::Changed) => {
+                let index = per_file
+                    .iter()
+                    .position(|set| set.path == *path)
+                    .expect("a staged path is a set's path");
+                drifted.push(index);
+                statuses[index].fill(EditOutcome::Stale);
             }
-            return exit::INTERNAL_ERROR;
-        }
-        statuses.push(outcome.clone());
-    }
-    // The created files, after the hit files' writes: a target that
-    // appeared between the offer and the write keeps the run's snapshot
-    // honesty (stale, skipped — first writer wins), the write itself
-    // brings the parent dirs the URI names into being.
-    for (target, content, set_index, row_index) in &created {
-        let target_path = Path::new(target);
-        let outcome = if target_path.exists() {
-            EditOutcome::Stale
-        } else {
-            let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty());
-            if let Some(parent) = parent
-                && let Err(error) = fs::create_dir_all(parent)
-            {
-                eprintln!("dartq: internal error: creating {parent:?} failed: {error}");
+            Err(error) => {
+                eprintln!("dartq: internal error: writing {path} failed: {error}");
+                if !mutated.is_empty() {
+                    eprintln!(
+                        "dartq: partial write; files already mutated: {}",
+                        mutated.join(", ")
+                    );
+                }
                 return exit::INTERNAL_ERROR;
             }
-            match fs::write(target_path, content) {
-                Ok(()) => EditOutcome::Applied,
+        }
+    }
+    // The created files, after the hit files' writes: a hit file that
+    // changed under the run creates nothing, and a target that appeared
+    // between the offer and the write keeps the run's snapshot honesty
+    // (stale, skipped — first writer wins); the write itself brings the
+    // parent dirs the URI names into being.
+    for (target, content, set_index, row_index) in &created {
+        if drifted.contains(set_index) {
+            continue;
+        }
+        let target_path = Path::new(target);
+        let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent
+            && let Err(error) = fs::create_dir_all(parent)
+        {
+            eprintln!("dartq: internal error: creating {parent:?} failed: {error}");
+            return exit::INTERNAL_ERROR;
+        }
+        statuses[*set_index][*row_index] =
+            match replace_if_unchanged(target_path, None, content.as_bytes()) {
+                Ok(Replaced::Written) => EditOutcome::Applied,
+                Ok(Replaced::Changed) => EditOutcome::Stale,
                 Err(error) => {
                     eprintln!("dartq: internal error: writing {target} failed: {error}");
                     return exit::INTERNAL_ERROR;
                 }
-            }
-        };
-        statuses[*set_index][*row_index] = outcome;
+            };
     }
 
     let written = match format {
@@ -743,6 +775,7 @@ mod tests {
         let lines = LineIndex::new(source);
         FileFixSet {
             path: path.display().to_string(),
+            basis: content_hash(source.as_bytes()),
             fixes: vec![fix::RuleFix {
                 rule: "unnecessary_new",
                 message: "Unnecessary 'new' keyword.".to_owned(),
@@ -866,11 +899,13 @@ mod tests {
         let quartet = vec![
             FileFixSet {
                 path: path.display().to_string(),
+                basis: content_hash(source.as_bytes()),
                 fixes: vec![deletion, line_comment, file_comment],
                 plugin: Vec::new(),
             },
             FileFixSet {
                 path: options.display().to_string(),
+                basis: content_hash(options_text.as_bytes()),
                 fixes: vec![suppression],
                 plugin: Vec::new(),
             },
@@ -1010,6 +1045,42 @@ mod tests {
             "the stale run wrote nothing"
         );
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A file edited after the rows were computed is refused whole, even
+    /// where every anchor still holds: the edit since may change what the
+    /// fix means, and the concurrent bytes stay as they were written. A
+    /// file deleted since is refused the same way and not recreated.
+    #[test]
+    fn fix_apply_refuses_a_file_changed_since_collect() {
+        let root = std::env::temp_dir().join(format!("dq_cli_fix_drift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir");
+        let path = root.join("a.dart");
+        let edited = "void f() { var a = new B(); }\nvar added = 1;\n";
+        fs::write(&path, edited).expect("write");
+        let per_file = vec![unnecessary_new_fix(&path)];
+        let mut out = Vec::new();
+        assert_eq!(
+            apply_and_report(&per_file, false, crate::OutputFormat::Lon, &mut out),
+            exit::CLEAN
+        );
+        let record = String::from_utf8(out).expect("utf-8");
+        assert!(
+            record.contains("summary:{applied:0 stale:1}"),
+            "the drifted set is refused whole: {record}"
+        );
+        assert_eq!(fs::read_to_string(&path).expect("read"), edited);
+
+        fs::remove_file(&path).expect("rm");
+        let mut out = Vec::new();
+        assert_eq!(
+            apply_and_report(&per_file, false, crate::OutputFormat::Lon, &mut out),
+            exit::CLEAN
+        );
+        assert!(String::from_utf8(out).expect("utf-8").contains("stale:1"));
+        assert!(!path.exists(), "a deleted file is not recreated");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1182,6 +1253,7 @@ mod tests {
         let lines = LineIndex::new("");
         let per_file = vec![FileFixSet {
             path: hit.display().to_string(),
+            basis: content_hash(b"import 'src/missing.dart';\n"),
             fixes: vec![fix::RuleFix {
                 rule: "uri_does_not_exist",
                 message: "Target of URI doesn't exist: 'src/missing.dart'.".to_owned(),

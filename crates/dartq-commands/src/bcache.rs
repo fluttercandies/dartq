@@ -429,12 +429,11 @@ pub enum SetupError {
 /// [`SetupError::Io`] when the config cannot be written.
 pub fn init(project_dir: &Path) -> Result<InitReport, SetupError> {
     let config_path = project_dir.join("dartq.yaml");
-    let config_written = if config_path.is_file() {
-        false
-    } else {
-        fs::write(&config_path, CONFIG_TEMPLATE)?;
-        true
-    };
+    // Created only when absent, checked by the write itself: a config
+    // written meanwhile (or present as a link) is never replaced.
+    let config_written = !config_path.is_file()
+        && dartq_source::replace_if_unchanged(&config_path, None, CONFIG_TEMPLATE.as_bytes())?
+            == dartq_source::Replaced::Written;
     Ok(InitReport {
         config_path,
         config_written,

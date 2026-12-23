@@ -29,6 +29,7 @@
 mod content_id;
 mod file_table;
 mod locator;
+mod replace;
 mod source_range;
 mod store;
 mod string_table;
@@ -37,6 +38,7 @@ mod text;
 pub use content_id::{ContentId, ParseContentIdError, content_hash};
 pub use file_table::{FileId, FileTable, normalize_lexical, normalize_path, normalize_paths};
 pub use locator::Locator;
+pub use replace::{Replaced, replace_if_unchanged};
 pub use source_range::{
     LineIndex, SourceRange, byte_offset_to_utf16, utf16_len_of, utf16_offset_to_byte,
 };

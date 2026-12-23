@@ -1211,6 +1211,7 @@ fn schema_pins_section_15_6_fields() {
     plugin.plugin = "live".to_owned();
     let doc = patch_json(
         &FileFixSet {
+            basis: dartq_source::content_hash(b""),
             path: "/abs/t.dart".to_owned(),
             fixes: from_lints(
                 &[new_row(19)],
@@ -1269,6 +1270,7 @@ fn schema_pins_section_15_6_fields() {
     // The minimal tier keeps the locator floor and the provenance,
     // drops the anchor; the full tier adds the human names.
     let set = FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "t.dart".to_owned(),
         fixes: from_lints(
             &[new_row(19)],
@@ -1331,6 +1333,7 @@ fn schema_pins_section_15_6_fields() {
     let lines = LineIndex::new(text);
     let doc = patch_json(
         &FileFixSet {
+            basis: dartq_source::content_hash(b""),
             path: "t.dart".to_owned(),
             fixes: vec![RuleFix {
                 rule: "unnecessary_new",
@@ -1364,6 +1367,7 @@ fn applied_patch_document_carries_outcomes_and_summary() {
     let source = "void f() { var a = new B(); }\n";
     let lines = LineIndex::new(source);
     let set = FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "t.dart".to_owned(),
         fixes: from_lints(
             &[new_row(19)],
@@ -2254,6 +2258,7 @@ fn semantic_rows_carry_their_provenance_tag() {
     let source = "import 'a.dart';\nvar x = 1;\n";
     let fix = one_sem_fix(source, sem_row("unused_import", "UNUSED_IMPORT", 7, 8));
     let set = FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "lib/a.dart".to_owned(),
         fixes: vec![fix],
         plugin: Vec::new(),
@@ -8595,6 +8600,7 @@ fn import_rows_pass_the_fixpatch_schema() {
     let fixes = import_fixes("undefined_identifier", "helper", source, &context);
     assert_eq!(fixes.len(), 1);
     let set = FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "lib/t.dart".to_owned(),
         fixes,
         plugin: Vec::new(),
@@ -8820,6 +8826,7 @@ fn missing_switch_case_passes_the_fixpatch_schema() {
     let fixes = from_switch_cases(&[row], source, &parsed.tokens, &parsed.lines, &walk_fuse());
     assert_eq!(fixes.len(), 1);
     let set = FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "lib/t.dart".to_owned(),
         fixes,
         plugin: Vec::new(),
@@ -9050,6 +9057,7 @@ fn code_selection_set() -> Vec<FileFixSet> {
     let second = one_fix("new B();", &[row("unnecessary_new", 0..3)]);
     vec![
         FileFixSet {
+            basis: dartq_source::content_hash(b""),
             path: "a.dart".to_owned(),
             fixes: vec![first],
             plugin: vec![PluginFix {
@@ -9060,6 +9068,7 @@ fn code_selection_set() -> Vec<FileFixSet> {
             }],
         },
         FileFixSet {
+            basis: dartq_source::content_hash(b""),
             path: "b.dart".to_owned(),
             fixes: vec![second],
             plugin: Vec::new(),
@@ -9186,6 +9195,7 @@ fn role_selection_keeps_the_first_primary_candidate_whole() {
         edits: Vec::new(),
     };
     let sets = vec![FileFixSet {
+        basis: dartq_source::content_hash(b""),
         path: "a.dart".to_owned(),
         fixes: vec![
             role_row("r", Some(diag_a), 0, FixRole::Primary), // multi-edit candidate, row 1
@@ -9225,6 +9235,7 @@ fn role_selection_keeps_the_first_primary_candidate_whole() {
     assert!(
         select_by_role(
             vec![FileFixSet {
+                basis: dartq_source::content_hash(b""),
                 path: "a.dart".to_owned(),
                 fixes: vec![role_row("r", Some(diag_a), 0, FixRole::Primary)],
                 plugin: vec![PluginFix {

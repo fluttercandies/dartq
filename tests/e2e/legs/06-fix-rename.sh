@@ -74,24 +74,27 @@ int main() => 2;
     "the file-level candidate stayed a proposal"
 
   # --- fix: changed-under-us is refused, not clobbered -------------------
-  # The drift-correction contract: an edit whose anchor no longer holds
-  # anywhere in the apply-time text is refused as `stale`, and the bytes
-  # on disk stay exactly what the concurrent editor wrote.
+  # The snapshot contract: every row of a file's set is computed from one
+  # text (the engine pass's), and the apply writes only while the file
+  # still holds exactly that text — any edit since refuses the whole set
+  # as `stale`, and the bytes on disk stay what the concurrent editor
+  # wrote. The edit below keeps the import line (and so every anchor)
+  # intact while making the import used: an anchor-only check would
+  # still delete it.
   #
-  # The concurrent write must land between the collect stage's read of
-  # main.dart and the apply stage's re-read of it. The fixture engineers
-  # that window open: `analysis_options.yaml` excludes lib/src from the
-  # engine pass (the pre-window — spawn, assembly, a two-file engine pass,
-  # the loop's own prefix — measures ~10 ms) while its `linter.rules`
-  # entry keeps the collect loop's enable set non-none, so every filler
-  # file under lib/src is stat+read+parsed by the loop (~0.25 s of
-  # window; the engine itself never touches them). The write at +50 ms
+  # The concurrent write must land between the engine pass's read of
+  # main.dart and the apply. The fixture engineers that window open:
+  # `analysis_options.yaml` excludes lib/src from the engine pass (the
+  # pre-window — spawn, assembly, a two-file engine pass — measures
+  # ~10 ms) while its `linter.rules` entry keeps the collect loop's
+  # enable set non-none, so every filler file under lib/src is
+  # stat+read+parsed by the loop (~0.25 s of window). The write at +50 ms
   # lands well inside both margins. `cannot-ignore` keeps unused_import's
   # ignore-comment offers out of the set, so the doc's single row is the
   # mechanical import removal and the byte-exact verdicts below hold. A
-  # missed window (scheduling spike) answers `applied`, never a false
-  # `stale` — up to 4 attempts absorb only jitter; a genuinely broken
-  # drift correction still fails the leg.
+  # missed window (scheduling spike) answers no row (the write came
+  # first: the import is used) or `applied` (the run finished first),
+  # never a false `stale` — up to 4 attempts absorb only jitter.
   leg_begin fix-stale "a file changed under the fix run is refused as stale, not clobbered"
   make_pkg "$base/st" "st"
   wf "$base/st/analysis_options.yaml" 'analyzer:
@@ -121,12 +124,10 @@ int main() => 2;
       >"$EVIDENCE/fix-stale-$attempt.out" 2>"$EVIDENCE/fix-stale-$attempt.err" &
     local fix_pid=$!
     sleep 0.05
-    # The concurrent edit mid-collect: the unused import's URI changes, so
-    # the row's source slice survives nowhere in the apply-time text — the
-    # anchor is gone, which is the `stale` verdict.
-    wf "$base/st/lib/main.dart" "import 'renamed.dart';
+    # The concurrent edit mid-collect: the import becomes used.
+    wf "$base/st/lib/main.dart" "import 'helper.dart';
 
-int main() => 2;
+int main() => helper();
 "
     stale_rc=0
     wait "$fix_pid" || stale_rc=$?
@@ -145,9 +146,9 @@ int main() => 2;
   fi
   assert_contains "$doc" "summary:{applied:0 stale:1}" \
     "the run applied nothing: the drifted row was refused whole"
-  assert_eq "$(cat "$base/st/lib/main.dart")" "import 'renamed.dart';
+  assert_eq "$(cat "$base/st/lib/main.dart")" "import 'helper.dart';
 
-int main() => 2;" \
+int main() => helper();" \
     "the concurrent edit's bytes survive (not reverted, not clobbered)"
 
   # --- rename --write: the clean apply ---------------------------------

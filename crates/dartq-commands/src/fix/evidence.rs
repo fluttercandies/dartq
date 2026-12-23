@@ -36,8 +36,10 @@ pub(crate) fn semantic_fix_diagnostics(
     FxHashMap<PathBuf, Vec<Diagnostic>>,
     Vec<FileEvidence>,
     FxHashMap<PathBuf, ImportContext>,
+    FxHashMap<PathBuf, String>,
 ) {
     let mut rows = FxHashMap::default();
+    let mut texts: FxHashMap<PathBuf, String> = FxHashMap::default();
     // The synthesis arm's codes are by definition outside the mechanical
     // table (the table never claims them), so they group separately — the
     // evidence face's input.
@@ -48,7 +50,7 @@ pub(crate) fn semantic_fix_diagnostics(
     let mut evidence = Vec::new();
     let mut imports: FxHashMap<PathBuf, ImportContext> = FxHashMap::default();
     let Some(seed) = files.iter().next().and_then(|first| first.parent()) else {
-        return (rows, evidence, imports);
+        return (rows, evidence, imports, texts);
     };
     // The advisory-taking opener, not [`crate::workspace::open_engine`]:
     // the query-family opener disarms the semantic diagnoser (`semdiag:
@@ -57,13 +59,13 @@ pub(crate) fn semantic_fix_diagnostics(
     // missing config) is the assembly's stderr note below, not a row.
     let Ok((mut engine, _, _)) = crate::workspace::open_engine_with_advisory(seed, sdk) else {
         eprintln!("dartq: semantic fix pass unavailable: no usable workspace or SDK");
-        return (rows, evidence, imports);
+        return (rows, evidence, imports, texts);
     };
     let run = match crate::analyze::run_overlaid(&mut engine, &[], &[]) {
         Ok(run) => run,
         Err(error) => {
             eprintln!("dartq: semantic fix pass unavailable: {error}");
-            return (rows, evidence, imports);
+            return (rows, evidence, imports, texts);
         }
     };
     // The owned diagnostics out of the run — its layout borrows the
@@ -80,7 +82,7 @@ pub(crate) fn semantic_fix_diagnostics(
         }
     }
     if targets.is_empty() {
-        return (rows, evidence, imports);
+        return (rows, evidence, imports, texts);
     }
     'grouping: for diagnostic in diagnostics {
         if !fuse.step() {
@@ -109,6 +111,19 @@ pub(crate) fn semantic_fix_diagnostics(
                 .push(diagnostic);
         }
     }
+    // The text every row above was computed from: the per-file loop
+    // anchors its edits on it, never on a later read of the file.
+    for (file, path) in &targets {
+        if (rows.contains_key(path)
+            || synthesis_rows.contains_key(path)
+            || import_rows.contains_key(path))
+            && let Some(text) = engine
+                .content(*file)
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        {
+            texts.insert(path.clone(), text.to_owned());
+        }
+    }
     'evidence: for (file, path) in &targets {
         if !fuse.step() {
             break 'evidence;
@@ -135,14 +150,14 @@ pub(crate) fn semantic_fix_diagnostics(
         let Some(file_rows) = import_rows.get(path) else {
             continue;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some(text) = texts.get(path) else {
             continue;
         };
-        if let Some(context) = import_contexts(&engine, *file, file_rows, &text, fuse) {
+        if let Some(context) = import_contexts(&engine, *file, file_rows, text, fuse) {
             imports.insert(path.clone(), context);
         }
     }
-    (rows, evidence, imports)
+    (rows, evidence, imports, texts)
 }
 
 // ---------------------------------------------------------------------------

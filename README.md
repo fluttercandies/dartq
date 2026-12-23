@@ -154,7 +154,7 @@ dartq compatibility lib/api.dart --sdk-root ~/fvm/versions/3.5.0 \
 dartq compatibility lib/api.dart --context beta
 
 # Fixes: --dry-run only prints the patch document; without it, edits
-# apply in place (drift-corrected through their anchors).
+# apply in place — a file changed since its analysis is refused as stale.
 dartq fix lib/ --dry-run
 dartq fix lib/
 

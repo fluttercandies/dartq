@@ -401,16 +401,16 @@ pub fn outside_workspace<'a>(
 
 /// Applies one file's edits to its on-disk text and returns the patched
 /// buffer: the UTF-16 edit ranges convert through the analyzed view's line
-/// index, the text length is verified against the analyzed bytes first
-/// (drift refuses before any conversion), and every spliced site is
+/// index, the text is compared with the analyzed bytes first (any
+/// difference refuses before a conversion), and every spliced site is
 /// checked against the expected identifier. Offset-descending splices keep
 /// the earlier ranges valid; identifier tokens never overlap.
 ///
 /// # Errors
 ///
 /// [`RenameError::Stale`] when the disk text no longer matches the
-/// analyzed view (length drift, or an edit site whose bytes are not the
-/// identifier being renamed). A run without a target carries no edits, so
+/// analyzed view, or an edit site's bytes are not the identifier being
+/// renamed. A run without a target carries no edits, so
 /// the patch is the text itself.
 ///
 /// # Panics
@@ -438,11 +438,10 @@ pub fn patched_text(
         return Ok(disk_text.to_owned());
     }
     let path = engine.file_table().path(file).expect("edited file path");
-    // The length gate: the offsets belong to the analyzed text, so a disk
-    // text of a different byte length is drift by definition — refused
-    // before the conversions (which index the analyzed view) can misread.
-    let analyzed_len = engine.content(file).expect("edited file content").len();
-    if disk_text.len() != analyzed_len {
+    // The edit set belongs to the analyzed text: a disk text that differs
+    // at all is drift — refused, since an edit since the analysis may add
+    // or remove references the set does not know about.
+    if engine.content(file) != Some(disk_text.as_bytes()) {
         return Err(RenameError::Stale(path.to_owned()));
     }
     let old = target.name;
@@ -1236,7 +1235,7 @@ mod tests {
     }
 
     /// The drift refusal: a file rewritten after the analysis — different
-    /// length, or equal length with the identifier gone — refuses with
+    /// length, or any byte changed at equal length — refuses with
     /// [`RenameError::Stale`] instead of splicing stale offsets.
     #[test]
     fn patched_text_refuses_a_drifted_file() {
@@ -1255,6 +1254,15 @@ mod tests {
         ));
 
         std::fs::write(&a, "void FB() {}\n").expect("same-length rewrite");
+        let text = std::fs::read_to_string(&a).expect("read");
+        assert!(matches!(
+            patched_text(&run, file, &text, "gb"),
+            Err(RenameError::Stale(_))
+        ));
+
+        // Same length, the identifier still in place: any other byte
+        // changed is drift too.
+        std::fs::write(&a, "void fa() {;\n").expect("same-length rewrite");
         let text = std::fs::read_to_string(&a).expect("read");
         assert!(matches!(
             patched_text(&run, file, &text, "gb"),

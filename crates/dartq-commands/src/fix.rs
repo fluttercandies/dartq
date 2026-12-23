@@ -189,8 +189,8 @@ use dartq_plugin::{
 use dartq_pub::{PackageConfig, PackageConfigEntry};
 use dartq_scanner::{Keyword, TokenKind, TokenTable};
 use dartq_source::{
-    FileId, LineIndex, MAX_SOURCE_BYTES, SourceRange, byte_offset_to_utf16, normalize_path,
-    saturate_slot_u32, utf16_len_of, utf16_offset_to_byte,
+    ContentId, FileId, LineIndex, MAX_SOURCE_BYTES, SourceRange, byte_offset_to_utf16,
+    normalize_path, saturate_slot_u32, utf16_len_of, utf16_offset_to_byte,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_yaml::Value as Yaml;
@@ -432,6 +432,9 @@ pub struct PluginFix {
 #[derive(Debug, Clone)]
 pub struct FileFixSet {
     pub path: String,
+    /// The hash of the text every row was computed from: an apply writes
+    /// only while the file still holds exactly that text.
+    pub basis: ContentId,
     pub fixes: Vec<RuleFix>,
     pub plugin: Vec<PluginFix>,
 }

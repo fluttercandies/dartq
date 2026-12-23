@@ -9,6 +9,7 @@ use super::{
     parse_unit, rejection_notice, run, semantic_fix_diagnostics, stat_capacity_error,
     unit_features, utf16_len_of,
 };
+use dartq_source::content_hash;
 
 /// The fix source stage: validates the targets through discovery, then
 /// parses each file once through the lints layer's production entry and
@@ -115,7 +116,8 @@ pub fn collect_set_with_evidence(
     // The semantic source's engine check pass, before the per-file loop;
     // the synthesis evidence face and the import-synthesis harvest ride
     // the same pass.
-    let (semantic, evidence, import_contexts) = semantic_fix_diagnostics(&files, sdk, &fuse);
+    let (semantic, evidence, import_contexts, mut analyzed) =
+        semantic_fix_diagnostics(&files, sdk, &fuse);
     // The ignore-diagnostic face's dedup sets (one line row per line and
     // code, one file row per code) and the per-options-file codes the
     // third producer groups into its own file sets after the walk.
@@ -182,10 +184,17 @@ pub fn collect_set_with_evidence(
             eprintln!("{}", rejection_notice(path));
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
-            // Unreadable or non-UTF-8 target: nothing to patch — the apply
-            // face re-reads and reports on its own terms.
-            continue;
+        // A file the engine rows came from keeps the engine's text: every
+        // row of the set is computed from that one snapshot, which is what
+        // the apply stage compares the file against.
+        let text = match analyzed.remove(path) {
+            Some(text) => text,
+            None if !semantic_rows.is_empty() => continue,
+            None => match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                // Unreadable or non-UTF-8 target: nothing to patch.
+                Err(_) => continue,
+            },
         };
         if text.len() > MAX_SOURCE_BYTES {
             eprintln!("{}", rejection_notice(path));
@@ -277,6 +286,7 @@ pub fn collect_set_with_evidence(
         if !applied.is_empty() || !plugin.is_empty() {
             out.push(FileFixSet {
                 path: path.display().to_string(),
+                basis: content_hash(text.as_bytes()),
                 fixes: applied,
                 plugin,
             });
@@ -324,6 +334,7 @@ pub fn collect_set_with_evidence(
         if !fixes.is_empty() {
             out.push(FileFixSet {
                 path: file.display().to_string(),
+                basis: content_hash(options_text.as_bytes()),
                 fixes,
                 plugin: Vec::new(),
             });

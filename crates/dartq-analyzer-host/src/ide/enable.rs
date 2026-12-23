@@ -65,6 +65,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use dartq_source::{Replaced, replace_if_unchanged};
 use serde::{Deserialize, Serialize};
 
 /// The VS Code setting that names the language server's script.
@@ -373,6 +374,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     written
+}
+
+/// [`write_atomic`] for a file someone else edits too (an editor's
+/// settings, the user's config): the write lands only while the file still
+/// holds `original` (`None`: absent), so an edit made since the read
+/// survives and the run says so.
+fn write_over(path: &Path, original: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| io_error(parent, &error))?;
+    }
+    match replace_if_unchanged(path, original.map(str::as_bytes), bytes) {
+        Ok(Replaced::Written) => Ok(()),
+        Ok(Replaced::Changed) => Err(format!(
+            "{}: the file changed while dartq was editing it; run this again",
+            path.display()
+        )),
+        Err(error) => Err(io_error(path, &error)),
+    }
 }
 
 /// `enable`'s and `disable`'s exclusion: held until dropped.
@@ -898,10 +917,9 @@ fn apply(
         project: target.project.clone(),
     });
     state.save(paths)?;
-    write_atomic(file, text.as_bytes()).map_err(|error| {
+    write_over(file, original, text.as_bytes()).inspect_err(|_| {
         state.entries.retain(|entry| entry.file != file);
         let _ = state.save(paths);
-        io_error(file, &error)
     })
 }
 
@@ -1056,18 +1074,22 @@ pub fn enable(
 /// is written.
 struct Switch {
     on: bool,
+    /// The config as `plan` read it; `None` when absent.
+    original: Option<String>,
     text: String,
 }
 
 impl Switch {
     fn plan(paths: &Paths, validate: &dyn Fn(&str) -> Result<(), String>) -> Result<Self, String> {
         let at = |error: String| format!("{}: {error}", paths.config.display());
-        let config = read(&paths.config)?.unwrap_or_default();
+        let original = read(&paths.config)?;
+        let config = original.clone().unwrap_or_default();
         validate(&config).map_err(at)?;
         let text = yaml::set(&config, true).map_err(at)?;
         validate(&text).map_err(at)?;
         Ok(Self {
             on: yaml::get(&config) == Some(true),
+            original,
             text,
         })
     }
@@ -1078,9 +1100,12 @@ impl Switch {
         } else if dry_run {
             Ok("would set ide.enabled: true".to_owned())
         } else {
-            write_atomic(&paths.config, self.text.as_bytes())
-                .map(|()| "set ide.enabled: true".to_owned())
-                .map_err(|error| io_error(&paths.config, &error))
+            write_over(
+                &paths.config,
+                self.original.as_deref(),
+                self.text.as_bytes(),
+            )
+            .map(|()| "set ide.enabled: true".to_owned())
         };
         step(report, "config", verdict);
     }
@@ -1125,7 +1150,7 @@ fn revert(
             None => fs::remove_file(file).map_err(|error| io_error(file, &error))?,
             Some(backup) => {
                 let original = fs::read(backup).map_err(|error| io_error(backup, &error))?;
-                write_atomic(file, &original).map_err(|error| io_error(file, &error))?;
+                write_over(file, Some(&current), &original)?;
             }
         }
         return Ok(if entry.backup.is_none() {
@@ -1148,7 +1173,7 @@ fn revert(
     match reverted {
         None => Ok("not configured"),
         Some(text) => {
-            write_atomic(file, text.as_bytes()).map_err(|error| io_error(file, &error))?;
+            write_over(file, Some(&current), text.as_bytes())?;
             Ok("restored")
         }
     }
@@ -1231,10 +1256,8 @@ pub fn disable(machine: &Machine, purge: bool) -> Report {
         }
     };
     if yaml::get(&config) == Some(true) {
-        let off = yaml::set(&config, false).and_then(|text| {
-            write_atomic(&paths.config, text.as_bytes())
-                .map_err(|error| io_error(&paths.config, &error))
-        });
+        let off = yaml::set(&config, false)
+            .and_then(|text| write_over(&paths.config, Some(&config), text.as_bytes()));
         match off {
             Ok(()) => report.lines.push("config: set ide.enabled: false".into()),
             Err(error) => {

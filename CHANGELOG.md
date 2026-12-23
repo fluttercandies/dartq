@@ -141,6 +141,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The daemon's `served.json` and the IDE session's shared first-analysis
   wait record are written by rename, so a reader never sees half a file;
   the wait record goes with its session's endpoint.
+- `dartq fix` no longer overwrites an edit made to a file while it runs.
+  Every row of a file's set is computed from the one text the engine
+  analyzed (the lint and plugin rows read the file again, and a write in
+  between paired one text's diagnostics with another's edits), and the
+  apply writes only while the file still holds exactly that text: any
+  change since, a deletion included, reports the file's rows `stale` and
+  leaves it as it is, where an edit that left the anchors intact was
+  applied over. The write itself compares the file again and replaces it
+  by a rename, so a reader or a crash never sees half a file (a file with
+  other hard links, or another owner, is rewritten in place instead); a
+  file it creates must still be absent, and a read-only file is refused.
+  `dartq rename --write` refuses a file whose text differs from the
+  analyzed one at all (it compared lengths and the renamed sites) and
+  writes the same way, and so do `dartq init` and the `dartq ide`
+  edits of editor settings and `dartq.yaml`.
 
 ## [0.1.38] - 2026-12-22
 
