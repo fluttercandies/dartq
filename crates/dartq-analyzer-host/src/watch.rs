@@ -67,7 +67,8 @@
 //! under a link's spelling is never guessed. What no stream reports —
 //! the target of a link to a file changing (the event names the target,
 //! or nothing outside the watched trees), a dangling link's target
-//! appearing — is re-probed on every journal check
+//! appearing, a recorded file with other hard links written through a
+//! name elsewhere — is re-probed on every journal check
 //! ([`crate::snapshot::links_moved`]), and a probe that moved walks.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
@@ -248,9 +249,10 @@ pub(crate) enum WalkReason {
     /// The served root set changed (pool join/evict) — re-plan and
     /// re-walk once.
     Rebase,
-    /// A symbolic link the last walk met moved where no event reports it
-    /// (`crate::snapshot::links_moved`): a dangling one resolved, or a
-    /// file reached through one changed.
+    /// A link moved where no event reports it
+    /// (`crate::snapshot::links_moved`): a dangling symbolic link
+    /// resolved, or a file reached through one or with other hard links
+    /// changed.
     Links,
 }
 
@@ -3038,6 +3040,38 @@ mod tests {
                 .contains(&(tree.base.join("later"), tree.app.join("lib/later")))
         );
         assert_eq!(*freshness.snapshot(), oracle(&tree));
+        assert!(freshness.check(&tree.roots()).is_empty(), "quiet again");
+
+        drop(freshness);
+        fs::remove_dir_all(&tree.base).ok();
+    }
+
+    /// A recorded file with another hard link outside the watched trees,
+    /// written in place through that name, raises no event under them;
+    /// the journal check re-stats it and surfaces the edit through a walk.
+    #[cfg(unix)]
+    #[test]
+    fn hard_links_written_out_of_sight_surface() {
+        let _serial = serial();
+        let tree = Tree::build("hardlinks");
+        let file = tree.app.join("lib/h.dart");
+        fs::write(&file, "var h = 1;\n").expect("h");
+        let elsewhere = tree.base.join("h.dart");
+        fs::hard_link(&file, &elsewhere).expect("hard link");
+        let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
+        generous_wait(&mut freshness);
+        assert!(freshness.armed(), "the watcher arms over a real tree");
+        assert!(freshness.check(&tree.roots()).is_empty(), "quiet");
+
+        fs::write(&elsewhere, "var h = 'edited';\n").expect("write in place");
+        let diff = freshness.check(&tree.roots());
+        assert_eq!(diff.changed, vec![file], "the linked file changed");
+        assert_eq!(
+            freshness.last_check().walk_reason,
+            Some(WalkReason::Links),
+            "through a walk"
+        );
+        assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
         assert!(freshness.check(&tree.roots()).is_empty(), "quiet again");
 
         drop(freshness);

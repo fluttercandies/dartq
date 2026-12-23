@@ -51,6 +51,7 @@ MODES = {}
 HOME = os.path.join(WORK, 'home')
 PKG = os.path.join(WORK, 'pkg')
 CACHE = os.path.join(WORK, 'cache')
+HARD_LINK = os.path.join(WORK, 'h.dart')
 REAL_PUB_CACHE = os.environ.get('PUB_CACHE') or os.path.expanduser('~/.pub-cache')
 ENV = {
     'HOME': HOME,
@@ -152,6 +153,11 @@ def reset_fixture():
         write(rel, text)
     subprocess.run([DART, 'pub', 'get', '--offline'], cwd=PKG, check=True,
                    capture_output=True, env=ENV)
+    # A file with a second name outside the package (step 12b writes it).
+    write('lib/h.dart', 'int h = 1;\n')
+    if os.path.exists(HARD_LINK):
+        os.remove(HARD_LINK)
+    os.link(os.path.join(PKG, 'lib/h.dart'), HARD_LINK)
 
 
 # ---------------------------------------------------------------- editors
@@ -659,6 +665,12 @@ def scenario(kind, entry):
 
     os.remove(os.path.join(PKG, 'lib/c.dart'))
     step(kind, '12 file removed', True)
+
+    # Written in place through the name outside the package: no watcher
+    # hears of it, every check re-stats a file with other links.
+    with open(HARD_LINK, 'w') as handle:
+        handle.write('int h = "linked";\n')
+    step(kind, '12b hard link written elsewhere', True)
 
     with open(os.path.join(PKG, 'pubspec.yaml')) as handle:
         pubspec = handle.read()

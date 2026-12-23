@@ -105,6 +105,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an alias inside them). Every check re-probes them and walks when one
   moved — the resident daemon, the IDE route, and the daemon-less restore
   (the freshness archive format is now 2).
+- Freshness sees a recorded file with other hard links written in place
+  through a name outside the watched trees, which raises no event under
+  them: every check re-stats such files (only those) and walks when one
+  moved, so the resident daemon hands the server the change and the IDE
+  route pins it, where both kept the earlier answer.
 - The resident daemon restarts its analysis server for a change below a
   followed symbolic link to a folder, or when such a link appears, goes
   or is retargeted: the overlay it pushed under the target's spelling

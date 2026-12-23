@@ -1912,12 +1912,13 @@ pub(super) mod tests {
 
     /// The workspaces [`baseline_case`] walks, each set up before its
     /// session starts ([`prepare`]).
-    pub(in crate::ide) const BASELINE_CASES: [&str; 5] = [
+    pub(in crate::ide) const BASELINE_CASES: [&str; 6] = [
         "linked include",
         "outside linked include",
         "asset",
         "dangling link",
         "file link",
+        "hard link",
     ];
 
     /// Sets `root` up for one of [`BASELINE_CASES`].
@@ -1972,6 +1973,12 @@ pub(super) mod tests {
                 )
                 .expect("link");
             }
+            "hard link" => {
+                write(&root.join("lib/h.dart"), "int h = 1;\n");
+                std::fs::create_dir_all(base.join("outside3")).expect("dir");
+                std::fs::hard_link(root.join("lib/h.dart"), base.join("outside3/h.dart"))
+                    .expect("hard link");
+            }
             other => panic!("no case {other}"),
         }
     }
@@ -1980,7 +1987,8 @@ pub(super) mod tests {
     /// workspace: an options include reached through a link refuses from
     /// the start; an asset that vanishes, or a dangling link whose target
     /// appears with a Dart file, refuses once it happens; an edit of a
-    /// linked file's target answers. Every fallback — `oracle` — sees the
+    /// linked file's target, or of a hard-linked file through its name
+    /// outside the workspace, answers. Every fallback — `oracle` — sees the
     /// change.
     pub(in crate::ide) fn baseline_case(
         root: &Path,
@@ -2049,6 +2057,18 @@ pub(super) mod tests {
                 let linked = root.join("lib/olink.dart").display().to_string();
                 assert!(codes(&expected).iter().any(|(file, _)| *file == linked));
                 assert_eq!(ask().expect("an edited link target answers"), expected);
+            }
+            "hard link" => {
+                assert_eq!(first.expect("a hard-linked file answers"), oracle());
+                std::fs::write(base.join("outside3/h.dart"), "int h = 'bad';\n")
+                    .expect("write in place");
+                let expected = oracle();
+                let linked = root.join("lib/h.dart").display().to_string();
+                assert!(codes(&expected).iter().any(|(file, _)| *file == linked));
+                assert_eq!(
+                    ask().expect("a hard link written elsewhere answers"),
+                    expected
+                );
             }
             other => panic!("no case {other}"),
         }

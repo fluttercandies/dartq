@@ -314,17 +314,22 @@ pub(crate) fn moves(plan: &WalkPlan, path: &Path) -> bool {
     })
 }
 
-/// Whether a symbolic link the last walk met moved where no event under
-/// the watched trees reports it: a link that dangled resolves, or a
-/// file reached through a link no longer has the stat `snapshot` holds
-/// for it (its target was edited, replaced or removed). The caller
-/// walks: the take decides what the link reaches now.
+/// Whether a link moved where no event under the watched trees reports
+/// it: a symbolic link that dangled resolves, a file reached through a
+/// symbolic link no longer has the stat `snapshot` holds for it (its
+/// target was edited, replaced or removed), or neither has a recorded
+/// file with other hard links (written through a name elsewhere, whose
+/// event names that name alone). Only those files are re-stat'ed. The
+/// caller walks: the take decides what the link reaches now.
 pub(crate) fn links_moved(plan: &WalkPlan, snapshot: &Snapshot) -> bool {
     plan.dangling.iter().any(|link| fs::metadata(link).is_ok())
         || plan
             .linked_files
             .iter()
             .any(|file| stat(file) != snapshot.stat_of(file))
+        || snapshot
+            .entries()
+            .any(|(path, held)| held.linked() && stat(path).as_ref() != Some(held))
 }
 
 /// Whether `diff` — the change from a snapshot whose walk followed the
@@ -1486,6 +1491,41 @@ mod tests {
             merge_target(&plan, &root.join(".dart_tool/build/generated/w/lib/g.dart")),
             None
         );
+    }
+
+    /// A recorded file with another hard link outside the walked tree,
+    /// written in place through that name, moves the links; the same
+    /// write to a file with one name does not reach the probe.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_written_elsewhere_moves_the_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = fs::canonicalize(dir.path()).expect("canonical");
+        let root = base.join("app");
+        fs::create_dir_all(root.join("lib")).expect("dirs");
+        fs::write(root.join("pubspec.yaml"), "name: w\n").expect("pubspec");
+        fs::write(root.join("lib/a.dart"), "var a = 1;").expect("a");
+        fs::write(root.join("lib/b.dart"), "var b = 1;").expect("b");
+        let elsewhere = base.join("a.dart");
+        fs::hard_link(root.join("lib/a.dart"), &elsewhere).expect("hard link");
+        let (snapshot, plan) =
+            Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk"));
+        assert!(
+            snapshot
+                .stat_of(&root.join("lib/a.dart"))
+                .is_some_and(|s| s.linked())
+        );
+        assert!(plan.linked_files.is_empty(), "no symbolic link");
+        assert!(!links_moved(&plan, &snapshot), "quiet");
+
+        fs::write(&elsewhere, "var a = 'edited';").expect("write in place");
+        assert!(links_moved(&plan, &snapshot), "the other name's write");
+        let (snapshot, plan) =
+            Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk"));
+        assert!(!links_moved(&plan, &snapshot), "the walk records it");
+
+        fs::write(root.join("lib/b.dart"), "var b = 'edited';").expect("b");
+        assert!(!links_moved(&plan, &snapshot), "one name: the watcher's");
     }
 
     /// A change below a followed directory link's target, or a change of

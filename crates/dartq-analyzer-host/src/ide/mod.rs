@@ -161,6 +161,8 @@
 //!   the watched trees — so every check also re-stats the files the walk
 //!   reached through such a link, and one whose stat moved surfaces, after
 //!   the walk that records it, as a changed file: pinned like any other.
+//!   So does a recorded file with other hard links, written through a
+//!   name outside the watched trees: neither watcher hears of it.
 //!   A spelling the file system folds onto another (a
 //!   case-only rename on APFS or HFS+, a rename between Unicode
 //!   normalizations): the old name still opens the file, so the watcher

@@ -2,7 +2,8 @@
 # announces, under one live resident daemon: a `flutter.assets` file and
 # a `path` dependency's folder that vanish and come back (pubspec
 # validation checks them for existence), the target of a link to a file
-# edited outside the tree, a dangling link to a folder whose target
+# edited outside the tree, a file with a second hard link outside the
+# tree written in place through that name, a dangling link to a folder whose target
 # appears with a Dart file, and an options include reached through a
 # link to a folder, edited inside the tree and outside it. Then, with no
 # daemon up, an answered-turn record and the library cache that hit over
@@ -84,6 +85,9 @@ flutter:
   wf "$work/outside/o.dart" "int o = 1;
 "
   ln -s "$work/outside/o.dart" "$UNSEEN_APP/lib/olink.dart"
+  wf "$UNSEEN_APP/lib/h.dart" "int h = 1;
+"
+  ln "$UNSEEN_APP/lib/h.dart" "$work/outside/h.dart"
   ln -s ../../later_dir "$UNSEEN_APP/lib/later"
   export DARTQ_DART="$DARTQ_DART_SDK/bin/dart" DARTQ_IDE=0
   history_stop
@@ -103,6 +107,10 @@ flutter:
 "
   unseen_check file-link "a linked file's target outside the tree edited"
   unseen_code file-link invalid_assignment
+  wf "$work/outside/h.dart" "int h = 'bad';
+"
+  unseen_check hard-link "a hard-linked file written through its name outside the tree"
+  unseen_code hard-link lib/h.dart
   mkdir -p "$work/repo/later_dir"
   wf "$work/repo/later_dir/x.dart" "int later = 'bad';
 "
