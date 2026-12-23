@@ -1904,17 +1904,25 @@ pub(crate) fn render_cached(
     renderer: FaceRenderer,
 ) -> Option<(Wire, (u64, u64))> {
     let mut state = State::default();
-    for file in files {
-        let server = file.rows.len();
-        state.files.insert(
-            file.path,
-            FileErrors {
+    // The aimed files' row fragments are cut all at once; the render
+    // takes them as its own.
+    let files: Vec<(Arc<str>, FileErrors)> = files
+        .into_par_iter()
+        .map(|file| {
+            let aimed = aims.is_empty() || crate::covered(Path::new(&*file.path), aims);
+            let segs = aimed.then(|| file_seg(&file.path, &file.rows));
+            let errors = FileErrors {
+                server: file.rows.len(),
                 rows: file.rows,
-                server,
                 served: file.served,
-                segs: None,
-            },
-        );
+                segs,
+            };
+            (file.path, errors)
+        })
+        .collect();
+    state.files.reserve(files.len());
+    for (path, errors) in files {
+        state.files.insert(path, errors);
     }
     match face {
         Some(face) => {
