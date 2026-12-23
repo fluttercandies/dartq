@@ -63,17 +63,24 @@ pub(crate) fn dirs(
         .map(|(path, _)| path)
         .filter(|path| path.ends_with(".dart_tool/package_config.json"))
         .chain(packages);
-    let mut dirs: Vec<PathBuf> = configs
+    let dirs: Vec<PathBuf> = configs
         .flat_map(crate::snapshot::packages)
         .filter(|(root, _)| !local(root))
         .map(|(_, lib)| lib)
         .chain(std::iter::once(sdk_root.join("lib")))
         .collect();
+    outermost(dirs)
+}
+
+/// `dirs` sorted and deduplicated, a directory inside another left out.
+fn outermost(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.sort();
     dirs.dedup();
+    // Sorted by components, the dirs inside a kept one follow it before
+    // any other kept dir: only the last kept can hold the next.
     let mut kept: Vec<PathBuf> = Vec::with_capacity(dirs.len());
     for dir in dirs {
-        if !kept.iter().any(|outer| dir.starts_with(outer)) {
+        if kept.last().is_none_or(|outer| !dir.starts_with(outer)) {
             kept.push(dir);
         }
     }

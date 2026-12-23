@@ -103,6 +103,21 @@ fn only_a_variant_asset_moves_the_proof() {
     assert_ne!(proof(), gone, "another variant");
 }
 
+#[test]
+fn a_dir_inside_another_is_left_out() {
+    let dirs = [
+        "/c/b-c", "/c/b/x/y", "/a", "/c/b", "/a/z", "/c/b/x", "/c/bb", "/c/b",
+    ]
+    .map(PathBuf::from)
+    .to_vec();
+    assert_eq!(
+        super::outermost(dirs),
+        ["/a", "/c/b", "/c/b-c", "/c/bb"]
+            .map(PathBuf::from)
+            .to_vec()
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symlinked_dir_is_followed() {

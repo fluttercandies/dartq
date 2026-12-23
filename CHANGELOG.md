@@ -100,6 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds). This more than pays for the re-stat of every recorded file
   each check now makes. The daemon-less restore re-stats the recorded
   files while it waits for the event history instead of after it.
+- Finding the pinned folders no longer compares each package folder with
+  every other: with hundreds of packages that took 13 ms of every
+  daemon-less answer and of every live check.
 
 ### Fixed
 
