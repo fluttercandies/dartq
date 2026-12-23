@@ -91,7 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analysis server, misses the answer record and the library cache, and
   refuses the IDE session, where all of them kept the earlier
   `asset_does_not_exist`-family answer. A write into an existing asset or
-  asset folder moves nothing.
+  asset folder moves nothing. A pubspec whose checked paths dartq cannot
+  tell (it does not parse, or a number or boolean stands where a path is
+  read) refuses the IDE session and is never cached.
 - The IDE route: an options include reached through a symbolic link to a
   folder counts under the spelling the link resolves to, so its edit no
   longer goes unseen; such a session refuses from the start, and one whose
