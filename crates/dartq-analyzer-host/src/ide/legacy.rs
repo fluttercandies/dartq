@@ -1829,7 +1829,15 @@ pub(super) mod tests {
                 let expected = oracle();
                 assert_eq!(ask().expect("a new file answers"), expected);
                 if std::fs::metadata(root.join("lib/KASE.dart")).is_err() {
-                    eprintln!("skipped: a case-sensitive file system");
+                    // A case-sensitive file system: two names differing by
+                    // case are two files to the walk, the server and `dart
+                    // analyze` alike — nothing breaks.
+                    std::fs::write(root.join("lib/Kase.dart"), "int kase2 = 'K';\n")
+                        .expect("write");
+                    let expected = oracle();
+                    assert!(files(&expected).contains(&at("lib/Kase.dart")));
+                    assert_eq!(ask().expect("two names, two files"), expected);
+                    eprintln!("case-sensitive file system: two names differing by case answer");
                     return;
                 }
                 std::fs::rename(root.join("lib/kase.dart"), root.join("lib/Kase.dart"))

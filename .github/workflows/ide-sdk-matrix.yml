@@ -11,7 +11,10 @@
 #     where it may be and the answer equal to `dart analyze`;
 #   - other lines: the same scenario falls back at the version gate and
 #     still equals `dart analyze` (ide-parity.sh's auto mode tells which;
-#     the live tests skip with a "not a verified line" notice).
+#     the live tests skip with a "not a verified line" notice); a step
+#     whose fallback differs from `dart analyze` just as dartq does with
+#     the integration off is the resident path's (or the oracle's) on that
+#     line, reported as a warning, not a failure.
 # and on every SDK, `tools/ide-upstream check` compares the upstream facts
 # the proof rests on (tools/ide-upstream/facts.yaml) with the SDK's source
 # and the analysis_server_plugin its plugin isolate resolves: a value no
@@ -141,8 +144,9 @@ jobs:
           cargo test -p dartq-analyzer-host --lib -- --ignored --test-threads=1 --nocapture \
             ide::legacy::tests::live ide::lsp::tests::live ide::offload_live \
             ide::enable::tests::the_trampoline sidecar::live 2>&1 | tee "$LOGS/live.log"
-          # The signal test has no version gate of its own (it needs a
-          # verified line's plugin fixture): run it where the live tests ran.
+          # The signal test has no version gate of its own (on a sidecar
+          # line it needs that line's plugin fixture): run it where the live
+          # tests ran.
           if grep -q 'is not a verified line' "$LOGS/live.log"; then
             echo "::notice::ide_proxy_signals not run: Dart $VERSION is not a verified line"
           else
@@ -160,11 +164,14 @@ jobs:
           esac
           # A skip is a pass to cargo: say which ones happened, and fail on
           # any skip that is not the version gate's (a missing dart, a
-          # missing SDK, a missing scenario input).
-          grep -E '^skipped: ' "$LOGS/live.log" | sort | uniq -c | while read -r count line; do
-            echo "::notice::$count x $line"
-          done
-          if grep -E '^skipped: ' "$LOGS/live.log" \
+          # missing SDK, a missing scenario input). Under --nocapture a
+          # skip prints after its `test <name> ... ` prefix, and a run may
+          # skip nothing.
+          { grep -oE 'skipped: .*$' "$LOGS/live.log" || true; } | sort | uniq -c \
+            | while read -r count line; do
+              echo "::notice::$count x $line"
+            done
+          if grep -oE 'skipped: .*$' "$LOGS/live.log" \
               | grep -vE 'is not a verified line|is not 3\.[0-9]+$|no DARTQ_SETTLE_BENCH' >/dev/null; then
             echo "::error::a live test skipped for a reason other than the version gate"
             exit 1
@@ -175,6 +182,10 @@ jobs:
           set -euo pipefail
           bash scripts/ide-parity.sh both target/release/dartq "$(command -v dart)" 2>&1 | tee "$LOGS/parity.log"
           grep -E '^modes: ' "$LOGS/parity.log" | sed 's/^/::notice::/'
+          # On a line refused at the version gate, a step whose answer
+          # differs from `dart analyze` exactly as dartq's own answer with
+          # the integration off does is not the IDE route's: informational.
+          { grep -E '^note: ' "$LOGS/parity.log" || true; } | sed 's/^note: /::warning::/'
       - name: Upstream facts (tools/ide-upstream)
         if: always()
         env:

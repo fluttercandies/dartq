@@ -14,7 +14,7 @@ analyzer.line-info	sdk:pkg/analyzer/lib/source/line_info.dart#LineInfo	6e65b87c5
 analyzer.line-info	sdk:pkg/analyzer/lib/source/line_info.dart#LineInfo	c3a9144eab41af2f	same	3.11.6	3.12 added helper methods (lineNumberDifference, onSameLine, getOffsetForLine); fromContent/getLocation unchanged
 analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	003a8e4830c18da9	same	3.10.9	reporter API differs; same diagnostics on the same forms
 analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	1108472d458052e7	verified	3.11.6,3.12.2	
-analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	absent	pending	3.13.7	
+analyzer.plugins-options-validator	sdk:pkg/analyzer/lib/src/analysis_options/options_file_validator.dart#_PluginsOptionsValidator	71e148598e348021	verified	3.13.7	moved to analysis_options_parse_model.dart _ParsedPluginsData; now also validates plugin diagnostics values (a map of legal severities), git maps and dependency_overrides: admit.rs refuses diagnostics values it reports on, git, hosted and dependency_overrides
 analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	9c412cdd03a3d30b	same	3.11.6	_FileChange renamed
 analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	a367daa3bbce7b82	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
 analyzer.scheduler-run	sdk:pkg/analyzer/lib/src/dart/analysis/driver.dart#AnalysisDriver/changeFile	d15d4c00a78ff1b1	same	3.10.9,3.9.4	_FileChange renamed; signature bookkeeping absent (fine-deps only)
@@ -48,7 +48,7 @@ legacy.update-content	sdk:pkg/analysis_server/lib/src/legacy_analysis_server.dar
 lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	44076656c158f089	verified	3.11.6,3.12.2	
 lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	5a79399b5ceafcfd	same	3.13.7,3.14.0-296.0.dev,3.14.5	notifyDeclarationsTracker removed
 lsp.after-overlay-changed	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/_afterOverlayChanged	6f758e2cf75b814b	same	3.10.9,3.9.4	no precomputedNewContentForChange; still changeFile + plugin notify only
-lsp.code-action-literal	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/abstract_code_actions_producer.dart#AbstractCodeActionsProducer/createCodeActionLiteral	absent	pending	3.13.7	
+lsp.code-action-literal	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/abstract_code_actions_producer.dart#AbstractCodeActionsProducer/createCodeActionLiteral	02a5bd1aa595ad3a	verified	3.11.6,3.12.2,3.13.7	
 lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/_computeActions	7c6774d1ba4b3877	same	3.10.9,3.11.6,3.9.4	performance child operations only
 lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/_computeActions	a169431fa34ac8dd	verified	3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5	
 lsp.code-action-merge	sdk:pkg/analysis_server/lib/src/lsp/handlers/code_actions/code_action_computer.dart#CodeActionComputer/shouldIncludeAnyOfKind	f3f8f4f2da69a28e	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
@@ -116,7 +116,7 @@ lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_serve
 lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	2a815f6073c2d941	same	3.9.4	constructor parameters; plugin subscription behind AnalysisServer.supportsPlugins
 lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	6bb478b9a9e88b8f	same	3.11.6	constructor parameters only; status still from analysisDriverScheduler.events
 lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	a4dee849903f9627	same	3.10.9	constructor parameters only
-lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	absent	pending	3.13.7	
+lsp.status-from-scheduler	sdk:pkg/analysis_server/lib/src/lsp/lsp_analysis_server.dart#LspAnalysisServer/LspAnalysisServer	a0d133b792f7d967	same	3.13.7	declaring constructor new( (3.13 syntax); body token-identical: status still from analysisDriverScheduler.events
 lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createPlainWorkspaceEdit	4b2d0efe7b9c308e	verified	3.10.9,3.11.6,3.12.2,3.13.7,3.14.0-296.0.dev,3.14.5,3.9.4	
 lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createWorkspaceEdit	0cc8139ceb634c11	verified	3.13.7,3.14.0-296.0.dev,3.14.5	3.13 proof (lsp_plugins Caps::of): standard snippet edit preferred
 lsp.workspace-edit	sdk:pkg/analysis_server/lib/src/lsp/mapping.dart#createWorkspaceEdit	a1e2a6db7c3d50e9	verified	3.10.9,3.11.6,3.12.2,3.9.4	

@@ -7,7 +7,8 @@
 //! * a top-level `plugins:` map in the context root's options file (the
 //!   nearest `analysis_options.yaml` above every analysis root), each
 //!   value a version string or a map of `path`/`version`/`diagnostics`
-//!   with exactly one source — the forms `_PluginsOptionsValidator`
+//!   with exactly one source, `diagnostics` a map of legal severities —
+//!   the forms `_PluginsOptionsValidator` (3.13: `_ParsedPluginsData`)
 //!   accepts silently, so blanking the section changes no diagnostic of
 //!   the options file itself;
 //! * no `plugins:` anywhere on that file's `include:` chain, no legacy
@@ -238,7 +239,12 @@ fn source_of(name: &str, map: &Mapping, base: &Path) -> Result<Source, String> {
     for (key, value) in map {
         let key = key.as_str().unwrap_or_default();
         let next = match (key, value) {
-            ("diagnostics", _) => continue,
+            ("diagnostics", diagnostics) if silent(diagnostics) => continue,
+            ("diagnostics", _) => {
+                return Err(format!(
+                    "plugin {name}: diagnostics the options validator reports on"
+                ));
+            }
             ("version", Value::String(constraint)) => Source::Version(constraint.clone()),
             ("path", Value::String(path)) => Source::Path(normalize(&base.join(path))),
             _ => return Err(format!("plugin {name}: unsupported key {key:?}")),
@@ -248,6 +254,31 @@ fn source_of(name: &str, map: &Mapping, base: &Path) -> Result<Source, String> {
         }
     }
     source.ok_or_else(|| format!("plugin {name}: no source"))
+}
+
+/// Whether a plugin's `diagnostics` value is one no validator reports on:
+/// a map whose every value is a scalar naming a legal severity, case
+/// aside — `ignore`, `false`, `true`, `error`, `info`, `warning`. Up to
+/// 3.12 the value is not validated; 3.13's `_ParsedPluginsData.
+/// _validateDiagnostics` reports anything else
+/// (`errorProcessorLegalValues`).
+fn silent(diagnostics: &Value) -> bool {
+    const LEGAL: [&str; 6] = ["ignore", "false", "true", "error", "info", "warning"];
+    let Value::Mapping(map) = diagnostics else {
+        return false;
+    };
+    map.values().all(|value| {
+        let value = match value {
+            Value::Tagged(tagged) => &tagged.value,
+            other => other,
+        };
+        let text = match value {
+            Value::String(text) => text.to_lowercase(),
+            Value::Bool(flag) => flag.to_string(),
+            _ => return false,
+        };
+        LEGAL.contains(&text.as_str())
+    })
 }
 
 /// `path.normalize`: `.` dropped, `..` folded, no symlink resolution —
@@ -794,6 +825,30 @@ mod tests {
                 vec![(
                     "analysis_options.yaml",
                     "plugins:\n  a:\n    diagnostics: {}\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "diagnostics not a map",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    path: p\n    diagnostics:\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "an illegal severity",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    path: p\n    diagnostics:\n      r: loud\n".into(),
+                )],
+                vec![""],
+            ),
+            (
+                "a severity that is not a scalar",
+                vec![(
+                    "analysis_options.yaml",
+                    "plugins:\n  a:\n    path: p\n    diagnostics:\n      r: [error]\n".into(),
                 )],
                 vec![""],
             ),

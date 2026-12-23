@@ -3,10 +3,12 @@
 //! takes the stock analysis server and the plugin sidecar's host with it
 //! (the guard reaps what the proxy watched).
 //!
-//! Run with `XDG_CACHE_HOME` set to a scratch directory, a Dart 3.12 or
-//! 3.13 `dart` on `PATH`, and that line's plugin dependencies in the pub
-//! cache: `analysis_server_plugin` 0.3.14, `analyzer` 12.1.0 and
-//! `analyzer_plugin` 0.14.8 (3.12); 0.3.26, 14.7.0 and 0.14.20 (3.13).
+//! Run with `XDG_CACHE_HOME` set to a scratch directory, a Dart 3.11, 3.12
+//! or 3.13 `dart` on `PATH`, and the sidecar line's plugin dependencies in
+//! the pub cache: `analysis_server_plugin` 0.3.14, `analyzer` 12.1.0 and
+//! `analyzer_plugin` 0.14.8 (3.12); 0.3.26, 14.7.0 and 0.14.20 (3.13). On
+//! 3.11, which has no sidecar, the workspace configures no plugin and the
+//! proxy takes its server alone along.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -37,8 +39,14 @@ fn dart_line() -> (u32, u32) {
     (parts.next().expect("major"), parts.next().expect("minor"))
 }
 
+/// Whether the `PATH` dart's line runs the plugin sidecar.
+fn sidecar_line() -> bool {
+    matches!(dart_line(), (3, 12 | 13))
+}
+
 /// A workspace whose path plugin the sidecar admits: the 3.12 offload
-/// fixture, or the 0.3.26 one on 3.13.
+/// fixture, or the 0.3.26 one on 3.13; on a line without the sidecar, one
+/// with no plugin.
 fn workspace() -> PathBuf {
     let base = std::fs::canonicalize(tempfile::tempdir().expect("tmp").keep()).expect("real");
     let (name, dir) = if dart_line() == (3, 12) {
@@ -64,12 +72,14 @@ fn workspace() -> PathBuf {
         &root.join(".dart_tool/package_config.json"),
         r#"{"configVersion":2,"packages":[{"name":"ws","rootUri":"../","packageUri":"lib/","languageVersion":"3.9"}]}"#,
     );
-    write(
-        &root.join("analysis_options.yaml"),
-        &format!(
-            "plugins:\n  {name}:\n    path: ../{name}\n    diagnostics:\n      no_bools: true\n"
-        ),
-    );
+    if sidecar_line() {
+        write(
+            &root.join("analysis_options.yaml"),
+            &format!(
+                "plugins:\n  {name}:\n    path: ../{name}\n    diagnostics:\n      no_bools: true\n"
+            ),
+        );
+    }
     write(&root.join("lib/a.dart"), "bool flag = true;\n");
     root
 }
@@ -103,17 +113,20 @@ fn command(pid: u32) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// The proxy over `root`, once its server and its sidecar host run.
+/// The `PATH` dart.
+fn path_dart() -> String {
+    let out = Command::new("sh")
+        .args(["-c", "command -v dart"])
+        .output()
+        .expect("dart");
+    String::from_utf8(out.stdout).expect("UTF-8")
+}
+
+/// The proxy over `root`, once its server — and on a sidecar line its
+/// sidecar host — run.
 #[allow(clippy::zombie_processes, reason = "the caller signals and waits")]
-fn started(root: &Path) -> (Child, u32, u32) {
-    let dart = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "command -v dart"])
-            .output()
-            .expect("dart")
-            .stdout,
-    )
-    .expect("UTF-8");
+fn started(root: &Path) -> (Child, Vec<u32>) {
+    let dart = path_dart();
     let mut proxy = Command::new(env!("CARGO_BIN_EXE_dartq"))
         .args([
             "ide",
@@ -187,6 +200,7 @@ fn started(root: &Path) -> (Child, u32, u32) {
             }
         }
     });
+    let sidecar = sidecar_line();
     let deadline = Instant::now() + Duration::from_mins(10);
     loop {
         let kids = children(proxy.id());
@@ -198,8 +212,10 @@ fn started(root: &Path) -> (Child, u32, u32) {
             .iter()
             .copied()
             .find(|pid| command(*pid).contains("language-server"));
-        if let (Some(server), Some(host)) = (server, host) {
-            return (proxy, server, host);
+        if let Some(server) = server
+            && (host.is_some() || !sidecar)
+        {
+            return (proxy, std::iter::once(server).chain(host).collect());
         }
         assert!(
             Instant::now() < deadline,
@@ -218,7 +234,7 @@ fn reaped(pids: &[u32]) {
 }
 
 #[test]
-#[ignore = "drives a Dart 3.12 or 3.13 language server and a plugin sidecar; see the file docs"]
+#[ignore = "drives a Dart 3.11, 3.12 or 3.13 language server and a plugin sidecar; see the file docs"]
 fn a_signalled_proxy_takes_its_server_and_sidecar_along() {
     assert!(
         std::env::var_os("XDG_CACHE_HOME").is_some(),
@@ -226,10 +242,10 @@ fn a_signalled_proxy_takes_its_server_and_sidecar_along() {
     );
     let root = workspace();
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        let (mut proxy, server, host) = started(&root);
+        let (mut proxy, pids) = started(&root);
         // SAFETY: a plain kill of the child this test spawned.
         unsafe { libc::kill(proxy.id().cast_signed(), signal) };
         let _ = proxy.wait();
-        reaped(&[server, host]);
+        reaped(&pids);
     }
 }
