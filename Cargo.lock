@@ -751,6 +751,7 @@ version = "0.1.39"
 dependencies = [
  "blake3",
  "hex",
+ "libc",
  "memchr",
  "memmap2",
  "parking_lot",

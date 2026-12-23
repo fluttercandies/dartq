@@ -25,10 +25,13 @@ pub enum Replaced {
 /// The new content goes to a synced sibling first, the file is re-read
 /// and compared byte for byte, and a rename puts the sibling in place:
 /// a reader, or a crash, sees the old file or the new one. A symlink is
-/// written through, and the permissions stay. A file with other hard
-/// links, or owned by someone else, cannot be renamed over without
-/// breaking the links or the ownership; it is compared and rewritten in
-/// place through one descriptor instead. A creation links the synced
+/// written through, and the permission bits stay. A rename would lose
+/// what the file is beyond its bytes and permission bits — other hard
+/// links, another owner, extended attributes (a Finder tag, a quarantine
+/// mark), an access control list — and cannot happen where the folder
+/// takes no new file or the file may not be deleted; such a file is
+/// compared and rewritten in place through one descriptor instead, which
+/// a crash midway can leave half written. A creation links the synced
 /// sibling into place, which fails when the name exists.
 ///
 /// What no compare-then-write can exclude without the other writer's
@@ -54,36 +57,54 @@ pub fn replace_if_unchanged(
         }
         Err(error) => return Err(error),
     };
-    let parent = real.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = sibling(&real, parent);
+    match expected {
+        Some(expected) => replace(&real, expected, contents),
+        None => create(&real, contents),
+    }
+}
+
+fn create(real: &Path, contents: &[u8]) -> io::Result<Replaced> {
+    let (tmp, mut file) = sibling(real)?;
     let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
         file.write_all(contents)?;
-        let Some(expected) = expected else {
-            file.sync_all()?;
-            return match fs::hard_link(&tmp, &real) {
-                Ok(()) => Ok(Replaced::Written),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Changed),
-                Err(error) => Err(error),
-            };
-        };
-        let current = fs::metadata(&real)?;
-        // A file this process may not write stays as it is, whatever the
-        // folder allows: the open is the permission check.
-        drop(fs::OpenOptions::new().write(true).open(&real)?);
-        if !renamable(&current, &file.metadata()?) {
-            return rewrite_in_place(&real, expected, contents);
+        file.sync_all()?;
+        match fs::hard_link(&tmp, real) {
+            Ok(()) => Ok(Replaced::Written),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(Replaced::Changed),
+            Err(error) => Err(error),
         }
+    })();
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced> {
+    // A file this process may not write stays as it is, whatever the
+    // folder allows: the open is the permission check.
+    let target = fs::OpenOptions::new().write(true).open(real)?;
+    let current = target.metadata()?;
+    if has_extended_metadata(&target, real) {
+        return rewrite_in_place(real, expected, contents);
+    }
+    let (tmp, mut file) = match sibling(real) {
+        Ok(sibling) => sibling,
+        // The folder takes no new file; the file itself is writable.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return rewrite_in_place(real, expected, contents);
+        }
+        Err(error) => return Err(error),
+    };
+    let result = (|| {
+        if !renamable(&current, &file.metadata()?) {
+            return rewrite_in_place(real, expected, contents);
+        }
+        file.write_all(contents)?;
         file.set_permissions(current.permissions())?;
         file.sync_all()?;
-        if fs::read(&real)? != expected {
+        if fs::read(real)? != expected {
             return Ok(Replaced::Changed);
         }
-        fs::rename(&tmp, &real)?;
-        Ok(Replaced::Written)
+        renamed(fs::rename(&tmp, real), real, expected, contents)
     })();
     // After a rename the sibling name is gone; every other outcome leaves
     // it behind.
@@ -91,18 +112,41 @@ pub fn replace_if_unchanged(
     result
 }
 
-/// A fresh sibling name next to `real`: the process id and a counter keep
+/// The rename's outcome: one the file or its folder refuses (the file
+/// may not be deleted) falls back to the in-place write.
+fn renamed(
+    renamed: io::Result<()>,
+    real: &Path,
+    expected: &[u8],
+    contents: &[u8],
+) -> io::Result<Replaced> {
+    match renamed {
+        Ok(()) => Ok(Replaced::Written),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            rewrite_in_place(real, expected, contents)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A fresh sibling next to `real`: the process id and a counter keep
 /// concurrent writers (threads, processes) apart, `create_new` the rest.
-fn sibling(real: &Path, parent: &Path) -> PathBuf {
+fn sibling(real: &Path) -> io::Result<(PathBuf, fs::File)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    let parent = real.parent().unwrap_or_else(|| Path::new("."));
     let name = real
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    parent.join(format!(
+    let tmp = parent.join(format!(
         ".{name}.dartq-{}-{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ))
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    Ok((tmp, file))
 }
 
 /// Whether a rename keeps what the file is: no other hard links, and the
@@ -118,7 +162,80 @@ fn renamable(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     true
 }
 
-/// The in-place arm: one descriptor reads, compares and rewrites.
+/// Whether the file carries extended attributes or an access control
+/// list, which a renamed sibling would not. The attributes the system
+/// gives every new file (macOS's `com.apple.provenance`, `security.selinux`
+/// on Linux) do not count; a list that cannot be read counts.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+fn has_extended_metadata(file: &fs::File, real: &Path) -> bool {
+    use std::os::fd::AsRawFd as _;
+    const SYSTEM_GIVEN: [&[u8]; 2] = [b"com.apple.provenance", b"security.selinux"];
+    let fd = file.as_raw_fd();
+    let list = |buf: &mut [u8]| {
+        // Safety: `fd` is open for the call; `buf` is valid for writes
+        // of its length (a null pointer with length 0 asks for the size).
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        #[cfg(target_os = "macos")]
+        let len = unsafe { libc::flistxattr(fd, ptr, buf.len(), 0) };
+        #[cfg(not(target_os = "macos"))]
+        let len = unsafe { libc::flistxattr(fd, ptr, buf.len()) };
+        usize::try_from(len).map_err(|_| io::Error::last_os_error())
+    };
+    let names = list(&mut []).and_then(|len| {
+        let mut buf = vec![0; len];
+        let len = list(&mut buf)?;
+        buf.truncate(len);
+        Ok(buf)
+    });
+    let attributes = match names {
+        Ok(names) => names
+            .split(|&byte| byte == 0)
+            .any(|name| !name.is_empty() && !SYSTEM_GIVEN.contains(&name)),
+        Err(error) => error
+            .raw_os_error()
+            .is_none_or(|code| code != libc::ENOTSUP && code != libc::EOPNOTSUPP),
+    };
+    attributes || has_acl(real)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+fn has_extended_metadata(_: &fs::File, _: &Path) -> bool {
+    false
+}
+
+/// macOS keeps a file's access control list outside its listed extended
+/// attributes; Linux lists it among them.
+#[cfg(target_os = "macos")]
+fn has_acl(real: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(path) = std::ffi::CString::new(real.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // Safety: `path` is NUL-terminated; COPYFILE_CHECK copies nothing and
+    // takes no destination or state.
+    let found = unsafe {
+        libc::copyfile(
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_CHECK | libc::COPYFILE_ACL,
+        )
+    };
+    found != 0
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn has_acl(_: &Path) -> bool {
+    false
+}
+
+/// The in-place arm: one descriptor reads, compares and rewrites. A
+/// crash during the write can leave the file half written; the content
+/// is complete in memory, so that window is the one write.
 fn rewrite_in_place(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced> {
     let mut file = fs::OpenOptions::new().read(true).write(true).open(real)?;
     let mut current = Vec::with_capacity(expected.len());
@@ -163,11 +280,19 @@ mod tests {
         let dir = scratch("expected");
         let file = dir.join("a.dart");
         fs::write(&file, "old").expect("seed");
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&file).expect("stat"));
         assert_eq!(
             replace_if_unchanged(&file, Some(b"old"), b"new").expect("write"),
             Replaced::Written
         );
         assert_eq!(fs::read(&file).expect("read"), b"new");
+        // A plain file is replaced by the rename, not rewritten in place.
+        #[cfg(unix)]
+        assert_ne!(
+            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&file).expect("stat")),
+            inode
+        );
         // A concurrent writer's bytes stand.
         fs::write(&file, "theirs").expect("theirs");
         assert_eq!(
@@ -252,6 +377,168 @@ mod tests {
         );
         assert_eq!(fs::read(&locked).expect("read"), b"old");
         assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Sets the extended attribute `name` on `path`; `false` where the
+    /// file system takes none.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn set_xattr(path: &Path, name: &str) -> bool {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        let name = std::ffi::CString::new(name).expect("name");
+        // Safety: both strings are NUL-terminated; the value is 3 bytes.
+        #[cfg(target_os = "macos")]
+        let set = unsafe {
+            libc::setxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                b"tag".as_ptr().cast(),
+                3,
+                0,
+                0,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let set =
+            unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), b"tag".as_ptr().cast(), 3, 0) };
+        set == 0
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        let name = std::ffi::CString::new(name).expect("name");
+        let mut value = [0u8; 16];
+        // Safety: both strings are NUL-terminated; `value` is writable.
+        #[cfg(target_os = "macos")]
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let len = unsafe {
+            libc::getxattr(
+                path.as_ptr(),
+                name.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
+        usize::try_from(len).ok().map(|len| value[..len].to_vec())
+    }
+
+    /// A file with an extended attribute keeps it, and its inode: the
+    /// write goes in place, compared like any other.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn extended_attributes_survive() {
+        use std::os::unix::fs::MetadataExt as _;
+        let name = if cfg!(target_os = "macos") {
+            "com.example.tag"
+        } else {
+            "user.dartq-test"
+        };
+        let dir = scratch("xattr");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        if !set_xattr(&file, name) {
+            eprintln!("no extended attributes on this file system; skipped");
+            fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let inode = fs::metadata(&file).expect("stat").ino();
+        assert_eq!(
+            replace_if_unchanged(&file, Some(b"old"), b"new").expect("write"),
+            Replaced::Written
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert_eq!(get_xattr(&file, name).as_deref(), Some(b"tag".as_slice()));
+        assert_eq!(fs::metadata(&file).expect("stat").ino(), inode);
+        assert_eq!(
+            replace_if_unchanged(&file, Some(b"old"), b"x").expect("write"),
+            Replaced::Changed
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A file whose access control list denies its deletion (which a
+    /// rename over it is) is written in place, the list kept.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn access_control_lists_survive() {
+        let dir = scratch("acl");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("chmod")
+                .args(args)
+                .arg(&file)
+                .status()
+                .expect("chmod");
+            assert!(status.success(), "chmod {args:?}");
+        };
+        chmod(&["+a", "everyone deny delete"]);
+        let written = replace_if_unchanged(&file, Some(b"old"), b"new");
+        let kept = has_acl(&file);
+        chmod(&["-N"]);
+        assert_eq!(written.expect("write"), Replaced::Written);
+        assert!(kept, "the list stays");
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert!(!has_acl(&file), "a file without a list reads as one");
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A writable file in a folder that takes no new file is written in
+    /// place.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_folder_writes_in_place() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("rofolder");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("chmod");
+        let written = replace_if_unchanged(&file, Some(b"old"), b"new");
+        let stale = replace_if_unchanged(&file, Some(b"old"), b"x");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("restore");
+        assert_eq!(written.expect("write"), Replaced::Written);
+        assert_eq!(stale.expect("write"), Replaced::Changed);
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A rename refused for want of permission writes in place, after the
+    /// same comparison.
+    #[test]
+    fn refused_rename_writes_in_place() {
+        let dir = scratch("refused");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        let refused = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(
+            renamed(refused(), &file, b"old", b"new").expect("write"),
+            Replaced::Written
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert_eq!(
+            renamed(refused(), &file, b"old", b"x").expect("write"),
+            Replaced::Changed
+        );
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        let other = renamed(Err(io::Error::other("disk")), &file, b"new", b"x");
+        assert_eq!(other.expect_err("other").kind(), io::ErrorKind::Other);
         fs::remove_dir_all(&dir).ok();
     }
 }
