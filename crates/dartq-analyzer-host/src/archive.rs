@@ -242,12 +242,7 @@ fn replayed(
         .map(|path| spelled(&next.streams, path))
         .collect();
     let named = dirty.clone();
-    dirty.extend(
-        snapshot
-            .entries()
-            .filter(|(_, stat)| stat.linked())
-            .map(|(path, _)| path.to_path_buf()),
-    );
+    dirty.extend(crate::snapshot::unseen_moves(&snapshot));
     dirty.sort_unstable();
     dirty.dedup();
     let unwatched = crate::watch::unwatched_of(&plan);
@@ -417,12 +412,9 @@ pub(crate) fn quiet_since(mark: &Mark, plan: &WalkPlan, snapshot: &Snapshot) -> 
             crate::snapshot::stat(config).map(|stat| stat.identity())
                 == snapshot.stat_of(config).map(|stat| stat.identity())
         });
-        let linked = snapshot
-            .entries()
-            .filter(|(_, stat)| stat.linked())
-            .all(|(path, stat)| {
-                crate::snapshot::stat(path).map(|now| now.identity()) == Some(stat.identity())
-            });
+        // Any recorded file, through a hard link made before the walk or
+        // since, can have moved with no event.
+        let linked = crate::snapshot::unseen_moves(snapshot).is_empty();
         (!moved && configs && linked).then_some(next)
     }
     #[cfg(not(target_os = "macos"))]

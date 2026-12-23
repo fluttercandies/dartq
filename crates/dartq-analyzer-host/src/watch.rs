@@ -67,9 +67,12 @@
 //! under a link's spelling is never guessed. What no stream reports —
 //! the target of a link to a file changing (the event names the target,
 //! or nothing outside the watched trees), a dangling link's target
-//! appearing, a recorded file with other hard links written through a
-//! name elsewhere — is re-probed on every journal check
-//! ([`crate::snapshot::links_moved`]), and a probe that moved walks.
+//! appearing — is re-probed on every journal check
+//! ([`crate::snapshot::links_moved`]), and a probe that moved walks. A
+//! recorded file written through a hard link elsewhere (one made before
+//! the walk or since) raises no event either: every check re-stats every
+//! recorded file, and those that moved join the merge
+//! ([`crate::snapshot::unseen_moves`]).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::fs;
@@ -1460,6 +1463,9 @@ impl Freshness {
         let mut dirty = dirty;
         let consumed = std::mem::take(&mut self.carry_dirs);
         dirty.extend(consumed.iter().cloned());
+        // A file written through a name outside the watched trees (a hard
+        // link made before the walk or since) moves with no event.
+        dirty.extend(crate::snapshot::unseen_moves(&self.snapshot));
         let (diff, merged) = self
             .snapshot
             .take_into(&mut self.plan, &dirty, &self.unwatched, true);
@@ -3046,9 +3052,10 @@ mod tests {
         fs::remove_dir_all(&tree.base).ok();
     }
 
-    /// A recorded file with another hard link outside the watched trees,
-    /// written in place through that name, raises no event under them;
-    /// the journal check re-stats it and surfaces the edit through a walk.
+    /// A recorded file with another hard link outside the watched trees
+    /// — one there before the daemon started or made since — written in
+    /// place through that name, raises no event under them; the journal
+    /// check re-stats every recorded file and merges the edit, no walk.
     #[cfg(unix)]
     #[test]
     fn hard_links_written_out_of_sight_surface() {
@@ -3056,6 +3063,8 @@ mod tests {
         let tree = Tree::build("hardlinks");
         let file = tree.app.join("lib/h.dart");
         fs::write(&file, "var h = 1;\n").expect("h");
+        let later = tree.app.join("lib/l.dart");
+        fs::write(&later, "var l = 1;\n").expect("l");
         let elsewhere = tree.base.join("h.dart");
         fs::hard_link(&file, &elsewhere).expect("hard link");
         let mut freshness = Freshness::new(&tree.roots(), None, &tree.sdk);
@@ -3066,11 +3075,17 @@ mod tests {
         fs::write(&elsewhere, "var h = 'edited';\n").expect("write in place");
         let diff = freshness.check(&tree.roots());
         assert_eq!(diff.changed, vec![file], "the linked file changed");
-        assert_eq!(
-            freshness.last_check().walk_reason,
-            Some(WalkReason::Links),
-            "through a walk"
-        );
+        assert_eq!(freshness.last_check().walk_reason, None, "merged, no walk");
+        assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
+        assert!(freshness.check(&tree.roots()).is_empty(), "quiet again");
+
+        // A link made while the daemon runs, to a file with one name.
+        let made = tree.base.join("l.dart");
+        fs::hard_link(&later, &made).expect("a later hard link");
+        assert!(freshness.check(&tree.roots()).is_empty(), "no edit yet");
+        fs::write(&made, "var l = 'edited';\n").expect("write through it");
+        let diff = freshness.check(&tree.roots());
+        assert_eq!(diff.changed, vec![later], "written through the later link");
         assert_eq!(*freshness.snapshot(), oracle(&tree), "journal == walk");
         assert!(freshness.check(&tree.roots()).is_empty(), "quiet again");
 

@@ -4,7 +4,8 @@
 # asset's folder closed and opened again (pubspec
 # validation checks them for existence), the target of a link to a file
 # edited outside the tree, a file with a second hard link outside the
-# tree written in place through that name, a dangling link to a folder whose target
+# tree (made before the daemon started, or while it runs) written in
+# place through that name, a dangling link to a folder whose target
 # appears with a Dart file, and an options include reached through a
 # link to a folder, edited inside the tree and outside it. Then, with no
 # daemon up, an answered-turn record and the library cache that hit over
@@ -128,6 +129,16 @@ flutter:
 "
   unseen_check hard-link "a hard-linked file written through its name outside the tree"
   unseen_code hard-link lib/h.dart
+  # A hard link made while the daemon runs, to a file that had one name.
+  wf "$UNSEEN_APP/lib/k.dart" "int k = 1;
+"
+  unseen_check late-link-seed "a file with one name"
+  ln "$UNSEEN_APP/lib/k.dart" "$work/outside/k.dart"
+  unseen_check late-link "a hard link to it made outside the tree"
+  wf "$work/outside/k.dart" "int k = 'bad';
+"
+  unseen_check late-link-write "the file written through the later link"
+  unseen_code late-link-write lib/k.dart
   mkdir -p "$work/repo/later_dir"
   wf "$work/repo/later_dir/x.dart" "int later = 'bad';
 "

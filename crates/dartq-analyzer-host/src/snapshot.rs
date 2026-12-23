@@ -48,12 +48,11 @@ pub(crate) static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
 ///
 /// Who may read the file (its permission bits, owner and group) takes
 /// part too: a chmod or chown moves only the ctime, yet it decides
-/// whether the analysis reads the file at all. The ctime and link count
-/// ride along without taking part in equality: another metadata-only
-/// change (a new hard link, an extended attribute) re-analyzes nothing,
-/// but the library cache's identity proof needs the ctime a content write
-/// moves, and a file with several links can change through a path no
-/// event names (see [`crate::archive`]).
+/// whether the analysis reads the file at all. The ctime rides along
+/// without taking part in equality: another metadata-only change (a new
+/// hard link, an extended attribute) re-analyzes nothing, but the
+/// library cache's identity proof and the re-stat of every recorded file
+/// ([`unseen_moves`]) need the ctime a content write moves.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stat {
     size: u64,
@@ -66,7 +65,6 @@ pub(crate) struct Stat {
     access: u64,
     gid: u64,
     ctime_ns: u64,
-    nlink: u64,
 }
 
 impl PartialEq for Stat {
@@ -102,7 +100,7 @@ impl Stat {
         // records zeros on both sides of every comparison, so equality
         // there decides on (size, mtime) alone.
         #[cfg(unix)]
-        let (dev, ino, access, gid, ctime_ns, nlink) = {
+        let (dev, ino, access, gid, ctime_ns) = {
             use std::os::unix::fs::MetadataExt as _;
             let ctime_ns = u64::try_from(metadata.ctime())
                 .unwrap_or(0)
@@ -114,12 +112,11 @@ impl Stat {
                 u64::from(metadata.mode() & 0o7777) | u64::from(metadata.uid()) << 16,
                 u64::from(metadata.gid()),
                 ctime_ns,
-                metadata.nlink(),
             )
         };
         #[cfg(not(unix))]
-        let (dev, ino, access, gid, ctime_ns, nlink) =
-            (0, 0, u64::from(metadata.permissions().readonly()), 0, 0, 1);
+        let (dev, ino, access, gid, ctime_ns) =
+            (0, 0, u64::from(metadata.permissions().readonly()), 0, 0);
         Self {
             size: metadata.len(),
             mtime_ns,
@@ -128,7 +125,6 @@ impl Stat {
             access,
             gid,
             ctime_ns,
-            nlink,
         }
     }
 
@@ -152,12 +148,6 @@ impl Stat {
 
     pub(crate) fn dev(&self) -> u64 {
         self.dev
-    }
-
-    /// Whether the file has other names, through which it can change
-    /// without an event under this one.
-    pub(crate) fn linked(&self) -> bool {
-        self.nlink > 1
     }
 
     /// The file's size — the ledger's sizing figure.
@@ -340,22 +330,35 @@ pub(crate) fn moves(plan: &WalkPlan, path: &Path) -> bool {
     })
 }
 
-/// Whether a link moved where no event under the watched trees reports
-/// it: a symbolic link that dangled resolves, a file reached through a
-/// symbolic link no longer has the stat `snapshot` holds for it (its
-/// target was edited, replaced or removed), or neither has a recorded
-/// file with other hard links (written through a name elsewhere, whose
-/// event names that name alone). Only those files are re-stat'ed. The
-/// caller walks: the take decides what the link reaches now.
+/// Whether a symbolic link moved where no event under the watched trees
+/// reports it: a link that dangled resolves, or a file reached through a
+/// link no longer has the stat `snapshot` holds for it (its target was
+/// edited, replaced or removed). Only those are probed. The caller walks:
+/// the take decides what the link reaches now.
 pub(crate) fn links_moved(plan: &WalkPlan, snapshot: &Snapshot) -> bool {
     plan.dangling.iter().any(|link| fs::metadata(link).is_ok())
         || plan
             .linked_files
             .iter()
             .any(|file| stat(file) != snapshot.stat_of(file))
-        || snapshot
-            .entries()
-            .any(|(path, held)| held.linked() && stat(path).as_ref() != Some(held))
+}
+
+/// The recorded files whose stat moved (ctime included), every one
+/// re-stat'ed: the files the caller's take must re-read on top of what
+/// the events name. A file with another hard link changes through that
+/// name with no event under the watched trees, and the link may be made
+/// after the walk — which moves only the file's ctime and link count, and
+/// raises no event under its folder either — so no recorded link count
+/// tells which files are exposed: all are asked. One stat per recorded
+/// file, in parallel (about 1 µs per file serially on macOS); no folder
+/// is listed.
+pub(crate) fn unseen_moves(snapshot: &Snapshot) -> Vec<PathBuf> {
+    snapshot
+        .0
+        .par_iter()
+        .filter(|entry| stat(&entry.path).map(|now| now.identity()) != Some(entry.stat.identity()))
+        .map(|entry| entry.path.to_path_buf())
+        .collect()
 }
 
 /// Whether `diff` — the change from a snapshot whose walk followed the
@@ -1514,12 +1517,12 @@ mod tests {
         );
     }
 
-    /// A recorded file with another hard link outside the walked tree,
-    /// written in place through that name, moves the links; the same
-    /// write to a file with one name does not reach the probe.
+    /// A recorded file with another hard link outside the walked tree —
+    /// one there at the walk or made since — written in place through
+    /// that name, is a move the re-stat of every recorded file finds.
     #[cfg(unix)]
     #[test]
-    fn a_hard_link_written_elsewhere_moves_the_links() {
+    fn a_hard_link_written_elsewhere_moves_the_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = fs::canonicalize(dir.path()).expect("canonical");
         let root = base.join("app");
@@ -1531,22 +1534,39 @@ mod tests {
         fs::hard_link(root.join("lib/a.dart"), &elsewhere).expect("hard link");
         let (snapshot, plan) =
             Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk"));
-        assert!(
-            snapshot
-                .stat_of(&root.join("lib/a.dart"))
-                .is_some_and(|s| s.linked())
-        );
         assert!(plan.linked_files.is_empty(), "no symbolic link");
-        assert!(!links_moved(&plan, &snapshot), "quiet");
+        assert!(!links_moved(&plan, &snapshot), "no symbolic link moves");
+        assert!(unseen_moves(&snapshot).is_empty(), "quiet");
 
         fs::write(&elsewhere, "var a = 'edited';").expect("write in place");
-        assert!(links_moved(&plan, &snapshot), "the other name's write");
-        let (snapshot, plan) =
-            Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk"));
-        assert!(!links_moved(&plan, &snapshot), "the walk records it");
+        assert_eq!(
+            unseen_moves(&snapshot),
+            vec![root.join("lib/a.dart")],
+            "the other name's write"
+        );
+        let mut snapshot =
+            Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk")).0;
+        assert!(unseen_moves(&snapshot).is_empty(), "the walk records it");
 
-        fs::write(root.join("lib/b.dart"), "var b = 'edited';").expect("b");
-        assert!(!links_moved(&plan, &snapshot), "one name: the watcher's");
+        // A link made after the walk, to a file that had one name: the
+        // link's making moves the ctime, the merge records it, and a
+        // write through the new name moves the file again.
+        let b = root.join("lib/b.dart");
+        let later = base.join("b.dart.later");
+        fs::hard_link(&b, &later).expect("a later hard link");
+        assert_eq!(unseen_moves(&snapshot), vec![b.clone()], "the link's ctime");
+        let mut plan = plan_of(std::slice::from_ref(&root), None, Path::new("/sdk"), None);
+        let (diff, _) = snapshot.take_into(&mut plan, std::slice::from_ref(&b), &[], true);
+        assert_eq!(diff.touched, vec![b.clone()], "a status change, no edit");
+        assert!(unseen_moves(&snapshot).is_empty(), "the merge recorded it");
+        fs::write(&later, "var b = 'edited';").expect("write through the later name");
+        assert_eq!(
+            unseen_moves(&snapshot),
+            vec![b.clone()],
+            "the later name's write"
+        );
+        let (diff, _) = snapshot.take_into(&mut plan, std::slice::from_ref(&b), &[], true);
+        assert_eq!(diff.changed, vec![b], "an edit");
     }
 
     /// A change below a followed directory link's target, or a change of
