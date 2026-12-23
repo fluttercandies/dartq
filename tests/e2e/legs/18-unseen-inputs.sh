@@ -4,9 +4,10 @@
 # validation checks them for existence), the target of a link to a file
 # edited outside the tree, a dangling link to a folder whose target
 # appears with a Dart file, and an options include reached through a
-# link to a folder, edited inside the tree and outside it. Each run
-# reports the rows and the exit tier `dart analyze` reports over the same
-# tree.
+# link to a folder, edited inside the tree and outside it. Then, with no
+# daemon up, an answered-turn record and the library cache that hit over
+# the unchanged tree miss once an asset vanishes. Each run reports the
+# rows and the exit tier `dart analyze` reports over the same tree.
 #
 # Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
 # SKIP.
@@ -27,6 +28,15 @@ unseen_check() {
     bad "$what: the rows match dart analyze" \
       "$(diff <(history_rows "$EVIDENCE/r18-$id.out") <(history_rows "$EVIDENCE/r18-$id-oracle.out") | head -5)"
   fi
+}
+
+# unseen_cold ID DESCRIPTION — unseen_check with no daemon up, waiting
+# for what the run saves after its reply.
+unseen_cold() {
+  history_stop
+  history_clear
+  unseen_check "$1" "$2"
+  pinned_wait_saved || true
 }
 
 # unseen_code ID TEXT — the oracle's output of run ID holds TEXT (a code
@@ -123,6 +133,30 @@ flutter:
 "
   unseen_check include-out "a linked include edited outside the tree"
   unseen_code include-out prefer_double_quotes
+
+  # With no daemon up: an answered-turn record, then the library cache,
+  # seeded over the tree as it stands, must miss once an asset vanishes.
+  # Files below a followed folder link are never cached: the link goes.
+  rm "$UNSEEN_APP/lib/later"
+  local cache
+  for cache in record library; do
+    local hit
+    if [ "$cache" = record ]; then
+      export DARTQ_LIBRARY_CACHE=0 DARTQ_ANSWER_RECORD=1
+      hit='answer record hit'
+    else
+      export DARTQ_LIBRARY_CACHE=1 DARTQ_ANSWER_RECORD=0
+      hit='library cache hit'
+    fi
+    unseen_cold "$cache-seed" "a $cache's first run"
+    unseen_cold "$cache-same" "a $cache over an unchanged tree"
+    pinned_served "$cache-same" "a $cache over an unchanged tree" "$hit"
+    rm "$UNSEEN_APP/assets/a.png"
+    unseen_cold "$cache-asset-gone" "a $cache after an asset was deleted"
+    unseen_code "$cache-asset-gone" asset_does_not_exist
+    pinned_served "$cache-asset-gone" "a $cache after an asset was deleted" -
+    wf "$UNSEEN_APP/assets/a.png" "png"
+  done
   history_stop
-  unset DARTQ_DART DARTQ_IDE
+  unset DARTQ_DART DARTQ_IDE DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD
 }
