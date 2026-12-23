@@ -173,6 +173,107 @@ int beta() => alpha();
   assert_contains "$(cat "$base/rn/lib/a.dart")" "int zulu() => 1;" "a.dart was renamed"
   assert_contains "$(cat "$base/rn/lib/b.dart")" "zulu();" "b.dart's use was renamed"
 
+  # --- a file opening with a byte order mark ----------------------------
+  # Every offset and column counts from past the BOM, as `dart analyze`'s
+  # do: the fix rows, the rename edit set and its anchor. The applies keep
+  # the BOM in front, and an edit made while either verb runs is refused
+  # with the concurrent bytes kept.
+  leg_begin fix-bom "fix and rename count past a BOM, keep it, and refuse a concurrent edit"
+  local bom
+  bom="$(printf '\357\273\277')"
+  make_pkg "$base/bom" "bom"
+  wf "$base/bom/lib/helper.dart" 'int helper() => 1;
+'
+  wf "$base/bom/lib/main.dart" "${bom}import 'helper.dart';
+
+int main() => 2;
+"
+  run_dartq_in fix-bom-dry "$base/bom" fix --dry-run lib
+  assert_contains "$(cat "$(out_file fix-bom-dry)")" '{off:0 len:22 text:"" src:builtin-semantic role:primary anchor:{line:1 col:1' \
+    "the import removal counts from past the BOM"
+  run_dartq_in fix-bom-role "$base/bom" fix --role ignore_line lib
+  assert_eq "$(cat "$base/bom/lib/main.dart")" "${bom}// ignore: unused_import
+import 'helper.dart';
+
+int main() => 2;" "a line-1 ignore comment lands after the BOM"
+  wf "$base/bom/lib/main.dart" "${bom}import 'helper.dart';
+
+int main() => 2;
+"
+  run_dartq_in fix-bom-apply "$base/bom" fix lib
+  assert_contains "$(cat "$(out_file fix-bom-apply)")" "summary:{applied:1 stale:0}" \
+    "the apply writes the row"
+  assert_eq "$(cat "$base/bom/lib/main.dart")" "${bom}
+int main() => 2;" "the apply keeps the BOM"
+
+  wf "$base/bom/lib/a.dart" "${bom}int alpha() => 1;
+"
+  wf "$base/bom/lib/b.dart" "${bom}import 'a.dart';
+
+int beta() => alpha();
+"
+  run_dartq_in rename-bom-dry "$base/bom" rename "lib/a.dart:1:5" --new-name zulu --sdk "$base/sdk"
+  assert_contains "$(cat "$(out_file rename-bom-dry)")" "a.dart 4 5 1 5" \
+    "the rename edit set counts from past the BOM"
+  run_dartq_in rename-bom-write "$base/bom" rename "lib/a.dart:1:5" --new-name zulu \
+    --sdk "$base/sdk" --write
+  assert_eq "$DQ_RC" 0 "rename --write applies in a BOM'd file"
+  assert_eq "$(cat "$base/bom/lib/a.dart")" "${bom}int zulu() => 1;" "a.dart keeps its BOM"
+  assert_contains "$(cat "$base/bom/lib/b.dart")" "${bom}import 'a.dart';" "b.dart keeps its BOM"
+  assert_contains "$(cat "$base/bom/lib/b.dart")" "zulu();" "b.dart's use was renamed"
+
+  # The concurrent edits: the collect-to-apply window the fix-stale case
+  # above opens (filler files the engine pass excludes), and for rename
+  # the engine pass over the filler, each attempt writing later.
+  wf "$base/bom/analysis_options.yaml" 'analyzer:
+  exclude:
+    - lib/src
+  cannot-ignore:
+    - unused_import
+linter:
+  rules:
+    - prefer_final_locals
+'
+  gen_files "$base/bom" 2500 bomfill 60
+  local verdict=""
+  for delay in 0.05 0.1 0.15 0.2 0.3 0.4; do
+    wf "$base/bom/lib/main.dart" "${bom}import 'helper.dart';
+
+int main() => 2;
+"
+    "$DARTQ" fix "$base/bom/lib" >"$EVIDENCE/fix-bom-stale.out" 2>"$EVIDENCE/fix-bom-stale.err" &
+    local fix_pid=$!
+    sleep "$delay"
+    wf "$base/bom/lib/main.dart" "${bom}import 'helper.dart';
+
+int main() => helper();
+"
+    wait "$fix_pid"
+    case "$(cat "$EVIDENCE/fix-bom-stale.out")" in *outcome:stale*) verdict=stale; break ;; esac
+  done
+  assert_eq "$verdict" stale "fix refuses a BOM'd file edited while it runs"
+  assert_eq "$(cat "$base/bom/lib/main.dart")" "${bom}import 'helper.dart';
+
+int main() => helper();" "the concurrent edit's bytes survive, BOM included"
+
+  rm -f "$base/bom/analysis_options.yaml"
+  verdict=""
+  for delay in 0.05 0.1 0.15 0.2 0.3 0.4 0.6 0.8; do
+    wf "$base/bom/lib/a.dart" "${bom}int zulu() => 1;
+"
+    ( cd "$base/bom" && "$DARTQ" rename lib/a.dart:1:5 --new-name yank --sdk "$base/sdk" --write \
+      >"$EVIDENCE/rename-bom-stale.out" 2>"$EVIDENCE/rename-bom-stale.err" ) &
+    local rename_pid=$!
+    sleep "$delay"
+    wf "$base/bom/lib/a.dart" "${bom}int zulu() => 1; // edited
+"
+    wait "$rename_pid"
+    case "$(cat "$EVIDENCE/rename-bom-stale.err")" in *"changed since the analysis"*) verdict=stale; break ;; esac
+  done
+  assert_eq "$verdict" stale "rename --write refuses a BOM'd file edited while it runs"
+  assert_eq "$(cat "$base/bom/lib/a.dart")" "${bom}int zulu() => 1; // edited" \
+    "the concurrent edit's bytes survive, BOM included"
+
   # --- rename: outside-workspace refusal --------------------------------
   # A path dependency: renaming `extra` at its use proposes edits in the
   # dependency's own file — outside the --dir workspace — which --write
