@@ -69,9 +69,11 @@
 //! or nothing outside the watched trees), a dangling link's target
 //! appearing — is re-probed on every journal check
 //! ([`crate::snapshot::links_moved`]), and a probe that moved walks. A
-//! recorded file written through a hard link elsewhere (one made before
-//! the walk or since) raises no event either: every check re-stats every
-//! recorded file, and those that moved join the merge
+//! recorded file written through a hard link elsewhere raises no event
+//! either: every check re-stats the recorded files (on macOS those with
+//! other hard links: a link made since the walk raises a folder event
+//! there, whose merge records the count), and those that moved join the
+//! merge
 //! ([`crate::snapshot::unseen_moves`]).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
@@ -3055,7 +3057,9 @@ mod tests {
     /// A recorded file with another hard link outside the watched trees
     /// — one there before the daemon started or made since — written in
     /// place through that name, raises no event under them; the journal
-    /// check re-stats every recorded file and merges the edit, no walk.
+    /// check re-stats the recorded files (on macOS those with other
+    /// links, a link made since counted through its folder's event) and
+    /// merges the edit, no walk.
     #[cfg(unix)]
     #[test]
     fn hard_links_written_out_of_sight_surface() {

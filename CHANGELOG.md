@@ -97,8 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a folder whose mtime, ctime and inode still hold has the entries it
   had, so only its recorded files are re-stat'ed (a folder changed in the
   last 3 s is listed again, for file systems that stamp in whole
-  seconds). This more than pays for the re-stat of every recorded file
-  each check now makes. The daemon-less restore re-stats the recorded
+  seconds). The daemon-less restore re-stats the recorded
   files while it waits for the event history instead of after it.
 - A daemon-less `dartq analyze` over a 23k-file workspace with 12k pinned
   files answers from the library cache in 80 ms instead of 0.1.38's
@@ -187,9 +186,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (the freshness archive format is now 2).
 - Freshness sees a recorded file with other hard links written in place
   through a name outside the watched trees, which raises no event under
-  them: every check re-stats such files (only those) and walks when one
-  moved, so the resident daemon hands the server the change and the IDE
-  route pins it, where both kept the earlier answer.
+  them: every check re-stats such files and merges the ones that moved, so
+  the resident daemon hands the server the change and the IDE route pins
+  it, where both kept the earlier answer. A link made while the daemon
+  runs counts too: on macOS its making raises an event for the file's
+  folder, whose merge records the new link count, so only files with
+  other links are re-stat'ed there; elsewhere no folder's watch sees it,
+  and every recorded file is.
 - The resident daemon restarts its analysis server for a change below a
   followed symbolic link to a folder, or when such a link appears, goes
   or is retargeted: the overlay it pushed under the target's spelling

@@ -65,6 +65,9 @@ pub(crate) struct Stat {
     access: u64,
     gid: u64,
     ctime_ns: u64,
+    /// The hard link count (0 off unix), outside equality like the
+    /// ctime: which files [`unseen_moves`] re-stats on macOS.
+    links: u64,
 }
 
 impl PartialEq for Stat {
@@ -100,7 +103,7 @@ impl Stat {
         // records zeros on both sides of every comparison, so equality
         // there decides on (size, mtime) alone.
         #[cfg(unix)]
-        let (dev, ino, access, gid, ctime_ns) = {
+        let (dev, ino, access, gid, ctime_ns, links) = {
             use std::os::unix::fs::MetadataExt as _;
             let ctime_ns = u64::try_from(metadata.ctime())
                 .unwrap_or(0)
@@ -112,11 +115,12 @@ impl Stat {
                 u64::from(metadata.mode() & 0o7777) | u64::from(metadata.uid()) << 16,
                 u64::from(metadata.gid()),
                 ctime_ns,
+                metadata.nlink(),
             )
         };
         #[cfg(not(unix))]
-        let (dev, ino, access, gid, ctime_ns) =
-            (0, 0, u64::from(metadata.permissions().readonly()), 0, 0);
+        let (dev, ino, access, gid, ctime_ns, links) =
+            (0, 0, u64::from(metadata.permissions().readonly()), 0, 0, 0);
         Self {
             size: metadata.len(),
             mtime_ns,
@@ -125,6 +129,7 @@ impl Stat {
             access,
             gid,
             ctime_ns,
+            links,
         }
     }
 
@@ -343,19 +348,21 @@ pub(crate) fn links_moved(plan: &WalkPlan, snapshot: &Snapshot) -> bool {
             .any(|file| stat(file) != snapshot.stat_of(file))
 }
 
-/// The recorded files whose stat moved (ctime included), every one
-/// re-stat'ed: the files the caller's take must re-read on top of what
-/// the events name. A file with another hard link changes through that
-/// name with no event under the watched trees, and the link may be made
-/// after the walk — which moves only the file's ctime and link count, and
-/// raises no event under its folder either — so no recorded link count
-/// tells which files are exposed: all are asked. One stat per recorded
-/// file, in parallel (about 1 µs per file serially on macOS); no folder
-/// is listed.
+/// The recorded files with other hard links whose stat moved (ctime
+/// included): the files the caller's take must re-read on top of what the
+/// events name. Such a file changes through a name outside the watched
+/// trees with no event under them, so each one is re-stat'ed (in
+/// parallel; no folder is listed). On macOS a link made after the walk
+/// raises an event of its own — xnu's `linkat` posts a status change of
+/// the file's folder — and the merge it brings records the new count, so
+/// a file of one name is left out until then. Elsewhere such a link
+/// reaches no folder's watch (Linux notifies the file's own inode only),
+/// so every recorded file is asked.
 pub(crate) fn unseen_moves(snapshot: &Snapshot) -> Vec<PathBuf> {
     snapshot
         .0
         .par_iter()
+        .filter(|entry| entry.stat.links != 1 || !cfg!(target_os = "macos"))
         .filter(|entry| stat(&entry.path).map(|now| now.identity()) != Some(entry.stat.identity()))
         .map(|entry| entry.path.to_path_buf())
         .collect()
@@ -1528,7 +1535,8 @@ mod tests {
 
     /// A recorded file with another hard link outside the walked tree —
     /// one there at the walk or made since — written in place through
-    /// that name, is a move the re-stat of every recorded file finds.
+    /// that name, is a move the re-stat of the files with other links
+    /// finds; a link made since counts once its folder's event merged.
     #[cfg(unix)]
     #[test]
     fn a_hard_link_written_elsewhere_moves_the_file() {
@@ -1557,15 +1565,21 @@ mod tests {
             Snapshot::take_with_plan(std::slice::from_ref(&root), None, Path::new("/sdk")).0;
         assert!(unseen_moves(&snapshot).is_empty(), "the walk records it");
 
-        // A link made after the walk, to a file that had one name: the
-        // link's making moves the ctime, the merge records it, and a
+        // A link made after the walk, to a file that had one name: on
+        // macOS a file of one name is not re-stat'ed (elsewhere the link's
+        // ctime is found), the link's event (its folder's status change
+        // there) merges the folder, which records the new count, and a
         // write through the new name moves the file again.
         let b = root.join("lib/b.dart");
         let later = base.join("b.dart.later");
         fs::hard_link(&b, &later).expect("a later hard link");
-        assert_eq!(unseen_moves(&snapshot), vec![b.clone()], "the link's ctime");
+        assert_eq!(
+            unseen_moves(&snapshot).is_empty(),
+            cfg!(target_os = "macos"),
+            "one name at the walk"
+        );
         let mut plan = plan_of(std::slice::from_ref(&root), None, Path::new("/sdk"), None);
-        let (diff, _) = snapshot.take_into(&mut plan, std::slice::from_ref(&b), &[], true);
+        let (diff, _) = snapshot.take_into(&mut plan, &[root.join("lib")], &[], true);
         assert_eq!(diff.touched, vec![b.clone()], "a status change, no edit");
         assert!(unseen_moves(&snapshot).is_empty(), "the merge recorded it");
         fs::write(&later, "var b = 'edited';").expect("write through the later name");
