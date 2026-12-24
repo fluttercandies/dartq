@@ -29,8 +29,10 @@ pub enum Replaced {
 /// extended attributes (a Finder tag, a quarantine mark), copied onto
 /// the sibling. A rename would lose what else the file is beyond its
 /// bytes — other hard links, another owner, a resource fork, extended
-/// attributes elsewhere, an access control list, on Windows an explicit
-/// access control entry or an alternate data stream — and cannot happen
+/// attributes elsewhere, an access control list, on macOS BSD flags
+/// (`chflags hidden`), on Linux an `SELinux` context other than the one the
+/// folder gives a new file, on Windows an explicit access control entry
+/// or an alternate data stream — and cannot happen
 /// where the folder takes no new file or the file may not be deleted;
 /// such a file is compared and rewritten in place through one
 /// descriptor instead, which a crash midway can leave half written. No
@@ -46,6 +48,10 @@ pub enum Replaced {
 /// rename replaces, an access control list copied onto a sibling can
 /// deny that sibling's rename or removal, and a folder that takes no
 /// new file has no room for one.
+///
+/// A renamed file is a new inode with a new creation time (macOS's
+/// birthtime): what refers to the file by inode, or reads when it was
+/// created, sees another file.
 ///
 /// What no compare-then-write can exclude without the other writer's
 /// cooperation is a write landing between the final comparison and the
@@ -163,15 +169,21 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
     // A file this process may not write stays as it is, whatever the
     // folder allows: the open is the permission check. The descriptor
     // closes before the rename, which Windows refuses over an open file.
-    let (current, extra) = {
+    let (current, extra, label) = {
         let target = fs::OpenOptions::new().read(true).write(true).open(real)?;
         let current = target.metadata()?;
         let extra = extra_metadata(&target, real);
-        if !single_link(&target, &current) || extra == Extra::Kept || !takes_siblings(real) {
+        let label = security_label(&target);
+        if !single_link(&target, &current)
+            || extra == Extra::Kept
+            || has_flags(&current)
+            || label.is_err()
+            || !takes_siblings(real)
+        {
             drop(target);
             return rewrite_in_place(real, expected, contents);
         }
-        (current, extra)
+        (current, extra, label)
     };
     let (tmp, mut file) = match sibling(real, Some(&current)) {
         Ok(sibling) => sibling,
@@ -182,7 +194,9 @@ fn replace(real: &Path, expected: &[u8], contents: &[u8]) -> io::Result<Replaced
         Err(error) => return Err(error),
     };
     let result = (|| {
-        if !same_owner(&current, &file.metadata()?) {
+        // The sibling's security label is the one the folder gives a
+        // new file: the file keeps another only in place.
+        if !same_owner(&current, &file.metadata()?) || security_label(&file).ok() != label.ok() {
             return rewrite_in_place(real, expected, contents);
         }
         file.write_all(contents)?;
@@ -371,6 +385,65 @@ fn same_owner(current: &fs::Metadata, ours: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn same_owner(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     true
+}
+
+/// Whether the file carries BSD flags (`chflags hidden`, a document
+/// revision's `UF_TRACKED`), which a sibling would not; macOS only.
+#[cfg(target_os = "macos")]
+fn has_flags(current: &fs::Metadata) -> bool {
+    std::os::macos::fs::MetadataExt::st_flags(current) != 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_flags(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// The file's `SELinux` context (`security.selinux`), `None` where it has
+/// none or the file system keeps none; an error where it cannot be
+/// read. Linux only: elsewhere `None`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn security_label(file: &fs::File) -> io::Result<Option<Vec<u8>>> {
+    use std::os::fd::AsRawFd as _;
+    let fd = file.as_raw_fd();
+    let get = |buf: &mut [u8]| {
+        let ptr = if buf.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buf.as_mut_ptr().cast()
+        };
+        // Safety: `fd` is open for the call; the name is NUL-terminated;
+        // `buf` is valid for writes of its length (a null pointer with
+        // length 0 asks for the size).
+        let len = unsafe { libc::fgetxattr(fd, c"security.selinux".as_ptr(), ptr, buf.len()) };
+        usize::try_from(len).map_err(|_| io::Error::last_os_error())
+    };
+    let value = get(&mut []).and_then(|len| {
+        let mut value = vec![0; len];
+        let len = get(&mut value)?;
+        value.truncate(len);
+        Ok(value)
+    });
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error.raw_os_error().is_some_and(|code| {
+                [libc::ENODATA, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+            }) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Linux reads a label that can fail"
+)]
+fn security_label(_: &fs::File) -> io::Result<Option<Vec<u8>>> {
+    Ok(None)
 }
 
 /// The extended attributes the system gives every new file, which a
@@ -960,6 +1033,58 @@ mod tests {
             )
         };
         usize::try_from(len).ok().map(|len| value[..len].to_vec())
+    }
+
+    /// A file with BSD flags (`chflags hidden`) is written in place: the
+    /// flags, the inode and the creation time stay.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bsd_flags_survive() {
+        use std::os::macos::fs::MetadataExt as _;
+        let dir = scratch("flags");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        let hidden = std::process::Command::new("chflags")
+            .arg("hidden")
+            .arg(&file)
+            .status()
+            .expect("chflags");
+        assert!(hidden.success());
+        let before = fs::metadata(&file).expect("stat");
+        assert_ne!(before.st_flags(), 0);
+        assert_eq!(
+            replace_if_unchanged(&file, Some(b"old"), b"new").expect("write"),
+            Replaced::Written
+        );
+        let after = fs::metadata(&file).expect("stat");
+        assert_eq!(fs::read(&file).expect("read"), b"new");
+        assert_eq!(after.st_flags(), before.st_flags());
+        assert_eq!(after.st_ino(), before.st_ino());
+        assert_eq!(after.st_birthtime(), before.st_birthtime());
+        assert_eq!(
+            replace_if_unchanged(&file, Some(b"old"), b"other").expect("write"),
+            Replaced::Changed,
+            "compared like any other"
+        );
+        assert_eq!(leftovers(&dir), Vec::<String>::new());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The file and a new sibling in its folder read the same `SELinux`
+    /// context, or none (no `SELinux`, a file system without labels): the
+    /// rename then keeps the file's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sibling_reads_the_folders_label() {
+        let dir = scratch("label");
+        let file = dir.join("a.dart");
+        fs::write(&file, "old").expect("seed");
+        let label =
+            |path: &Path| security_label(&fs::File::open(path).expect("open")).expect("label");
+        let sibling = dir.join("b.dart");
+        fs::write(&sibling, "").expect("sibling");
+        assert_eq!(label(&file), label(&sibling));
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// A file with an extended attribute keeps it: macOS copies it onto

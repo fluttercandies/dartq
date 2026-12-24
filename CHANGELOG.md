@@ -259,10 +259,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   content is never readable by more users than the old; on macOS a file's
   extended attributes (a Finder tag, a quarantine mark) are copied onto
   the new file byte for byte (a file with other hard links, another owner,
-  a resource fork, an access control list, or on Linux extended attributes
-  is rewritten in place instead, keeping them, which a crash during that
-  one write can leave half written, and so is one in a folder that takes
-  no new file or one that may not be deleted); no temporary file is made
+  a resource fork, an access control list, on macOS BSD flags such as
+  `chflags hidden`, or on Linux extended attributes or an SELinux context
+  other than the one its folder gives a new file, or one that cannot be
+  read, is rewritten in place instead, keeping them, which a crash during
+  that one write can leave half written, and so is one in a folder that
+  takes no new file or one that may not be deleted); a file replaced by
+  the rename is a new inode with a new creation time (macOS birthtime),
+  so what tracks the file by inode or reads its creation time sees a new
+  file; no temporary file is made
   in a folder with an access control list (macOS) or a default one
   (Linux), where a list denying the deletion of what the folder lets in
   kept the temporary file behind: the file there is rewritten in place, or
