@@ -91,7 +91,7 @@ impl Pin {
         Self::parse(&text).map_err(|e| format!("{}:{e}", path.display()))
     }
 
-    /// Parses the pin file: exactly the two known keys, `key = "value"`
+    /// Parses the pin file: exactly the known keys, `key = "value"`
     /// lines; comments and blank lines allowed, anything else rejected so
     /// a schema change cannot be silently ignored.
     fn parse(src: &str) -> Result<Pin, String> {
@@ -116,6 +116,8 @@ impl Pin {
             match key.trim() {
                 "sdk_version" => sdk_version = Some(value.to_owned()),
                 "sdk_revision" => sdk_revision = Some(value.to_owned()),
+                // The co19 corpus's pin: the conformance tool's to read.
+                "co19_revision" => {}
                 other => return Err(err(&format!("unknown key `{other}`"))),
             }
         }
@@ -188,7 +190,7 @@ mod tests {
     fn parses_the_pin_file() {
         let pin = Pin::parse(
             "# comment\nsdk_version = \"3.13.7\"\nsdk_revision = \
-             \"416e33b0ffaef062a60ec966bb8c82ed2b83f128\"\n",
+             \"416e33b0ffaef062a60ec966bb8c82ed2b83f128\"\nco19_revision = \"a83e2182\"\n",
         )
         .expect("parses");
         assert_eq!(pin.sdk_version, "3.13.7");
