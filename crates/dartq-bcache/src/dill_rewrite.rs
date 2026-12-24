@@ -73,9 +73,6 @@ use memmap2::{Mmap, MmapOptions};
 
 use crate::error::{BcacheError, Result};
 
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
-
 /// `Tag.ComponentFile`: the u32 BE magic every kernel component starts
 /// with.
 const MAGIC: u32 = 0x90AB_CDEF;
@@ -146,17 +143,18 @@ pub fn rewrite_file(src: &Path, dst: &Path, from: &[u8], to: &[u8]) -> Result<Di
     }
 }
 
-/// Test injection point for the panic-containment proof: when set, the
-/// next rewrite panics before touching the filesystem.
 #[cfg(test)]
-static POISON_REWRITE: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// Test injection point for the panic-containment proof: when set,
+    /// the thread's next rewrite panics before touching the filesystem.
+    /// Per thread, so a test running beside the one that sets it never
+    /// takes its poison.
+    static POISON_REWRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn rewrite_mapped(src: &Path, dst: &Path, from: &[u8], to: &[u8]) -> Result<DillRewrite> {
     #[cfg(test)]
-    assert!(
-        !POISON_REWRITE.swap(false, Ordering::SeqCst),
-        "rewrite poisoned by test"
-    );
+    assert!(!POISON_REWRITE.replace(false), "rewrite poisoned by test");
     let mut input = Reader::open(src)?;
     let mut out = Out::new(BufWriter::new(fs::File::create(dst)?));
     let mut stats = DillRewrite::default();
@@ -1701,7 +1699,7 @@ mod tests {
             ),
         );
         let dst = dirs.path().join("out.dill");
-        POISON_REWRITE.store(true, Ordering::SeqCst);
+        POISON_REWRITE.set(true);
         let err = rewrite_file(&src, &dst, b"file:///tree/a/", b"file:///tree/b/")
             .expect_err("poisoned rewrite must refuse");
         assert!(matches!(err, BcacheError::Unsupported(_)), "{err}");
