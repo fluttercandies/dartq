@@ -512,6 +512,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first directive's wins for importers, and an `ambiguous_export` against
   the library names the first re-exported name in directive order. Both
   used to follow the order dartq registered the exported libraries in.
+- `dartq daemon` no longer panics in its background warm-up when a
+  `pubspec.yaml`, package config or analysis options change rebuilds the
+  analysis universe while warm-up work is queued: the queued step ran
+  against the closed context, logged a panic and dropped the warm-up
+  until the next settle. It now continues on the rebuilt context.
 
 ## [0.1.38] - 2026-12-22
 

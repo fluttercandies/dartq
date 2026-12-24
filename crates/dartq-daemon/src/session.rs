@@ -2154,6 +2154,14 @@ impl Session {
                     read.context = fresh;
                 }
             }
+            // So do the warm tasks: the drain that runs this rebuild has
+            // already popped its queued warm tasks, and one still naming
+            // the closed context would step an engine that is gone.
+            for context in self.warm_cookies.values_mut() {
+                if *context == old {
+                    *context = fresh;
+                }
+            }
             // The settle debt travels with the context id it was owed on: a
             // fresh universe owes its full turn all the same (#4297).
             if self.settle_owed.remove(&old) {
