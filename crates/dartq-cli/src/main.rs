@@ -1962,11 +1962,13 @@ fn official_face(
         let mut roots = RootMemo::default();
         let root = analysis_root(&resolved, &mut roots);
         let dart = dartq_toolchain::find_dart(None);
-        let out = &mut BufWriter::new(io::stdout().lock());
-        // Stderr is locked per write, never for the run: an `eprintln!`
-        // on a rayon worker of the analysis below (a `rayon::join` from
-        // this thread runs both halves on workers) would block on a lock
-        // this thread holds while it waits for them.
+        // Stdout and stderr are locked per write, never for the run: a
+        // `println!` or `eprintln!` on a rayon worker of the analysis below
+        // (a `rayon::join` from this thread runs both halves on workers)
+        // would block on a lock this thread holds while it waits for them.
+        // No face holds the stdout lock across its run
+        // (`no_face_holds_the_stdout_lock_for_its_run`).
+        let out = &mut BufWriter::new(io::stdout());
         let err = &mut io::stderr();
         // The resident server first: it shares one server between clients,
         // so a client never holds a queue ticket; the daemon takes one only
@@ -2597,7 +2599,7 @@ fn analyze_engine(args: &AnalyzeArgs) -> u8 {
     if args.fast {
         return check(&check_from_analyze(args));
     }
-    let outcome = crash_tier(|| analyze_run(args, &mut BufWriter::new(io::stdout().lock())));
+    let outcome = crash_tier(|| analyze_run(args, &mut BufWriter::new(io::stdout())));
     if let Ok(code) = outcome {
         code
     } else {
@@ -3826,12 +3828,12 @@ fn daemon(args: &DaemonArgs) -> u8 {
         }
     };
     // The reader thread owns stdin; only the main loop writes stdout, so the
-    // buffer needs no lock. The `Stdin` handle (not `StdinLock`) is what is
+    // buffer takes the lock per write only. The `Stdin` handle (not `StdinLock`) is what is
     // `Send`. When the input ends the reader may still be blocked on the
     // next read — process exit reaps it. With `--watch`, the server also
     // spawns its poll thread over the package directory.
     let stdin = io::BufReader::new(io::stdin());
-    let stdout = io::BufWriter::new(io::stdout().lock());
+    let stdout = io::BufWriter::new(io::stdout());
     let watch = args
         .watch
         .then(|| dartq_daemon::WatchOptions::new(args.dir.clone()));
@@ -4008,7 +4010,7 @@ fn target_panel(target: ContextTarget) -> &'static str {
 /// after the query fully succeeded.
 fn query_symbol(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_symbol_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_symbol_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4024,7 +4026,7 @@ fn query_symbol(args: &SymbolArgs) -> u8 {
 /// land. Same tiers, same runner shape.
 fn query_references(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_references_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_references_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4061,7 +4063,7 @@ fn query_references_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query callers` — crash tier like [`query_symbol`].
 fn query_callers(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_callers_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_callers_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4119,7 +4121,7 @@ fn query_callers_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query implementations` — crash tier like [`query_symbol`].
 fn query_implementations(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_implementations_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_implementations_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4176,7 +4178,7 @@ fn query_implementations_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query dependencies` — crash tier like [`query_symbol`].
 fn query_dependencies(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_dependencies_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_dependencies_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4240,7 +4242,7 @@ fn query_dependencies_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// token-economics docs) — so each line is the single faces' own JSON.
 fn query_batch(args: &BatchArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_batch_run(args, &mut BufWriter::new(io::stdout().lock()))
+        query_batch_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4390,7 +4392,7 @@ fn query_symbol_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// after the report fully succeeded.
 fn explain_entry(args: &ExplainArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        explain_run(args, &mut BufWriter::new(io::stdout().lock()))
+        explain_run(args, &mut BufWriter::new(io::stdout()))
     }));
     if let Ok(code) = outcome {
         code
@@ -4920,7 +4922,7 @@ fn bcache(args: &BcacheArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    if write_json_value(&mut io::stdout().lock(), &value).is_err() {
+    if write_json_value(&mut io::stdout(), &value).is_err() {
         return exit::INTERNAL_ERROR;
     }
     exit::CLEAN
@@ -4950,7 +4952,7 @@ fn cache(args: &CacheArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    let mut out = io::stdout().lock();
+    let mut out = io::stdout();
     let (written, failed) = match args.cmd {
         CacheFace::Stats => {
             let report = dartq_commands::cache::stats(&config);
@@ -4981,6 +4983,47 @@ mod tests {
     use dartq_diagnostics::{EXPECTED_TOKEN, SourceRange};
     use dartq_source::FileTable;
     use filetime::{FileTime, set_file_mtime};
+
+    /// No face holds the stdout lock across its run: a worker thread of
+    /// the run that prints (a `rayon::join` half, a plugin host's pump)
+    /// would wait for the lock while the run waits for the worker. The
+    /// faces write through `BufWriter<Stdout>`, which locks per write: a
+    /// worker's line lands while the run's buffer stands.
+    #[test]
+    fn no_face_holds_the_stdout_lock_for_its_run() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut held = Vec::new();
+        let mut dirs = vec![src];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).expect("src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let text = fs::read_to_string(&path).expect("read");
+                    let needle = ["stdout()", ".lock()"].concat();
+                    held.extend(
+                        text.lines()
+                            .enumerate()
+                            .filter(|(_, line)| line.contains(&needle))
+                            .map(|(at, _)| format!("{}:{}", path.display(), at + 1)),
+                    );
+                }
+            }
+        }
+        assert_eq!(held, Vec::<String>::new());
+        let mut out = BufWriter::new(io::stdout());
+        let _ = out.write_all(b"");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _ = io::stdout().write_all(b"");
+                })
+                .join()
+                .expect("a worker writes while the run's writer stands");
+        });
+        let _ = out.flush();
+    }
 
     /// Parses `args` (without the program name) into a subcommand; `None`
     /// means the bare-`dartq`/version fallback.

@@ -59,7 +59,7 @@ pub(crate) struct IndexArgs {
 /// panic can leave a truncated prefix — the same trade every streaming face
 /// makes, and a consumer detects it by the missing terminal newline/counts.
 pub(crate) fn run_entry(args: &IndexArgs) -> u8 {
-    run(args, &mut BufWriter::new(io::stdout().lock()))
+    run(args, &mut BufWriter::new(io::stdout()))
 }
 
 fn run(args: &IndexArgs, out: &mut impl Write) -> u8 {
