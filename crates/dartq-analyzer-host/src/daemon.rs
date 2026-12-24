@@ -1286,11 +1286,18 @@ impl Host {
         let roots = self.roots();
         let sdk = self.launch.as_ref().expect("checked above").sdk.clone();
         // A start whose server would run the plugins itself has no
-        // record: the stamps pin no file those plugins read.
-        let Some(mode) = self.sidecar.predicted_tag(&roots, &sdk) else {
-            self.ask_legs.probe_ms =
-                u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return None;
+        // record: the stamps pin no file those plugins read; nor one
+        // whose host reads inputs it cannot record.
+        let mode = match self.sidecar.predicted_tag(&roots, &sdk) {
+            Ok(mode) => mode,
+            Err(why) => {
+                if why == crate::sidecar::NoTag::Unpinned {
+                    self.files.event(UNPINNED_PROBE);
+                }
+                self.ask_legs.probe_ms =
+                    u64::try_from(probing.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return None;
+            }
         };
         let (tree, pinned, walked) = restore(&self.spec, &roots, self.libraries);
         let probed = Probe {
@@ -1430,8 +1437,12 @@ impl Host {
         if !self.libraries || server.runs_plugins() || !self.freshness.primed() {
             return;
         }
+        // A host whose rows its tag does not pin: no entry to write.
+        let Some(mode) = self.sidecar.served_tag() else {
+            return;
+        };
         let snapshot = self.freshness.snapshot().clone();
-        let digest = live_digest(&snapshot, &self.sidecar.served_tag());
+        let digest = live_digest(&snapshot, &mode);
         if self.live_saved == Some(digest) {
             return;
         }
@@ -1488,6 +1499,9 @@ impl Host {
         let Ok(client) = client.try_clone() else {
             return;
         };
+        let Some(mode) = self.sidecar.served_tag() else {
+            return;
+        };
         let (aims, face) = ask;
         let mut legs = self.ask_legs.clone();
         legs.sidecar = self.sidecar.status();
@@ -1496,7 +1510,7 @@ impl Host {
             client,
             aims: aims.to_vec(),
             face: face.cloned(),
-            mode: self.sidecar.served_tag(),
+            mode,
             renderer: self.renderer,
             legs: self.asked.1.then_some(legs),
             asked: self.asked.0,
@@ -1579,6 +1593,7 @@ impl Host {
                 "dartq analyze: library cache not saved ({})",
                 why.0
             )),
+            None if !self.sidecar.replayable() => self.files.event(UNPINNED),
             None => {}
         }
         let plan = self.freshness.plan();
@@ -1603,7 +1618,10 @@ impl Host {
         workspace: &crate::libcache::workspace::Workspace,
         files: Vec<crate::server::CachedFile>,
     ) -> bool {
-        let mode = self.sidecar.served_tag();
+        let Some(mode) = self.sidecar.served_tag() else {
+            self.files.event(UNPINNED);
+            return false;
+        };
         match crate::libcache::persist(&crate::libcache::root(), workspace, &mode, files) {
             Ok(written) => {
                 self.files.event(&format!(
@@ -1725,13 +1743,10 @@ impl Host {
         let Some(stamps) = self.record_capture.take() else {
             return;
         };
-        let key = record_key(
-            &self.spec,
-            &self.roots(),
-            aims,
-            face,
-            &self.sidecar.served_tag(),
-        );
+        let Some(mode) = self.sidecar.served_tag() else {
+            return;
+        };
+        let key = record_key(&self.spec, &self.roots(), aims, face, &mode);
         if self
             .record_saved
             .is_some_and(|(saved, stamps_were)| saved == key && stamps_were == stamps)
@@ -3051,7 +3066,8 @@ impl Probe<'_> {
 /// archive and the facts table to disk either way, so the daemon a miss
 /// starts replays from here. `None` on a miss, or when the daemon could
 /// not probe either (both families off, an SDK the daemon would not
-/// serve, plugins the main server would run itself).
+/// serve, plugins the main server would run itself or a plugin host
+/// reading inputs it cannot record).
 pub(crate) fn answer_cold(
     spec: &Spec,
     aims: &[crate::Aim],
@@ -3100,8 +3116,17 @@ pub(crate) fn answer_cold(
             &sdk,
             nested,
         )
-    })?;
+    });
     let dir = spec.dir();
+    let mode = match mode {
+        Ok(mode) => mode,
+        Err(crate::sidecar::NoTag::Unpinned) => {
+            std::fs::create_dir_all(&dir).ok()?;
+            Files::of(&dir).event(UNPINNED_PROBE);
+            return None;
+        }
+        Err(crate::sidecar::NoTag::Main) => return None,
+    };
     std::fs::create_dir_all(&dir).ok()?;
     let files = Files::of(&dir);
     let mut facts = None;
@@ -3347,6 +3372,15 @@ fn settled_verdict(early: &crate::server::Wire, settled: &Reply) -> &'static str
         Reply::Answer(_) => "the settle did not answer",
     }
 }
+
+/// The event of a probe skipped for a plugin host whose rows its tag
+/// does not pin ([`crate::sidecar::NoTag::Unpinned`]).
+const UNPINNED_PROBE: &str = "dartq analyze: answer record and library cache skipped (the plugin host reads inputs it cannot record)";
+
+/// The event of a settle whose plugin host's rows its tag does not pin
+/// ([`crate::sidecar::Sidecar::replayable`]): nothing is written.
+const UNPINNED: &str =
+    "dartq analyze: library cache not saved (the plugin host reads inputs it cannot record)";
 
 fn live_digest(snapshot: &crate::snapshot::Snapshot, mode: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();

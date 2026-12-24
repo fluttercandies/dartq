@@ -112,6 +112,15 @@ enum Decision {
     },
 }
 
+/// Why a start's mode has no record tag ([`Sidecar::predicted_tag`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoTag {
+    /// The main server would run the plugins itself.
+    Main,
+    /// The host's plugin code reads an input it cannot record.
+    Unpinned,
+}
+
 /// A running host and the facts it was started for — a later start may
 /// reuse it only over the same key, roots and options file.
 pub(crate) struct Live {
@@ -404,10 +413,14 @@ impl Sidecar {
         build::failed(&self.hosts, key).map(|reason| format!("host build failed: {reason}"))
     }
 
-    /// The answered-turn record tag of the mode the next start would take;
-    /// `None` when the main server would run the plugins itself — what
-    /// they read is unobserved, so no record may answer for them.
-    pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Option<Vec<u8>> {
+    /// The answered-turn record and library cache tag of the mode the next
+    /// start would take; `Err` when no replay may answer for its plugin
+    /// rows: the main server would run the plugins itself (what they read
+    /// is unobserved), or the host's build found plugin code reading an
+    /// input it cannot record ([`pins_rows`]). A host not built yet has
+    /// no verdict to go by: its tag is a miss until entries of a host that
+    /// pins its rows land under it ([`Sidecar::served_tag`]).
+    pub(crate) fn predicted_tag(&mut self, roots: &[PathBuf], sdk: &Sdk) -> Result<Vec<u8>, NoTag> {
         self.predicted_tag_with(roots, sdk, None)
     }
 
@@ -418,15 +431,20 @@ impl Sidecar {
         roots: &[PathBuf],
         sdk: &Sdk,
         nested: Option<Vec<PathBuf>>,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Vec<u8>, NoTag> {
         match self.decide(roots, sdk, nested) {
             Decision::Host { key, .. } => {
                 let id = build::resolved(&self.hosts, &key).unwrap_or(key);
+                if build::landed_verdict(&self.hosts, &id)
+                    .is_some_and(|verdict| !pins_rows(&verdict))
+                {
+                    return Err(NoTag::Unpinned);
+                }
                 let inputs = inputs::digest(&self.hosts.join(&id), true);
-                Some(tag(Some(&format!("{id}:{inputs}"))))
+                Ok(tag(Some(&format!("{id}:{inputs}"))))
             }
-            Decision::Main(_) => None,
-            Decision::Idle => Some(tag(None)),
+            Decision::Main(_) => Err(NoTag::Main),
+            Decision::Idle => Ok(tag(None)),
         }
     }
 
@@ -437,31 +455,31 @@ impl Sidecar {
 
     /// Whether the plugin rows of the served mode are what its tag pins
     /// ([`Sidecar::served_tag`]): no host serves, or the live host of the
-    /// serving key was built with every plugin input recorded (its
-    /// result cache verdict is `on` — no clock, environment, process or
-    /// network read in plugin code).
+    /// serving key pins its rows ([`pins_rows`]).
     pub(crate) fn replayable(&self) -> bool {
-        match (&self.serving, &self.live) {
-            (None, _) => true,
-            (Some(serving), Some(live)) => live.key == serving.key && live.verdict == "on",
-            (Some(_), None) => false,
-        }
+        self.serving.is_none() || self.pinning().is_some()
     }
 
-    /// The record tag of the mode the current main server serves: the
-    /// artifact the rows came from, resolution included, and the inputs
-    /// its plugin code read as it read them.
-    pub(crate) fn served_tag(&self) -> Vec<u8> {
-        let Some(serving) = &self.serving else {
-            return tag(None);
-        };
-        match &self.live {
-            Some(live) if live.key == serving.key => {
-                let inputs = inputs::digest(&self.hosts.join(&live.id), false);
-                tag(Some(&format!("{}:{inputs}", live.id)))
-            }
-            _ => tag(Some(&serving.key)),
+    /// The live host of the serving key, when it pins its rows.
+    fn pinning(&self) -> Option<&Live> {
+        let serving = self.serving.as_ref()?;
+        self.live
+            .as_ref()
+            .filter(|live| live.key == serving.key && pins_rows(&live.verdict))
+    }
+
+    /// The record and library cache tag of the mode the current main
+    /// server serves: the artifact the rows came from, resolution
+    /// included, and the inputs its plugin code read as it read them;
+    /// `None` when its rows are no replay's ([`Sidecar::replayable`]),
+    /// so none is written.
+    pub(crate) fn served_tag(&self) -> Option<Vec<u8>> {
+        if self.serving.is_none() {
+            return Some(tag(None));
         }
+        let live = self.pinning()?;
+        let inputs = inputs::digest(&self.hosts.join(&live.id), false);
+        Some(tag(Some(&format!("{}:{inputs}", live.id))))
     }
 
     /// Decides the mode of a main-server start over `roots` and sets the
@@ -758,6 +776,16 @@ impl Sidecar {
     pub(crate) fn pid(&self) -> Option<u32> {
         self.live.as_ref().map(|live| live.host.pid())
     }
+}
+
+/// Whether a host's plugin rows are what its tag pins: its build found
+/// no plugin code naming an input it cannot record — the clock, the
+/// environment, processes, the network, randomness (the result cache
+/// verdict `on`). Rows of any other host may differ from what
+/// `dart analyze` reports now under the same tag, so no early answer,
+/// library cache entry or answered-turn record replays them.
+fn pins_rows(verdict: &str) -> bool {
+    verdict == "on"
 }
 
 fn tag(key: Option<&str>) -> Vec<u8> {
@@ -1178,6 +1206,54 @@ mod tests {
         );
         assert!(sidecar.job.is_none() && !sidecar.serving());
         drop((peer, other));
+    }
+
+    /// The predicted tag goes by the landed artifact's verdict: a host
+    /// whose plugin code reads an input it cannot record has no tag, so
+    /// no daemon-less library cache entry or answered-turn record answers
+    /// for its rows; one not built yet keeps its tag (no entry of it can
+    /// be written: the served tag goes by the live host's verdict).
+    #[test]
+    fn a_host_whose_rows_are_unpinned_predicts_no_tag() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk, None) else {
+            panic!("the admitted shape runs the host");
+        };
+        assert!(sidecar.predicted_tag(&roots, &sdk).is_ok(), "not built");
+        let id = format!("{key}-aaaa");
+        let artifact = hosts.join(&id);
+        std::fs::create_dir_all(artifact.join("bin")).expect("mkdir");
+        std::fs::write(artifact.join("bin/host.aot"), b"").expect("write");
+        std::fs::write(artifact.join("resolution"), "aaaa").expect("write");
+        std::fs::write(
+            hosts.join(format!("{key}.resolved")),
+            format!("aaaa\n{}\n", build::pub_cache_stamp()),
+        )
+        .expect("write");
+        let verdict =
+            |text: &str| std::fs::write(artifact.join("result-cache"), text).expect("write");
+        verdict("on\n");
+        let on = sidecar
+            .predicted_tag(&roots, &sdk)
+            .expect("a host that pins its rows");
+        assert!(
+            String::from_utf8_lossy(&on).contains(&id),
+            "named by its artifact"
+        );
+        verdict("off: plugin code names DateTime.now\n");
+        assert_eq!(sidecar.predicted_tag(&roots, &sdk), Err(NoTag::Unpinned));
+        std::fs::remove_file(artifact.join("result-cache")).expect("rm");
+        assert_eq!(
+            sidecar.predicted_tag(&roots, &sdk),
+            Err(NoTag::Unpinned),
+            "a landed host with no verdict"
+        );
+        assert!(sidecar.served_tag().is_some(), "no host serves");
+        assert!(sidecar.replayable());
     }
 
     /// #6: an edit while serving with no host to take it is never

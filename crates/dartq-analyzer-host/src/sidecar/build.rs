@@ -588,6 +588,13 @@ impl Artifact {
     }
 }
 
+/// The result cache verdict of artifact `id` once it landed; `None`
+/// before (or after a collection).
+pub(crate) fn landed_verdict(root: &Path, id: &str) -> Option<String> {
+    let artifact = Artifact::at(root, id);
+    artifact.landed().then(|| artifact.verdict())
+}
+
 /// The artifact id of `key` under the pub cache as it is now: `None`
 /// when no resolution of `key` saw this pub cache.
 pub(crate) fn resolved(root: &Path, key: &str) -> Option<String> {

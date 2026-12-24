@@ -127,6 +127,44 @@ sidecar_switch() {
   wf "$ws/lib/a.dart" "$state_a"
 }
 
+# sidecar_cold PREFIX HIT — with no daemon up, an answered-turn record
+# and then the library cache, each seeded by one run: the next run
+# reports dart analyze's set and, with HIT 1, answers without a server;
+# with HIT 0 it starts one, the probe saying why it replayed nothing.
+sidecar_cold() {
+  local prefix="$1" hit="$2" cache pattern
+  for cache in record library; do
+    local -a env_cache
+    if [ "$cache" = record ]; then
+      env_cache=(env "DARTQ_DART=$dart" DARTQ_LIBRARY_CACHE=0 DARTQ_ANSWER_RECORD=1)
+      pattern='answer record hit'
+    else
+      env_cache=(env "DARTQ_DART=$dart" DARTQ_LIBRARY_CACHE=1 DARTQ_ANSWER_RECORD=0)
+      pattern='library cache hit'
+    fi
+    sidecar_stop_daemons
+    history_clear
+    dq "$prefix-$cache-seed" "${env_cache[@]}"
+    [ "$hit" = 1 ] && { pinned_wait_saved || true; }
+    sidecar_stop_daemons
+    history_clear
+    oracle "$prefix-$cache-oracle"
+    dq "$prefix-$cache" "${env_cache[@]}"
+    sidecar_same "$prefix-$cache-oracle" "$prefix-$cache" "$prefix: a daemon-less $cache run: the same set"
+    if [ "$hit" = 1 ]; then
+      pinned_served "$prefix-$cache" "$prefix: a $cache over an unchanged tree" "$pattern"
+    elif history_has "$pattern"; then
+      bad "$prefix: a $cache never replays the host's rows" "$(history_events | grep -- "$pattern" | tail -1)"
+    elif history_has 'answer record and library cache skipped (the plugin host reads inputs it cannot record)' &&
+      history_has 'analyzer pid .* started'; then
+      ok "$prefix: a $cache never replays the host's rows"
+    else
+      bad "$prefix: a $cache never replays the host's rows" "$(history_events | tail -3)"
+    fi
+  done
+  sidecar_stop_daemons
+}
+
 legs_12_run() {
   leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, member plugins refused, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
@@ -500,6 +538,10 @@ var foo3 = 3;
       "$(grep 'settle' "$EVIDENCE/sc-early-events.log" | tail -4)"
   fi
 
+  # With no daemon up, a record and the library cache answer for a host
+  # that records every input its plugins read.
+  sidecar_cold sc-cold-pinned 1
+
   # Plugin code that reads the clock: the rebuilt host runs without the
   # result cache, and still answers the oracle's set.
   printf '// DateTime.now() would make the rules time-dependent.\n' >>"$ws/tools/probe_lints/lib/main.dart"
@@ -523,7 +565,15 @@ var foo3 = 3;
   else
     ok "a host reading the clock is never answered ahead of the settle"
   fi
-  sidecar_stop_daemons
+  if grep -q 'library cache saved' "$EVIDENCE/sc-clock-early-events.log"; then
+    bad "a host reading the clock writes no library cache entry" \
+      "$(grep 'library cache saved' "$EVIDENCE/sc-clock-early-events.log" | tail -1)"
+  else
+    ok "a host reading the clock writes no library cache entry"
+  fi
+  # Nor does a daemon-less run replay its rows from a record or the
+  # library cache.
+  sidecar_cold sc-cold-clock 0
 
   # The hosts are a cache face of their own.
   "$DARTQ" cache stats >"$EVIDENCE/sc-cache.out" 2>&1

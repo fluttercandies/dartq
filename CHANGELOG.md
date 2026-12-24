@@ -459,6 +459,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `asset_does_not_exist` and its family on the second. The same holds for
   an options include outside the walk and the SDK's release files. Entries
   of the earlier format are a miss.
+- An answered-turn record or library cache entry no longer answers for a
+  plugin host whose plugin code reads what the host cannot record (the
+  clock, the environment, processes, the network, randomness): with no
+  daemon up and on a resident daemon's cold start, both replayed that
+  host's rows, which need not be what `dart analyze` reports now. Such a
+  host's runs go to the analysis server and write neither; the events log
+  says so. One check decides this and the early answer alike.
 - The plugin host no longer takes a file its plugin code reads behind a
   closed folder, behind a file, or through a link loop for an absent one:
   its input fingerprint spelled every failed stat as absence, so a
