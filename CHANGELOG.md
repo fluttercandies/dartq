@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The in-process engine (`--engine`), `dartq daemon` and `dartq fix`
+  run the analysis options' plugins under the run's own SDK — the one
+  `--sdk-path`, `$DART_SDK`, `dartq.yaml`, `.fvmrc` or `PATH` resolved —
+  instead of the `dart` on `PATH`: the official plugins' synthetic
+  package resolves (`dart pub get`) and trains its snapshots with that
+  SDK's `dart`, and every plugin starts under it. A run whose `PATH`
+  held another SDK's `dart`, or none, failed the plugins' `pub get` or
+  started them on the wrong VM. The synthetic package is kept per SDK,
+  so runs under two SDKs no longer share one resolution and one trained
+  snapshot.
 - `dartq fix --role ignore_line` writes one `// ignore: a, b` above a line
   that reports several codes, where it stacked one comment per code and
   the analyzer read only the last, so the other codes still reported;

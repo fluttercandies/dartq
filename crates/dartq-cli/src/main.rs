@@ -2960,6 +2960,7 @@ fn analyze_targets(
                 &root,
                 &config.pub_config,
                 &config.config_dir,
+                &dartq_sdk::dart_of_sdk_root(config.sdk.dart_sdk_root()),
             )
         } else {
             dartq_commands::plugins::PluginSet::default()

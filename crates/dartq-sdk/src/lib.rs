@@ -58,7 +58,7 @@ mod query;
 pub use extension_faces::EXTENSION_FACE_SOURCES;
 pub use flat_libraries::FLAT_LIBRARIES;
 pub use loader::SdkError;
-pub use locate::{dart_sdk_root, dart_sdk_root_of_dart};
+pub use locate::{dart_of_sdk_root, dart_sdk_root, dart_sdk_root_of_dart};
 pub use metadata::{
     AllowedExperiments, DEPRECATED_SDK_LIBRARIES, EmbedderLibraries, IMPLICITLY_IMPORTED_LIBRARIES,
     Importability, SdkIdentity, SdkLibraries, SdkLibrary, SdkSnapshot, TargetLibraries,

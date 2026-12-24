@@ -117,6 +117,7 @@ fn compat_sample_diagnostics_merge_and_fixes_apply_over_a_live_process() {
     assert_eq!(discovered.manifest.entrypoint, "bin/compat_plugin.dart");
 
     let mut runtime = PluginRuntime::spawn(SpawnSpec::dart(
+        Path::new("dart"),
         &discovered.dir,
         discovered.manifest.clone(),
     ))
@@ -849,6 +850,7 @@ fn drive_overlay(row: &OverlayRow) {
     assert_eq!(discovered.manifest.entrypoint, row.entrypoint);
 
     let mut runtime = PluginRuntime::spawn(SpawnSpec::dart(
+        Path::new("dart"),
         &discovered.dir,
         discovered.manifest.clone(),
     ))

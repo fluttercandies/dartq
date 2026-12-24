@@ -35,6 +35,8 @@ dartq-pub = { workspace = true }
 # The rename faces' new-name gate rejects the scanner's reserved words: the
 # keyword table is the scanner's own classification, not a daemon fork.
 dartq-scanner = { workspace = true }
+# The plugins of a session run under its SDK's own `dart`.
+dartq-sdk = { workspace = true }
 dartq-snapshot = { workspace = true }
 dartq-source = { workspace = true }
 # The debug faces' orphan manifests (#2619) live under the session
@@ -67,7 +69,6 @@ libc = { workspace = true }
 
 [dev-dependencies]
 dartq-package = { workspace = true }
-dartq-sdk = { workspace = true }
 # The session-economics answers (query symbols/since) validate against the
 # published schema in the overlay-scenario test.
 dartq-schema = { workspace = true }

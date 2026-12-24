@@ -187,10 +187,11 @@ impl PluginHosts {
     /// convention and the governing `analysis_options`' pub-native `plugins:`
     /// section resolved through `pub_config` (the parsed
     /// `package_config.json` in `config_dir`; no overrides) — and spawns
-    /// each hit. The daemon passes its workspace root plus the resolution
-    /// its engine runs on, the CLI its process working directory.
+    /// each hit under `dart`, the run's SDK's VM. The daemon passes its
+    /// workspace root plus the resolution its engine runs on, the CLI its
+    /// process working directory.
     #[must_use]
-    pub fn launch(root: &Path, pub_config: &PackageConfig, config_dir: &Path) -> Self {
+    pub fn launch(root: &Path, pub_config: &PackageConfig, config_dir: &Path, dart: &Path) -> Self {
         let declared = declared_plugin_sources(root);
         // The absent shape: an empty path borrow and an empty slice — the
         // pub-native source contributes nothing and allocates nothing.
@@ -236,7 +237,7 @@ impl PluginHosts {
             .into_iter()
             .map(|plugin| {
                 let name = plugin.manifest.name.clone();
-                match PluginRuntime::spawn(SpawnSpec::dart(&plugin.dir, plugin.manifest)) {
+                match PluginRuntime::spawn(SpawnSpec::dart(dart, &plugin.dir, plugin.manifest)) {
                     Ok(runtime) => Host {
                         name,
                         runtime: Some(runtime),

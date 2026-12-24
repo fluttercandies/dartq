@@ -279,6 +279,11 @@ pub fn plugin_manager_root() -> Option<PathBuf> {
 /// the synthetic pubspec verbatim (a user override of
 /// `analysis_server_plugin` itself wins over the shim mapping).
 ///
+/// `dart` is the run's SDK's VM: it resolves the package (`dart pub
+/// get`), trains the snapshots, and is the one [`crate::SpawnSpec::dart`]
+/// launches the entrypoints with. The package is kept per VM — its
+/// resolution and snapshots are that SDK's.
+///
 /// Empty input is the absent path: no filesystem touch, no pub, `Ok([])`.
 ///
 /// # Errors
@@ -289,6 +294,7 @@ pub fn plugin_manager_root() -> Option<PathBuf> {
 pub fn bootstrap(
     plugins: &[OfficialPlugin],
     dependency_overrides: &[(String, OfficialSource)],
+    dart: &Path,
 ) -> Result<Vec<DiscoveredPlugin>, BootstrapError> {
     if plugins.is_empty() {
         return Ok(Vec::new());
@@ -302,13 +308,13 @@ pub fn bootstrap(
         .ok_or(BootstrapError::HostMissing)?
         .join("plugin-manager");
     let pubspec = pubspec_yaml(&host, &shim, plugins, dependency_overrides);
-    let dir = root.join(format!("{:016x}", content_hash(&pubspec)));
-    materialize(&dir, &pubspec, plugins)?;
+    let dir = root.join(format!("{:016x}", package_key(&pubspec, dart)));
+    materialize(&dir, &pubspec, plugins, dart)?;
     // The trained-snapshot face: each entrypoint gets an app-jit snapshot
     // when one can be produced, and the manifest then names the snapshot
     // (the VM recognizes it by magic; `SpawnSpec::dart`'s argv is
     // unchanged). A missing snapshot leaves the source entrypoint.
-    let snapshots = prepare_snapshots(&dir, &host, plugins, dependency_overrides);
+    let snapshots = prepare_snapshots(&dir, &host, plugins, dependency_overrides, dart);
     Ok(plugins
         .iter()
         .enumerate()
@@ -444,6 +450,7 @@ fn materialize(
     dir: &Path,
     pubspec: &str,
     plugins: &[OfficialPlugin],
+    dart: &Path,
 ) -> Result<(), BootstrapError> {
     let io = |reason: String| BootstrapError::Io {
         dir: dir.to_path_buf(),
@@ -459,7 +466,7 @@ fn materialize(
     }
     let resolved = dir.join(".dart_tool").join("package_config.json").is_file();
     if changed || !resolved {
-        pub_get(dir)?;
+        pub_get(dir, dart)?;
     }
     Ok(())
 }
@@ -468,18 +475,18 @@ fn materialize(
 /// group (a pub descendant holding the output pipes must die with it),
 /// both streams drain into bounded tail buffers (a full pipe must not
 /// wedge pub), and an overrun is a group kill plus the timeout note.
-fn pub_get(dir: &Path) -> Result<(), BootstrapError> {
+fn pub_get(dir: &Path, dart: &Path) -> Result<(), BootstrapError> {
     #[cfg(unix)]
     let mut command = {
         use std::os::unix::process::CommandExt;
-        let mut command = Command::new("dart");
+        let mut command = Command::new(dart);
         command.args(["pub", "get"]).current_dir(dir);
         command.process_group(0);
         command
     };
     #[cfg(not(unix))]
     let mut command = {
-        let mut command = Command::new("dart");
+        let mut command = Command::new(dart);
         command.args(["pub", "get"]).current_dir(dir);
         command
     };
@@ -497,7 +504,7 @@ fn pub_get(dir: &Path) -> Result<(), BootstrapError> {
         Err(error) => {
             return Err(BootstrapError::Pub {
                 dir: dir.to_path_buf(),
-                output: format!("cannot spawn `dart pub get`: {error}"),
+                output: format!("cannot spawn `{} pub get`: {error}", dart.display()),
             });
         }
     };
@@ -559,6 +566,7 @@ fn prepare_snapshots(
     host: &Path,
     plugins: &[OfficialPlugin],
     dependency_overrides: &[(String, OfficialSource)],
+    dart: &Path,
 ) -> Vec<Option<String>> {
     if std::env::var("DARTQ_PLUGIN_SNAPSHOT").as_deref() == Ok("0") {
         return vec![None; plugins.len()];
@@ -583,7 +591,7 @@ fn prepare_snapshots(
             if fresh {
                 return Some(snapshot);
             }
-            match train_snapshot(dir, &entry, timeout) {
+            match train_snapshot(dir, &entry, timeout, dart) {
                 Ok(()) => {
                     let _ = std::fs::write(dir.join(format!("{entry}.key")), key);
                     Some(snapshot)
@@ -679,7 +687,12 @@ fn fingerprint_tree(root: &Path) -> u64 {
 /// the process exits zero, and the VM writes the trained snapshot, which
 /// is staged pid-uniquely and renamed into place (two bootstraps racing
 /// on one cache directory cannot interleave a half-written snapshot).
-fn train_snapshot(dir: &Path, entry_rel: &str, timeout: Duration) -> Result<(), String> {
+fn train_snapshot(
+    dir: &Path,
+    entry_rel: &str,
+    timeout: Duration,
+    dart: &Path,
+) -> Result<(), String> {
     let payload = dir.join("lib").join("_train_payload.dart");
     if let Some(parent) = payload.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("payload dir: {e}"))?;
@@ -689,7 +702,7 @@ fn train_snapshot(dir: &Path, entry_rel: &str, timeout: Duration) -> Result<(), 
     let _ = std::fs::remove_file(&staged);
     let snapshot = dir.join(format!("{entry_rel}.jit"));
 
-    let mut command = Command::new("dart");
+    let mut command = Command::new(dart);
     command
         .arg("--snapshot-kind=app-jit")
         .arg(format!("--snapshot={}", staged.display()))
@@ -948,9 +961,19 @@ fn write_if_changed(path: &Path, contents: &str) -> std::io::Result<bool> {
 /// and therefore the directory; unchanged declarations reuse the resolved
 /// package across runs. `DefaultHasher` is deterministic across processes
 /// (fixed keys), which is all a cache key needs.
-fn content_hash(text: &str) -> u64 {
+/// The synthetic package's key: its pubspec and the VM that resolves it,
+/// named by path and by its SDK's `version` file (an SDK upgraded in
+/// place keeps its path). Another SDK's pub resolves other versions, and
+/// a trained snapshot loads only in the VM that wrote it.
+fn package_key(pubspec: &str, dart: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
+    pubspec.hash(&mut hasher);
+    dart.hash(&mut hasher);
+    let version = dart
+        .parent()
+        .and_then(Path::parent)
+        .and_then(|sdk| std::fs::read_to_string(sdk.join("version")).ok());
+    version.hash(&mut hasher);
     hasher.finish()
 }
 

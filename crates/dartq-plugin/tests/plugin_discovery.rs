@@ -127,6 +127,7 @@ fn discovery_spawns_the_fixture_and_round_trips_fixes() {
     let discovered = &report.plugins[0];
     assert_eq!(discovered.manifest.name, "fixer");
     let mut runtime = PluginRuntime::spawn(SpawnSpec::dart(
+        Path::new("dart"),
         &discovered.dir,
         discovered.manifest.clone(),
     ))

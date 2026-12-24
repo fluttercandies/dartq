@@ -1689,7 +1689,12 @@ impl Session {
         // The plugin set spawns eagerly at assembly:
         // the handshake completes before the first turn. An empty discovery
         // costs one options-file lookup and spawns nothing.
-        let plugins = PluginSet::launch(&workspace_root, &pub_config, &config_dir);
+        let plugins = PluginSet::launch(
+            &workspace_root,
+            &pub_config,
+            &config_dir,
+            &dartq_sdk::dart_of_sdk_root(&sdk_root),
+        );
         // The config-input baseline (#2596): stamped at assembly — the
         // advisory's own evaluation moment — so only a later disk move of
         // pubspec / package config / analysis options re-evaluates it.
@@ -2168,8 +2173,12 @@ impl Session {
             self.settled.clear();
             self.pub_config = pub_config;
             self.config_dir = config_dir;
-            let fresh_plugins =
-                PluginSet::launch(&self.workspace_root, &self.pub_config, &self.config_dir);
+            let fresh_plugins = PluginSet::launch(
+                &self.workspace_root,
+                &self.pub_config,
+                &self.config_dir,
+                &dartq_sdk::dart_of_sdk_root(&self.sdk_root),
+            );
             std::mem::replace(&mut self.plugins, fresh_plugins).shutdown();
         }
         // Either arm re-notes the stamp: the universe equals whatever
@@ -3356,7 +3365,14 @@ impl Session {
             .spawn(move || {
                 fix_worker_body(
                     job,
-                    hosts.unwrap_or_else(|| PluginHosts::launch(&root, &pub_config, &config_dir)),
+                    hosts.unwrap_or_else(|| {
+                        PluginHosts::launch(
+                            &root,
+                            &pub_config,
+                            &config_dir,
+                            &dartq_sdk::dart_of_sdk_root(&sdk),
+                        )
+                    }),
                     &done,
                     sdk,
                 );
@@ -6923,6 +6939,15 @@ mod tests {
         let host = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dartq-plugin-host");
         let (workspace, mut session) = fixture("fix-budget-unit");
         session.set_fix_budget(Duration::from_millis(300));
+        // A plugin runs under its session's SDK's own `dart`: the
+        // fixture's SDK borrows the `dart` on PATH.
+        #[cfg(unix)]
+        {
+            let dart = dartq_toolchain::find_dart(None).expect("the `dart` on PATH");
+            fs::create_dir_all(session.sdk_root.join("bin")).expect("fixture sdk bin");
+            std::os::unix::fs::symlink(dart, dartq_sdk::dart_of_sdk_root(&session.sdk_root))
+                .expect("the fixture SDK's dart");
+        }
 
         // plugins/slow: the shared slow_plugin.dart fixture (a normal
         // handshake, then a 30 s stall per `request/fixes`). The manifest's

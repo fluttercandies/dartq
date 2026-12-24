@@ -38,8 +38,12 @@ fn run(target: &Path) -> i32 {
             return 2;
         }
     };
-    let mut plugins =
-        dartq_commands::plugins::PluginSet::launch(&root, &config.pub_config, &config.config_dir);
+    let mut plugins = dartq_commands::plugins::PluginSet::launch(
+        &root,
+        &config.pub_config,
+        &config.config_dir,
+        &dartq_sdk::dart_of_sdk_root(config.sdk.dart_sdk_root()),
+    );
     let mut engine = match dartq_engine::Engine::new(config) {
         Ok(engine) => engine,
         Err(error) => {

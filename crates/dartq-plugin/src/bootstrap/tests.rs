@@ -6,11 +6,11 @@
 //! under a shell timeout, in the serial window.
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
-    OfficialPlugin, OfficialSource, bootstrap, content_hash, dart_string_literal, entrypoint_dart,
-    entrypoint_path, host_package_with, pubspec_yaml,
+    OfficialPlugin, OfficialSource, bootstrap, dart_string_literal, entrypoint_dart,
+    entrypoint_path, host_package_with, materialize, package_key, pubspec_yaml, train_snapshot,
 };
 use crate::SpawnSpec;
 
@@ -175,14 +175,15 @@ fn the_cache_key_is_stable_and_content_addressed() {
     };
     let one = pubspec_yaml(host, shim, std::slice::from_ref(&plugin), &[]);
     let two = pubspec_yaml(host, shim, &[plugin], &[]);
+    let dart = Path::new("dart");
     assert_eq!(
-        content_hash(&one),
-        content_hash(&two),
+        package_key(&one, dart),
+        package_key(&two, dart),
         "same text, same key"
     );
     // A moved host (or any content change) re-keys the cache directory.
     let moved = pubspec_yaml(Path::new("/other-host"), shim, &[], &[]);
-    assert_ne!(content_hash(&one), content_hash(&moved));
+    assert_ne!(package_key(&one, dart), package_key(&moved, dart));
 }
 
 #[test]
@@ -206,7 +207,62 @@ fn the_host_locator_requires_the_shim_layout() {
 #[test]
 fn bootstrap_empty_input_touches_nothing() {
     // The absent path: no host lookup, no cache, no pub — `Ok([])`.
-    assert_eq!(bootstrap(&[], &[]).expect("empty bootstrap"), Vec::new());
+    assert_eq!(
+        bootstrap(&[], &[], Path::new("dart")).expect("empty bootstrap"),
+        Vec::new()
+    );
+}
+
+/// A stand-in `dart` under `dir/sdk/bin` that logs its arguments to
+/// `dir/calls` and, as `pub get` would, writes the package resolution.
+#[cfg(unix)]
+fn fake_dart(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = dir.join("sdk/bin");
+    std::fs::create_dir_all(&bin).expect("sdk bin");
+    std::fs::write(dir.join("sdk/version"), "3.99.0\n").expect("version");
+    let dart = bin.join("dart");
+    std::fs::write(
+        &dart,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n\
+             mkdir -p .dart_tool && echo '{{}}' > .dart_tool/package_config.json\n",
+            dir.join("calls").display()
+        ),
+    )
+    .expect("fake dart");
+    std::fs::set_permissions(&dart, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    dart
+}
+
+/// The run's SDK resolves the synthetic package and trains its
+/// snapshots, never the `dart` on `PATH`; the package is kept per VM.
+#[cfg(unix)]
+#[test]
+fn the_package_resolves_and_trains_under_the_given_dart() {
+    let scratch = TempDir::new("given-dart");
+    let dart = fake_dart(scratch.path());
+    let plugins = [OfficialPlugin {
+        name: "dq_probe".to_owned(),
+        source: OfficialSource::Path(scratch.path().join("plugin")),
+    }];
+    let dir = scratch.path().join("package");
+    materialize(&dir, "name: plugin_entrypoint\n", &plugins, &dart).expect("materialize");
+    let entry = entrypoint_path(0, &plugins[0]);
+    // The stand-in speaks no wire: the training fails, after it ran.
+    assert!(train_snapshot(&dir, &entry, Duration::from_secs(10), &dart).is_err());
+    let calls = std::fs::read_to_string(scratch.path().join("calls")).expect("calls");
+    let calls: Vec<&str> = calls.lines().collect();
+    assert_eq!(calls[0], "pub get");
+    assert!(calls[1].starts_with("--snapshot-kind=app-jit"), "{calls:?}");
+    let pubspec = "name: plugin_entrypoint\n";
+    assert_ne!(
+        package_key(pubspec, &dart),
+        package_key(pubspec, Path::new("/usr/bin/dart"))
+    );
+    let key = package_key(pubspec, &dart);
+    std::fs::write(scratch.path().join("sdk/version"), "3.99.1\n").expect("upgrade");
+    assert_ne!(key, package_key(pubspec, &dart), "an SDK upgraded in place");
 }
 
 /// The minimal official-style plugin fixture (the smoke fixture's shape):
@@ -379,7 +435,7 @@ fn bootstrap_runs_an_official_plugin_end_to_end() {
         name: "dq_boot_probe".to_owned(),
         source: OfficialSource::Path(plugin_root.path().to_path_buf()),
     }];
-    let discovered = match bootstrap(&declared, &[]) {
+    let discovered = match bootstrap(&declared, &[], Path::new("dart")) {
         Ok(discovered) => discovered,
         Err(error @ crate::BootstrapError::Pub { .. }) => {
             println!("skipping: pub could not resolve the bootstrap package: {error}");
@@ -393,6 +449,7 @@ fn bootstrap_runs_an_official_plugin_end_to_end() {
     assert!(discovered.manifest.entrypoint.starts_with("bin/"));
 
     let mut runtime = crate::PluginRuntime::spawn(SpawnSpec::dart(
+        Path::new("dart"),
         &discovered.dir,
         discovered.manifest.clone(),
     ))
@@ -469,7 +526,7 @@ fn spawn_cold_start_timing() {
     }];
 
     let boot = Instant::now();
-    match bootstrap(&declared, &[]) {
+    match bootstrap(&declared, &[], Path::new("dart")) {
         Ok(_) => {}
         Err(error @ crate::BootstrapError::Pub { .. }) => {
             println!("skipping: pub could not resolve the bootstrap package: {error}");
@@ -479,7 +536,7 @@ fn spawn_cold_start_timing() {
     }
     let bootstrap_cold = boot.elapsed();
     let boot = Instant::now();
-    let discovered = bootstrap(&declared, &[]).expect("cached bootstrap");
+    let discovered = bootstrap(&declared, &[], Path::new("dart")).expect("cached bootstrap");
     let bootstrap_cached = boot.elapsed();
     assert_eq!(discovered.len(), 1);
     let plugin = discovered.into_iter().next().expect("the timing plugin");
@@ -488,9 +545,12 @@ fn spawn_cold_start_timing() {
     let files = dartq_source::FileTable::new();
     for run in 0..3 {
         let t = Instant::now();
-        let mut runtime =
-            crate::PluginRuntime::spawn(SpawnSpec::dart(&plugin.dir, plugin.manifest.clone()))
-                .expect("spawn+handshake");
+        let mut runtime = crate::PluginRuntime::spawn(SpawnSpec::dart(
+            Path::new("dart"),
+            &plugin.dir,
+            plugin.manifest.clone(),
+        ))
+        .expect("spawn+handshake");
         let spawn_handshake = t.elapsed();
 
         let census = runtime.rule_census();

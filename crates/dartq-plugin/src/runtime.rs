@@ -183,7 +183,7 @@ const BURST_SETTLE: Duration = Duration::from_millis(5);
 /// protocol, isolation, and restarts.
 #[derive(Clone, Debug)]
 pub struct SpawnSpec {
-    /// Executable, e.g. `dart` (resolved over `PATH`).
+    /// Executable: the run's SDK's `dart`, or a compiled plugin.
     pub program: String,
     /// Arguments after the program; for the manifest contract this is the
     /// entrypoint path ([`SpawnSpec::dart`] builds it — a script, kernel
@@ -239,8 +239,9 @@ impl SpawnSpec {
     /// The manifest contract's default launch, branched on the manifest's
     /// [`EntrypointKind`] — this is the one place the spawn argv is built:
     ///
-    /// - `source` / `kernel`: `dart <entrypoint>`. Both share the argv;
-    ///   they differ in what the VM does with the file. A source script is
+    /// - `source` / `kernel`: `<dart> <entrypoint>`, `dart` the run's
+    ///   SDK's VM. Both share the argv; they differ in what the VM does
+    ///   with the file. A source script is
     ///   compiled by the VM's in-process CFE at startup; a kernel snapshot
     ///   (`.dill`) — and a trained app-jit snapshot (`.jit`, the
     ///   bootstrap's per-plugin cache) — is recognized by magic number and
@@ -255,9 +256,9 @@ impl SpawnSpec {
     /// Query serving stays off — a caller with a query server (the daemon's
     /// analyze face) flips [`SpawnSpec::serve_queries`].
     #[must_use]
-    pub fn dart(plugin_dir: &Path, manifest: Manifest) -> Self {
+    pub fn dart(dart: &Path, plugin_dir: &Path, manifest: Manifest) -> Self {
         let mut spec = Self {
-            program: "dart".to_owned(),
+            program: dart.to_string_lossy().into_owned(),
             args: vec![manifest.entrypoint.clone()],
             current_dir: plugin_dir.to_path_buf(),
             manifest,
@@ -2463,8 +2464,12 @@ mod tests {
         // snapshot differs in what the VM does with the file (magic-number
         // sniff, direct load), not in how it is spawned.
         for kind in ["source", "kernel"] {
-            let spec = SpawnSpec::dart(dir, manifest_for(kind, "bin/serve"));
-            assert_eq!(spec.program, "dart");
+            let spec = SpawnSpec::dart(
+                Path::new("/sdk/bin/dart"),
+                dir,
+                manifest_for(kind, "bin/serve"),
+            );
+            assert_eq!(spec.program, "/sdk/bin/dart");
             assert_eq!(spec.args, vec!["bin/serve".to_owned()]);
             assert_eq!(spec.current_dir, dir);
         }
@@ -2472,7 +2477,11 @@ mod tests {
         // The exe form drops the dart front end: the precompiled executable
         // is the program (absolutized — resolution must not depend on the
         // child's cwd change ordering), with no args.
-        let spec = SpawnSpec::dart(dir, manifest_for("exe", "bin/serve.exe"));
+        let spec = SpawnSpec::dart(
+            Path::new("/sdk/bin/dart"),
+            dir,
+            manifest_for("exe", "bin/serve.exe"),
+        );
         let program = Path::new(&spec.program);
         assert!(program.is_absolute(), "exe program absolutized: {spec:?}");
         assert!(program.ends_with("bin/serve.exe"), "{spec:?}");
@@ -2494,7 +2503,11 @@ mod tests {
             r#"{"name": "n", "version": "1.0.0", "entrypoint": "x", "timeouts": {"request_retries": 0}}"#,
         )
         .expect("parse");
-        let mut runtime = PluginRuntime::lazy(SpawnSpec::dart(Path::new("/plugins/dcl"), manifest));
+        let mut runtime = PluginRuntime::lazy(SpawnSpec::dart(
+            Path::new("dart"),
+            Path::new("/plugins/dcl"),
+            manifest,
+        ));
         // Shape of a live generation at the spawn sites (launch_once sets
         // the flag before any worker thread is created).
         runtime.alive.store(true, Ordering::Relaxed);

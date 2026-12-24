@@ -271,11 +271,11 @@ struct PluginSlot {
 /// the first cycle that feeds spawns it ([`PluginRuntime::lazy`]). The
 /// analyze face opts into the T4 Query API: the daemon owns the engine
 /// view the reverse queries answer against.
-fn lazy_slot(plugin: DiscoveredPlugin) -> PluginSlot {
+fn lazy_slot(plugin: DiscoveredPlugin, dart: &Path) -> PluginSlot {
     let name = plugin.manifest.name.clone();
     let spec = SpawnSpec {
         serve_queries: true,
-        ..SpawnSpec::dart(&plugin.dir, plugin.manifest)
+        ..SpawnSpec::dart(dart, &plugin.dir, plugin.manifest)
     };
     PluginSlot {
         name,
@@ -331,9 +331,16 @@ impl PluginSet {
     /// set and surfaces like a spawn failure — one `dartq/plugin_crashed`
     /// row per declared plugin on the first anchored cycle, the session
     /// alive. A plugin whose later spawn fails surfaces the same way on
-    /// the cycle that first needs it.
+    /// the cycle that first needs it. `dart` is the session's SDK's VM: it
+    /// runs the bootstrap's pub and every plugin, never the `dart` on
+    /// `PATH`.
     #[must_use]
-    pub fn launch(workspace_root: &Path, pub_config: &PackageConfig, config_dir: &Path) -> Self {
+    pub fn launch(
+        workspace_root: &Path,
+        pub_config: &PackageConfig,
+        config_dir: &Path,
+        dart: &Path,
+    ) -> Self {
         // The declaration seam is the commands side's single fact source
         // (`declared_plugin_sources` + `plugin_package_config` +
         // `bootstrap_declared` in `dartq-commands`): the daemon depends on
@@ -383,7 +390,7 @@ impl PluginSet {
             .iter()
             .map(|plugin| plugin.manifest.name.clone())
             .collect();
-        let boot = bootstrap_declared(options_file, &resolved, pub_config, config_dir);
+        let boot = bootstrap_declared(options_file, &resolved, pub_config, config_dir, dart);
         // A declaration the bootstrap owns suppresses its discovery skip
         // row — the "not resolved by pub; run `pub get`" hint would mislead
         // for a plugin dartq is serving right here.
@@ -408,8 +415,12 @@ impl PluginSet {
         for (name, error) in &boot.failed {
             eprintln!("dartq-daemon: plugin `{name}` failed to bootstrap: {error}");
         }
-        let mut plugins: Vec<PluginSlot> = report.plugins.into_iter().map(lazy_slot).collect();
-        plugins.extend(boot.spawned.into_iter().map(lazy_slot));
+        let mut plugins: Vec<PluginSlot> = report
+            .plugins
+            .into_iter()
+            .chain(boot.spawned)
+            .map(|plugin| lazy_slot(plugin, dart))
+            .collect();
         plugins.extend(
             boot.failed
                 .into_iter()
@@ -1926,7 +1937,12 @@ mod tests {
     fn launch(workspace: &Path) -> PluginSet {
         let config =
             PackageConfig::parse(r#"{"configVersion": 2, "packages": []}"#).expect("valid config");
-        PluginSet::launch(workspace, &config, &workspace.join(".dart_tool"))
+        PluginSet::launch(
+            workspace,
+            &config,
+            &workspace.join(".dart_tool"),
+            Path::new("dart"),
+        )
     }
 
     /// The absent path of the core-first invariant, end to end: a

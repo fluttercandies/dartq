@@ -2771,12 +2771,12 @@ mod tests {
         std::fs::write(dir.join("lib/main.dart"), "void main() {}\n").expect("entrypoint");
         let config =
             PackageConfig::parse(r#"{"configVersion": 2, "packages": []}"#).expect("config");
-        let set = PluginSet::launch(&declared, &config, &declared);
+        let set = PluginSet::launch(&declared, &config, &declared, Path::new("dart"));
         assert!(!set.is_empty(), "the declared plugin registers lazily");
         set.shutdown();
 
         let plain = workspace("plugin_launch_plain", &[("lib/main.dart", "var x = 1;\n")]);
-        let set = PluginSet::launch(&plain, &config, &plain);
+        let set = PluginSet::launch(&plain, &config, &plain, Path::new("dart"));
         assert!(set.is_empty(), "no declaration, no convention dir, no set");
     }
 

@@ -41,6 +41,15 @@ pub fn dart_sdk_root_of_dart(dart: &Path) -> Option<PathBuf> {
     Some(fs::canonicalize(&root).unwrap_or(root))
 }
 
+/// The `dart` of the Dart SDK at `dart_sdk_root`: the VM every child of
+/// a run under that SDK runs on (a plugin, its pub resolution).
+#[must_use]
+pub fn dart_of_sdk_root(dart_sdk_root: &Path) -> PathBuf {
+    dart_sdk_root
+        .join("bin")
+        .join(if cfg!(windows) { "dart.exe" } else { "dart" })
+}
+
 /// `root` itself is a plain Dart SDK root.
 fn sdk_layout(root: &Path) -> Option<PathBuf> {
     root.join("lib")

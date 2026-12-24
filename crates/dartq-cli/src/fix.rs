@@ -288,13 +288,20 @@ fn launch_hosts() -> PluginHosts {
     launch_hosts_in(&cwd)
 }
 
-/// [`launch_hosts`] over an injectable root.
+/// [`launch_hosts`] over an injectable root. The plugins run under the
+/// `dart` of the SDK the fix pass's engine resolves through the same
+/// discovery chain; with none, under the `dart` on `PATH`, whose spawn
+/// failure is the plugin's error.
 fn launch_hosts_in(cwd: &Path) -> PluginHosts {
     let config_dir = cwd.join(".dart_tool");
     let Some(pub_config) = resolve_pub_config(&config_dir.join("package_config.json")) else {
         return PluginHosts::empty();
     };
-    PluginHosts::launch(cwd, &pub_config, &config_dir)
+    let dart = dartq_commands::workspace::resolve_sdk_root(cwd, None).map_or_else(
+        |_| PathBuf::from("dart"),
+        |root| dartq_sdk::dart_of_sdk_root(&root),
+    );
+    PluginHosts::launch(cwd, &pub_config, &config_dir, &dart)
 }
 
 /// The pub-native config at `config_path`, forked on its state:

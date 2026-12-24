@@ -303,6 +303,7 @@ pub fn bootstrap_declared(
     resolved: &[String],
     pub_config: &PackageConfig,
     config_dir: &Path,
+    dart: &Path,
 ) -> BootstrapOutcome {
     let mut outcome = BootstrapOutcome {
         spawned: Vec::new(),
@@ -316,7 +317,7 @@ pub fn bootstrap_declared(
     if plugins.is_empty() {
         return outcome;
     }
-    match bootstrap(&plugins, &overrides) {
+    match bootstrap(&plugins, &overrides, dart) {
         Ok(spawned) => outcome.spawned = spawned,
         Err(error) => {
             outcome.failed = plugins
@@ -367,11 +368,11 @@ struct PluginSlot {
 /// the first cycle that feeds spawns it ([`PluginRuntime::lazy`]). The
 /// analyze face opts into the Query API: the run owns the engine view the
 /// reverse queries answer against.
-fn lazy_slot(plugin: DiscoveredPlugin) -> PluginSlot {
+fn lazy_slot(plugin: DiscoveredPlugin, dart: &Path) -> PluginSlot {
     let name = plugin.manifest.name.clone();
     let spec = SpawnSpec {
         serve_queries: true,
-        ..SpawnSpec::dart(&plugin.dir, plugin.manifest)
+        ..SpawnSpec::dart(dart, &plugin.dir, plugin.manifest)
     };
     PluginSlot {
         name,
@@ -405,6 +406,8 @@ impl PluginSet {
     /// `dart pub get`, generated `startPlugin` entrypoints). **No sidecar
     /// process starts here**: every runtime is built lazy, and the first
     /// generation spawns at the first cycle that has something to feed.
+    /// `dart` is the run's SDK's VM: it runs the bootstrap's pub and every
+    /// plugin, never the `dart` on `PATH`.
     ///
     /// The whole boot cost, once per run: the options locator walk and
     /// read, the `plugins/` convention scan, and — only when declarations
@@ -422,7 +425,12 @@ impl PluginSet {
     /// plugin whose later spawn fails surfaces the same way on the cycle
     /// that first needs it.
     #[must_use]
-    pub fn launch(workspace_root: &Path, pub_config: &PackageConfig, config_dir: &Path) -> Self {
+    pub fn launch(
+        workspace_root: &Path,
+        pub_config: &PackageConfig,
+        config_dir: &Path,
+        dart: &Path,
+    ) -> Self {
         let declared = declared_plugin_sources(workspace_root);
         let (options_file, names, decls): (&Path, Vec<String>, &[DeclaredPlugin]) =
             match declared.as_ref() {
@@ -463,7 +471,7 @@ impl PluginSet {
             .iter()
             .map(|plugin| plugin.manifest.name.clone())
             .collect();
-        let boot = bootstrap_declared(options_file, &resolved, pub_config, config_dir);
+        let boot = bootstrap_declared(options_file, &resolved, pub_config, config_dir, dart);
         // A declaration the bootstrap owns suppresses its discovery skip
         // row — the "not resolved by pub; run `pub get`" hint would mislead
         // for a plugin dartq is serving right here.
@@ -488,8 +496,12 @@ impl PluginSet {
         for (name, error) in &boot.failed {
             eprintln!("dartq: plugin `{name}` failed to bootstrap: {error}");
         }
-        let mut plugins: Vec<PluginSlot> = report.plugins.into_iter().map(lazy_slot).collect();
-        plugins.extend(boot.spawned.into_iter().map(lazy_slot));
+        let mut plugins: Vec<PluginSlot> = report
+            .plugins
+            .into_iter()
+            .chain(boot.spawned)
+            .map(|plugin| lazy_slot(plugin, dart))
+            .collect();
         plugins.extend(
             boot.failed
                 .into_iter()
@@ -1346,7 +1358,13 @@ mod tests {
     /// lookup or a pub run.
     #[test]
     fn bootstrap_declared_absent_options_is_empty() {
-        let outcome = bootstrap_declared(Path::new(""), &[], &empty_config(), Path::new(""));
+        let outcome = bootstrap_declared(
+            Path::new(""),
+            &[],
+            &empty_config(),
+            Path::new(""),
+            Path::new("dart"),
+        );
         assert!(outcome.spawned.is_empty());
         assert!(outcome.failed.is_empty());
     }
