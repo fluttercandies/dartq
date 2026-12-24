@@ -7,6 +7,8 @@
 # Two clients asking at once after a switch both get the oracle's rows.
 # An entry injected into the library cache that answers early is
 # contradicted by the settle: reported as a bug, dropped, never again.
+# A settle that fails after an early answer (its server stopped, then
+# killed) leaves the client that answer alone; the next ask is right.
 #
 # Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
 # SKIP.
@@ -173,6 +175,64 @@ int b() => a() + 1;
   run_dartq_in r19-inj-stats "$EARLY_APP" analyze --stats --format json . >/dev/null
   assert_contains "$(err_of r19-inj-stats)" "1 early answers of this daemon differed from their settle" \
     "--stats reports the contradicted early answer"
+
+  # The settle failing after an early answer: the analysis server is
+  # stopped before a switch, so the early answer is the only one that can
+  # reach the client; killed once the client returned, it fails the
+  # settle and the daemon restarts it. The client got that one answer,
+  # dart analyze's, and the next ask is answered right by the new server.
+  # A state no cache holds: the run starts a fresh daemon.
+  history_stop
+  wf "$EARLY_APP/lib/a.dart" "int a() => 2;
+"
+  early_check fail-seed "a fresh daemon before a failing settle"
+  local server_pid
+  server_pid="$(history_events | sed -n 's/.*analyzer pid \([0-9][0-9]*\) started.*/\1/p' | tail -1)"
+  if [ -n "$server_pid" ] && kill -STOP "$server_pid" 2>/dev/null; then
+    # A watchdog: a client the early answer never reached must not hang
+    # the suite.
+    ( sleep 60; kill -KILL "$server_pid" 2>/dev/null ) &
+    local watchdog=$!
+    wf "$EARLY_APP/lib/a.dart" "$state_b"
+    history_clear
+    run_dartq_in r19-fail-b "$EARLY_APP" analyze --format json . >/dev/null
+    local rc=$DQ_RC
+    kill -KILL "$server_pid" 2>/dev/null
+    kill "$watchdog" 2>/dev/null
+    wait "$watchdog" 2>/dev/null
+    early_oracle fail-b
+    assert_eq "$rc" "$(cat "$EVIDENCE/r19-fail-b-oracle.rc")" "a failing settle: the exit tier matches dart analyze"
+    early_rows fail-b "a failing settle"
+    if python3 -c 'import json, sys; json.loads(open(sys.argv[1]).read())' "$EVIDENCE/r19-fail-b.out" 2>/dev/null; then
+      ok "a failing settle: the client got the early answer alone"
+    else
+      bad "a failing settle: the client got the early answer alone" "$(head -c 300 "$EVIDENCE/r19-fail-b.out")"
+    fi
+    local restarted=0
+    for _ in $(seq 300); do
+      if history_has 'analyzer pid .* started (fault)' && history_has 'ahead of the settle'; then
+        restarted=1
+        break
+      fi
+      sleep 0.2
+    done
+    if [ "$restarted" = 1 ] && history_has 'answered from the library cache ahead of the settle'; then
+      ok "a failing settle: answered ahead of it, the server restarted"
+    else
+      bad "a failing settle: answered ahead of it, the server restarted" "$(history_events | tail -4)"
+    fi
+    early_settled
+    history_events >"$EVIDENCE/r19-fail-events.log"
+    wf "$EARLY_APP/lib/a.dart" "$state_a"
+    early_check fail-a "the next ask after a failing settle"
+    if history_has 'analyzer pid .* started'; then
+      bad "the next ask after a failing settle rides the restarted server" "$(history_events | grep started | tail -1)"
+    else
+      ok "the next ask after a failing settle rides the restarted server"
+    fi
+  else
+    bad "a failing settle: the server to stop" "no live analyzer pid in the events log"
+  fi
 
   # Two clients at once after a switch.
   wf "$EARLY_APP/lib/a.dart" "$state_a"
