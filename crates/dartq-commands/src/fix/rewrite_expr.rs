@@ -43,11 +43,16 @@ pub(crate) fn drop_type_question(input: &FixInput<'_>) -> Option<(u32, u32, Stri
 pub(crate) fn drop_bang(input: &FixInput<'_>, pattern: bool) -> Option<(u32, u32, String)> {
     let text = input.text;
     let slice = slice16(text, &input.range)?;
+    if !pattern {
+        // `null_check_always_fails` spans the whole null check (`x!`),
+        // `unnecessary_non_null_assertion` the operator: the `!` that
+        // ends the span goes.
+        return slice
+            .ends_with('!')
+            .then(|| (input.range.end - 1, 1, String::new()));
+    }
     if slice != "!" {
         return None;
-    }
-    if !pattern {
-        return Some((input.range.start, 1, String::new()));
     }
     // The pattern face deletes the token plus the trivia run to the next
     // real token (comments ride `next`'s precedingComments edge).

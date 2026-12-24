@@ -617,8 +617,18 @@ pub(crate) fn drop_catch_stack(text: &str, range: SourceRange) -> Option<(u32, u
 
 /// `unused_label`: the label declaration leaves with its colon and the
 /// whitespace run after it — the code's own proof that no `break` or
-/// `continue` targets the name.
+/// `continue` targets the name. The analyzer reports the whole label, its
+/// colon included (`l:`); a span of the name alone reads the same.
 pub(crate) fn drop_label(text: &str, range: SourceRange) -> Option<(u32, u32, String)> {
+    let start = utf16_offset_to_byte(text, range.offset);
+    let end = utf16_offset_to_byte(text, range.end());
+    let range = match text.get(start..end)?.strip_suffix(':') {
+        Some(name) => SourceRange {
+            offset: range.offset,
+            length: utf16_count(name.trim_end_matches([' ', '\t'])),
+        },
+        None => range,
+    };
     let (_, start, end) = word_slice(text, range)?;
     let (line_start, line_end) = line_bounds(text, start, end)?;
     let head_t = text[line_start..start].trim_end_matches([' ', '\t']);

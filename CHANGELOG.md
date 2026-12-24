@@ -443,6 +443,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The engine's `empty_statements` no longer reports the `;` of a for
   loop's absent condition (`for (;;)`, in a statement or a collection
   element): `dart analyze` holds no statement there.
+- `dartq fix` removes an unused label and the `!` of a null check that
+  always fails again: both rewrites expected spans the analyzer does not
+  report (the label's name without its colon, the `!` without its
+  operand), so neither fix was offered.
 - The library cache no longer answers for a pubspec path whose stat fails
   for another reason than its absence (a folder on the way closed by a
   chmod) with the rows of the tree where the path is absent, or the other

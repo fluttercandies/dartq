@@ -2231,17 +2231,20 @@ fn unused_catch_drops() {
 }
 
 /// `unused_label`: the declaration's `name:` goes with one following
-/// whitespace run; a named-argument shape refuses.
+/// whitespace run — the analyzer's span (`l:`, the colon in it) or the
+/// name's alone; a named-argument shape refuses.
 #[test]
 fn unused_label_drops() {
-    assert_sem_rewrite(
-        "unused_label",
-        "UNUSED_LABEL",
-        "void f() {\n  l: for (;;) {\n    break;\n  }\n}\n",
-        13,
-        1,
-        "void f() {\n  for (;;) {\n    break;\n  }\n}\n",
-    );
+    for length in [1, 2] {
+        assert_sem_rewrite(
+            "unused_label",
+            "UNUSED_LABEL",
+            "void f() {\n  l: for (;;) {\n    break;\n  }\n}\n",
+            13,
+            length,
+            "void f() {\n  for (;;) {\n    break;\n  }\n}\n",
+        );
+    }
     assert_sem_no_fix(
         "unused_label",
         "UNUSED_LABEL",
@@ -6575,6 +6578,16 @@ fn bang_drops() {
         at(source, "!"),
         1,
         "void f(int? x) { int y = x; }\n",
+    );
+    // The analyzer spans the whole null check: the `!` ending it goes.
+    let source = "void f(Null x) { print(x!); }\n";
+    assert_sem_rewrite(
+        "null_check_always_fails",
+        "NULL_CHECK_ALWAYS_FAILS",
+        source,
+        at(source, "x!"),
+        2,
+        "void f(Null x) { print(x); }\n",
     );
     // The pattern face carries the trivia run.
     let source = "void f(int? x) { if (x case int! ) {} }\n";
