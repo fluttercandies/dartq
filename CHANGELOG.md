@@ -507,6 +507,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same files could report different names. Reordering top-level
   declarations now counts as an API change of the file, so a resident
   daemon recomputes the libraries that export it.
+- A library's re-exported names follow its export directives, as in
+  `dart analyze`: when two exported libraries declare the same name, the
+  first directive's wins for importers, and an `ambiguous_export` against
+  the library names the first re-exported name in directive order. Both
+  used to follow the order dartq registered the exported libraries in.
 
 ## [0.1.38] - 2026-12-22
 

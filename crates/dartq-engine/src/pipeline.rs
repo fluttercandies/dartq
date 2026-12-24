@@ -2515,8 +2515,8 @@ fn declare_element(
 /// One library's graph-build rows, collected off-thread by the parallel pass
 /// of [`build_library_graph`]: owned values read straight out of the
 /// resident facts — pre-interned name ids and cloned edge payloads, no
-/// interner or builder touch — for the serial merge to fold in ascending
-/// engine-library order. The merge is the sole ordering authority: the fold
+/// interner or builder touch — for the serial merge to fold in graph
+/// registration order ([`graph_order`]). The merge is the sole ordering authority: the fold
 /// reproduces the serial walk byte for byte (node registration order,
 /// per-node declaration and edge sequences).
 struct LibraryRows {
@@ -2554,15 +2554,16 @@ fn build_library_graph(state: &mut EngineState) -> ResolvedGraph {
     let mut graph_ids: FxHashMap<LibraryId, dartq_resolution::LibraryId> = FxHashMap::default();
 
     // The serial interning hoist: the builder is a plain `&mut self`
-    // structure, and node registration order — the live-library order — is
-    // an observable contract the downstream orderings lean on (the export
-    // fixpoint's first-come tiebreak, the condensation fingerprints).
+    // structure, and node registration order — the live libraries by key
+    // ([`graph_order`]) — is an observable contract the downstream
+    // orderings lean on (the export fixpoint's first-come tiebreak inside
+    // a library cycle, the condensation fingerprints).
     // O(libraries), one hash lookup per URI; everything per-file runs in the
     // lanes below. Each node's unit face registers here too — defining unit
     // first, then the parts in directive order, the oracle's
     // `RuleContext.allUnits` insertion order — straight off the formed
     // `LibraryInfo` (no second directive walk, no `member_files` clone).
-    let live: Vec<LibraryId> = state.libraries.live().collect();
+    let live = graph_order(state);
     for library in &live {
         let info = state.libraries.info(*library).expect("live library");
         let graph_id = builder.intern(&info.key);
@@ -2961,7 +2962,7 @@ fn build_library_graph(state: &mut EngineState) -> ResolvedGraph {
         .collect();
 
     // The serial merge — the sole builder writer and ordering authority:
-    // rows fold in ascending library-id order, exactly the serial walk's
+    // rows fold in graph registration order, exactly the serial walk's
     // sequence (the builder's per-node declaration and edge vectors are
     // independent, so folding them per library changes no byte). Class-family
     // declarations register their declared modifier flags with the name (the
@@ -3231,6 +3232,17 @@ pub(crate) fn member_files(info: &LibraryInfo) -> Vec<FileId> {
     std::iter::once(info.defining)
         .chain(info.parts.iter().copied())
         .collect()
+}
+
+/// The live libraries in graph registration order: by library key, so the
+/// order — the export fixpoint's tiebreak inside a library cycle — follows
+/// the sources, not the order a resident engine met the libraries in (a
+/// late library takes a later or a recycled id).
+fn graph_order(state: &EngineState) -> Vec<LibraryId> {
+    let key = |library: LibraryId| &state.libraries.info(library).expect("live library").key;
+    let mut live: Vec<LibraryId> = state.libraries.live().collect();
+    live.sort_by(|&a, &b| key(a).cmp(key(b)));
+    live
 }
 
 /// Maps a directive's resolved target onto a graph library: in-set file
@@ -5219,7 +5231,7 @@ mod tests {
         // The parity fixtures carry no package dependencies, so the dep-node
         // face this oracle predates stays empty.
         let dep_nodes: FxHashMap<FileId, dartq_resolution::LibraryId> = FxHashMap::default();
-        for library in state.libraries.live() {
+        for library in graph_order(state) {
             let info = state.libraries.info(library).expect("live library");
             let graph_id = builder.intern(&info.key);
             builder.library_name(graph_id, &info.name);
@@ -5229,7 +5241,7 @@ mod tests {
             }
             graph_ids.insert(library, graph_id);
         }
-        for library in state.libraries.live() {
+        for library in graph_order(state) {
             let graph_id = graph_ids[&library];
             for file in member_files(state.libraries.info(library).expect("live library")) {
                 for &name in state.residency[&file].elements.declaration_order() {
@@ -5253,7 +5265,7 @@ mod tests {
             })
             .collect();
         let core = sdk_faces["core"];
-        for library in state.libraries.live() {
+        for library in graph_order(state) {
             let graph_id = graph_ids[&library];
             // The same `!hasDartCoreImport` gate the parallel merge applies
             // (file_state.dart:255-270): an explicit `dart:core` import on

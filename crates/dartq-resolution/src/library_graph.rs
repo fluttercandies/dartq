@@ -43,28 +43,24 @@
 //!   is no ambiguity marker and no non-`dart:`-over-`dart:` priority in
 //!   export scopes — those CFE rules (`source_library_builder.dart:401-434`)
 //!   are not the analyzer's behavior and are not implemented.
-//! - Cycles converge to the same least fixed point regardless of order
-//!   because insertion is monotone (entries are never removed or replaced);
-//!   order only decides which target wins a genuine re-export race. dartq
-//!   pins the oracle's order exactly: the initial pass sweeps exported
-//!   libraries in registration (discovery) order, then the newly-added-name
-//!   worklist drains LIFO (`link.dart:167-206`).
-//!
-//! ## Deviation from the spec sketch, oracle wins
-//!
-//! The spec sketch orders the fixpoint as Tarjan SCC condensation plus a
-//! per-SCC iteration. The pinned oracle (`summary2/link.dart:144-218`
-//! `_buildExportScopes`) applies every exported library's whole scope through
-//! its export records directly — exported builders visited in `builders`
-//! registration order — and then runs a **newly-added-name worklist** drained
-//! LIFO (`additionalExportData.removeLast()`); both compute the same least
-//! fixed point of a monotone operator. The oracle shape is implemented here
-//! verbatim because the visit order is observable in first-come-wins races,
-//! and its termination invariant is exact — a name enters any scope at most
-//! once, so each (flow, name) pair is applied at most once per pass and
-//! enqueued at most once, for total work `O(Σ_flow |final scope of
-//! flow.from|)` hash operations, with no SCC pass, no rounds counter, and no
-//! visited-set bookkeeping beyond the insert itself.
+//! - Scopes resolve one library cycle (strongly connected component over
+//!   import and export edges, upstream's `LibraryCycle`) at a time, in
+//!   dependency order, as upstream links them (`summary2/link.dart`
+//!   `_buildExportScopes`): an export of a library outside the cycle adds
+//!   that library's final scope, in its order, at the directive
+//!   (`LibraryBuilder.addExporters`), so a scope's re-exported names follow
+//!   directive order. Inside a cycle, upstream's fixpoint runs verbatim: the
+//!   exported libraries' whole scopes through their export records in
+//!   registration order, the libraries both exported and exporting again,
+//!   then a newly-added-name worklist drained LIFO
+//!   (`additionalExportData.removeLast()`). Insertion is monotone (entries
+//!   are never removed or replaced), so the fixed point is order-free;
+//!   order decides which target wins a genuine re-export race and the
+//!   scope's insertion order ([`ExportEntry::seq`]), which names an
+//!   `ambiguous_export`. Within a cycle registration order stands in for
+//!   upstream's builder order; the caller registers in a deterministic
+//!   order. A name enters a scope at most once, so each (flow, name) pair
+//!   inserts at most once and the worklist drains.
 //!
 //! # Contracts
 //!
@@ -896,81 +892,50 @@ impl<'t> LibraryGraphBuilder<'t> {
         // Seed: locals first, so no propagation can ever displace them.
         let (mut scopes, locals) = seed_layers(&self.nodes, strings);
 
-        // Flows: one per export edge with an in-graph target, grouped by
-        // source library; within a source, (exporter registration order,
-        // directive source order) — the oracle's Export records on the
-        // exported builder (`addExporters` runs in `builders.values` order).
-        let mut flows: Vec<Flow> = Vec::new();
-        let mut flows_from: Vec<Vec<u32>> = vec![Vec::new(); self.nodes.len()];
-        let mut is_exporter: Vec<bool> = vec![false; self.nodes.len()];
-        for (lib_index, node) in self.nodes.iter().enumerate() {
-            let to = LibraryId::from_index(lib_index);
-            for (dir_index, edge) in node.exports.iter().enumerate() {
-                let Some(target) = edge.target else { continue };
-                let flow_index =
-                    u32::try_from(flows.len()).expect("more than u32::MAX export flows");
-                flows.push(Flow {
-                    from: target,
-                    to,
-                    combinators: (lib_index, dir_index),
-                });
-                flows_from[target.index() as usize].push(flow_index);
-                is_exporter[lib_index] = true;
-            }
-        }
+        // The export scopes, one library cycle at a time in dependency
+        // order — upstream links a cycle once every cycle it reaches is
+        // linked (`link.dart` `_buildExportScopes` per cycle). An export of a
+        // library outside the cycle adds that library's final scope, in its
+        // order, at the directive (`addExporters`); the exports inside the
+        // cycle run upstream's fixpoint.
         let nodes = self.nodes;
-
-        // Initial pass: every flow carries the whole scope of its source as
-        // of its slot, applied directly — exported libraries swept in
-        // registration (intern) order, flows within a source in (exporter,
-        // directive) order (`link.dart:167-179`). This order is the
-        // first-come-wins tiebreak in genuine races.
-        for source in 0..nodes.len() {
-            if flows_from[source].is_empty() {
-                continue;
+        let mut cycle_of = vec![usize::MAX; nodes.len()];
+        let mut flows: Vec<Flow> = Vec::new();
+        let mut flows_from: Vec<Vec<u32>> = vec![Vec::new(); nodes.len()];
+        let mut is_exporter: Vec<bool> = vec![false; nodes.len()];
+        for (cycle_index, cycle) in library_cycles(&nodes).into_iter().enumerate() {
+            for &lib in &cycle {
+                cycle_of[lib] = cycle_index;
             }
-            let names = in_order(&scopes[source]);
-            for &flow_index in &flows_from[source] {
-                let flow = &flows[flow_index as usize];
-                for &name in &names {
-                    apply_flow(flow, name, &nodes, &mut scopes);
-                }
-            }
-        }
-
-        // Both pass: libraries that carry export flows and are themselves
-        // flow targets re-apply their grown scopes — the oracle's `both` set
-        // (`link.dart:181-190`) — enqueuing each newly added name for
-        // further propagation.
-        let mut pending: Vec<(u32, StringId)> = Vec::new();
-        for source in 0..nodes.len() {
-            if flows_from[source].is_empty() || !is_exporter[source] {
-                continue;
-            }
-            let names = in_order(&scopes[source]);
-            for &flow_index in &flows_from[source] {
-                let flow = &flows[flow_index as usize];
-                for &name in &names {
-                    if apply_flow(flow, name, &nodes, &mut scopes) {
-                        pending.push((flow.to.index(), name));
+            for &lib in &cycle {
+                for (dir, edge) in nodes[lib].exports.iter().enumerate() {
+                    let Some(from) = edge.target else { continue };
+                    let flow = Flow {
+                        from,
+                        to: LibraryId::from_index(lib),
+                        combinators: (lib, dir),
+                    };
+                    if cycle_of[from.index() as usize] == cycle_index {
+                        let flow_index =
+                            u32::try_from(flows.len()).expect("more than u32::MAX export flows");
+                        flows.push(flow);
+                        flows_from[from.index() as usize].push(flow_index);
+                        is_exporter[lib] = true;
+                    } else {
+                        for name in in_order(&scopes[from.index() as usize]) {
+                            apply_flow(&flow, name, &nodes, &mut scopes);
+                        }
                     }
                 }
             }
-        }
-
-        // Drain LIFO (`additionalExportData.removeLast()`,
-        // `link.dart:196-206`): a newly added name propagates through the
-        // gaining library's own outflows, and each further insert re-enqueues.
-        // Fixpoint: each (flow, name) is applied at most once successfully —
-        // an insert happens at most once per name per scope — so the stack
-        // drains.
-        while let Some((source, name)) = pending.pop() {
-            for &flow_index in &flows_from[source as usize] {
-                let flow = &flows[flow_index as usize];
-                if apply_flow(flow, name, &nodes, &mut scopes) {
-                    pending.push((flow.to.index(), name));
-                }
-            }
+            resolve_cycle(
+                &cycle,
+                &flows,
+                &flows_from,
+                &is_exporter,
+                &nodes,
+                &mut scopes,
+            );
         }
 
         // The name → declaring-libraries inverted index over class
@@ -1228,6 +1193,129 @@ fn in_order(scope: &FxHashMap<StringId, ExportEntry>) -> Vec<StringId> {
         .collect();
     names.sort_unstable();
     names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The library cycles — the strongly connected components over import and
+/// export edges, upstream's `LibraryCycle` — each listed in registration
+/// order, the cycles in dependency order: a cycle follows every cycle it
+/// reaches (Tarjan's emission order).
+fn library_cycles(nodes: &[NodeBuilder]) -> Vec<Vec<usize>> {
+    let edges: Vec<Vec<usize>> = nodes
+        .iter()
+        .map(|node| {
+            let imports = node.imports.iter().filter_map(|edge| edge.target);
+            let exports = node.exports.iter().filter_map(|edge| edge.target);
+            imports
+                .chain(exports)
+                .map(|target| target.index() as usize)
+                .collect()
+        })
+        .collect();
+    let unvisited = usize::MAX;
+    let mut index = vec![unvisited; nodes.len()];
+    let mut low = vec![0; nodes.len()];
+    let mut on_stack = vec![false; nodes.len()];
+    let mut stack = Vec::new();
+    let mut next = 0;
+    let mut cycles = Vec::new();
+    // The DFS frames: a node and the position of its next successor.
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+    for root in 0..nodes.len() {
+        if index[root] != unvisited {
+            continue;
+        }
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        frames.push((root, 0));
+        while let Some(frame) = frames.last_mut() {
+            let (node, position) = *frame;
+            if let Some(&successor) = edges[node].get(position) {
+                frame.1 += 1;
+                if index[successor] == unvisited {
+                    index[successor] = next;
+                    low[successor] = next;
+                    next += 1;
+                    stack.push(successor);
+                    on_stack[successor] = true;
+                    frames.push((successor, 0));
+                } else if on_stack[successor] {
+                    low[node] = low[node].min(index[successor]);
+                }
+                continue;
+            }
+            frames.pop();
+            if let Some(&(parent, _)) = frames.last() {
+                low[parent] = low[parent].min(low[node]);
+            }
+            if low[node] == index[node] {
+                let mut cycle = Vec::new();
+                loop {
+                    let member = stack.pop().expect("the component's root is on the stack");
+                    on_stack[member] = false;
+                    cycle.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                cycle.sort_unstable();
+                cycles.push(cycle);
+            }
+        }
+    }
+    cycles
+}
+
+/// Runs upstream's export fixpoint over one library cycle's own export
+/// flows (`link.dart:167-206`): every exported library's scope through its
+/// flows in registration order, then the libraries both exported and
+/// exporting again, then the newly-added-name worklist drained LIFO
+/// (`additionalExportData.removeLast()`). Each (flow, name) inserts at
+/// most once — a name enters a scope at most once — so the stack drains.
+fn resolve_cycle(
+    cycle: &[usize],
+    flows: &[Flow],
+    flows_from: &[Vec<u32>],
+    is_exporter: &[bool],
+    nodes: &[NodeBuilder],
+    scopes: &mut [FxHashMap<StringId, ExportEntry>],
+) {
+    for &source in cycle {
+        if flows_from[source].is_empty() {
+            continue;
+        }
+        let names = in_order(&scopes[source]);
+        for &flow_index in &flows_from[source] {
+            for &name in &names {
+                apply_flow(&flows[flow_index as usize], name, nodes, scopes);
+            }
+        }
+    }
+    let mut pending: Vec<(u32, StringId)> = Vec::new();
+    for &source in cycle {
+        if flows_from[source].is_empty() || !is_exporter[source] {
+            continue;
+        }
+        let names = in_order(&scopes[source]);
+        for &flow_index in &flows_from[source] {
+            let flow = &flows[flow_index as usize];
+            for &name in &names {
+                if apply_flow(flow, name, nodes, scopes) {
+                    pending.push((flow.to.index(), name));
+                }
+            }
+        }
+    }
+    while let Some((source, name)) = pending.pop() {
+        for &flow_index in &flows_from[source as usize] {
+            let flow = &flows[flow_index as usize];
+            if apply_flow(flow, name, nodes, scopes) {
+                pending.push((flow.to.index(), name));
+            }
+        }
+    }
 }
 
 /// Applies one flow for `name`: combinator filter, then a first-come-wins
@@ -2355,44 +2443,44 @@ mod tests {
         assert_eq!(entry.file, f1, "the first directive's target wins");
     }
 
-    /// Registration order beats directive order in a genuine race: with s2
-    /// interned before s1 and `top` exporting s1 first, the oracle's initial
-    /// pass sweeps exported builders in registration order
-    /// (`link.dart:167-179` `for (var exported in exportedBuilders)`), so
-    /// s2's declaration reaches `top` first and s1's loses — even though
-    /// s1's export directive comes first.
+    /// A genuine re-export race between libraries outside the exporter's
+    /// cycle goes to the first directive, whatever the registration order:
+    /// upstream adds a linked library's scope at its directive
+    /// (`LibraryBuilder.addExporters`). Inside one cycle registration order
+    /// decides instead — the fixpoint's initial pass sweeps exported
+    /// builders in builder order (`link.dart` `for (var exported in
+    /// exportedBuilders)`), so s2, registered first, wins although s1's
+    /// directive comes first.
     #[test]
-    fn conflicting_reexports_follow_registration_order() {
-        let strings = StringTable::new();
-        let mut files = FileTable::new();
-        let mut builder = LibraryGraphBuilder::new(&strings);
-        let s2 = builder.intern("package:s2/s2.dart"); // registered first
-        let s1 = builder.intern("package:s1/s1.dart");
-        let top = builder.intern("package:t/t.dart");
-        let f2 = files.intern(Path::new("s2.dart"));
-        let f1 = files.intern(Path::new("s1.dart"));
-        builder.declare(s2, strings.intern("dup"), f2);
-        builder.declare(s1, strings.intern("dup"), f1);
-        builder.export(
-            top,
-            ExportEdge {
-                target: Some(s1),
-                combinators: Combinators::unfiltered(),
-            },
-        );
-        builder.export(
-            top,
-            ExportEdge {
-                target: Some(s2),
-                combinators: Combinators::unfiltered(),
-            },
-        );
-        let graph = builder.finish();
-        let entry = graph.exported(top, strings.intern("dup")).expect("present");
-        assert_eq!(
-            entry.file, f2,
-            "the registered-first source wins over the first directive"
-        );
+    fn conflicting_reexports_follow_directive_order_then_cycle_registration() {
+        for cyclic in [false, true] {
+            let strings = StringTable::new();
+            let mut files = FileTable::new();
+            let mut builder = LibraryGraphBuilder::new(&strings);
+            let s2 = builder.intern("package:s2/s2.dart"); // registered first
+            let s1 = builder.intern("package:s1/s1.dart");
+            let top = builder.intern("package:t/t.dart");
+            let f2 = files.intern(Path::new("s2.dart"));
+            let f1 = files.intern(Path::new("s1.dart"));
+            builder.declare(s2, strings.intern("dup"), f2);
+            builder.declare(s1, strings.intern("dup"), f1);
+            for target in [s1, s2] {
+                builder.export(
+                    top,
+                    ExportEdge {
+                        target: Some(target),
+                        combinators: Combinators::unfiltered(),
+                    },
+                );
+                if cyclic {
+                    builder.import(target, import_edge(Some(top)));
+                }
+            }
+            let graph = builder.finish();
+            let entry = graph.exported(top, strings.intern("dup")).expect("present");
+            let winner = if cyclic { f2 } else { f1 };
+            assert_eq!(entry.file, winner, "cyclic: {cyclic}");
+        }
     }
 
     /// The propagation worklist drains LIFO
@@ -2404,7 +2492,8 @@ mod tests {
     /// race to s1.
     ///
     /// Chain: s1/s2 declare `dup`; x1 exports s1, x2 exports s2; z1 exports
-    /// x1, z2 exports x2; w exports z1 then z2.
+    /// x1, z2 exports x2; w exports z1 then z2. s1 and s2 import w, so the
+    /// chain is one library cycle and the fixpoint decides the race.
     #[test]
     fn propagation_worklist_drains_lifo() {
         let strings = StringTable::new();
@@ -2430,6 +2519,8 @@ mod tests {
                 },
             );
         }
+        builder.import(s1, import_edge(Some(w)));
+        builder.import(s2, import_edge(Some(w)));
         let graph = builder.finish();
 
         let entry = graph.exported(w, strings.intern("dup")).expect("present");
