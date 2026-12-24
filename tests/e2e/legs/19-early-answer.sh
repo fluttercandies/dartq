@@ -1,0 +1,151 @@
+# legs/19-early-answer.sh — a live resident daemon answers an edit back
+# to a state it already analyzed from the library cache, ahead of the
+# server's settle: a file switched between two states (and a hard-linked
+# file switched through its name outside the tree) answers each switch
+# with the rows `dart analyze` reports, the events log names the early
+# answer, and the settled answer the daemon renders after it matched it.
+# Two clients asking at once after a switch both get the oracle's rows.
+#
+# Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
+# SKIP.
+
+# early_check ID DESCRIPTION — one run against the oracle, answered by
+# the daemon the last run left up, once that run's entries are written.
+early_check() {
+  local id="$1" what="$2"
+  history_clear
+  run_dartq_in "r19-$id" "$EARLY_APP" analyze --format json . >/dev/null
+  local rc=$DQ_RC
+  early_oracle "$id"
+  assert_eq "$rc" "$(cat "$EVIDENCE/r19-$id-oracle.rc")" "$what: the exit tier matches dart analyze"
+  early_rows "$id" "$what"
+  early_settled
+}
+
+# early_oracle ID — `dart analyze` over the tree as it stands.
+early_oracle() {
+  local rc=0
+  ( cd "$EARLY_APP" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json . ) \
+    >"$EVIDENCE/r19-$1-oracle.out" 2>/dev/null || rc=$?
+  echo "$rc" >"$EVIDENCE/r19-$1-oracle.rc"
+}
+
+# early_rows ID DESCRIPTION — run ID's rows are the oracle's.
+early_rows() {
+  if [ "$(history_rows "$EVIDENCE/r19-$1.out")" = "$(history_rows "$EVIDENCE/r19-$1-oracle.out")" ]; then
+    ok "$2: the rows match dart analyze"
+  else
+    bad "$2: the rows match dart analyze" \
+      "$(diff <(history_rows "$EVIDENCE/r19-$1.out") <(history_rows "$EVIDENCE/r19-$1-oracle.out") | head -5)"
+  fi
+}
+
+# early_settled — until the last ask's library entries are written (or
+# refused): they are written after the settle, past the reply.
+early_settled() {
+  for _ in $(seq 600); do
+    [ "$(history_events | grep -c 'library cache \(saved\|not saved\)')" -gt 0 ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# early_answered DESCRIPTION — the last run was answered ahead of the
+# settle, and the settled answer matched.
+early_answered() {
+  if history_has 'ahead of the settle (.*the settled answer matched)'; then
+    ok "$1: answered from the library cache ahead of the settle"
+  else
+    bad "$1: answered from the library cache ahead of the settle" \
+      "$(history_events | grep -v '^$' | tail -3)"
+  fi
+}
+
+# early_never_differed — no early answer of the leg differed from its
+# settled answer.
+early_never_differed() {
+  if grep -q 'the settled answer differed\|the settle did not answer' "$EVIDENCE"/r19-events.log 2>/dev/null; then
+    bad "no early answer differed from its settle" "$(grep 'ahead of the settle' "$EVIDENCE"/r19-events.log | tail -3)"
+  else
+    ok "no early answer differed from its settle"
+  fi
+}
+
+legs_19_run() {
+  leg_begin early-answer "a live daemon answers a state it analyzed before ahead of the settle"
+  if [ ! -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    skip "no Dart SDK at $DARTQ_DART_SDK"
+    return
+  fi
+  local work="$E2E_WORK/early"
+  rm -rf "$work"
+  EARLY_APP="$work/repo/app"
+  make_pkg "$EARLY_APP" app
+  wf "$EARLY_APP/lib/a.dart" "int a() => 1;
+"
+  wf "$EARLY_APP/lib/b.dart" "import 'a.dart';
+int b() => a() + 1;
+"
+  wf "$EARLY_APP/lib/h.dart" "int h = 1;
+"
+  mkdir -p "$work/outside"
+  ln "$EARLY_APP/lib/h.dart" "$work/outside/h.dart"
+  git -C "$work/repo" init -q
+  export DARTQ_DART="$DARTQ_DART_SDK/bin/dart" DARTQ_IDE=0 DARTQ_LIBRARY_CACHE=1 DARTQ_ANSWER_RECORD=0
+  history_stop
+  : >"$EVIDENCE/r19-events.log"
+
+  local state_a="int a() => 1;
+"
+  local state_b="String a() => 1;
+"
+  early_check seed "the first run"
+  wf "$EARLY_APP/lib/a.dart" "$state_b"
+  early_check b-first "a first edit to a new state"
+  history_events >>"$EVIDENCE/r19-events.log"
+  local round
+  for round in 1 2 3; do
+    wf "$EARLY_APP/lib/a.dart" "$state_a"
+    early_check "a-$round" "back to the first state ($round)"
+    history_events >>"$EVIDENCE/r19-events.log"
+    early_answered "back to the first state ($round)"
+    wf "$EARLY_APP/lib/a.dart" "$state_b"
+    early_check "b-$round" "back to the edited state ($round)"
+    history_events >>"$EVIDENCE/r19-events.log"
+    early_answered "back to the edited state ($round)"
+  done
+
+  # The hard-linked file, written through its name outside the tree.
+  wf "$work/outside/h.dart" "int h = 'bad';
+"
+  early_check h-bad "a hard-linked file written outside the tree"
+  history_events >>"$EVIDENCE/r19-events.log"
+  wf "$work/outside/h.dart" "int h = 1;
+"
+  early_check h-back "the hard-linked file back"
+  history_events >>"$EVIDENCE/r19-events.log"
+  wf "$work/outside/h.dart" "int h = 'bad';
+"
+  early_check h-bad-again "the hard-linked file written outside the tree again"
+  history_events >>"$EVIDENCE/r19-events.log"
+
+  # Two clients at once after a switch.
+  wf "$EARLY_APP/lib/a.dart" "$state_a"
+  history_clear
+  ( cd "$EARLY_APP" && "$DARTQ" analyze --format json . ) >"$EVIDENCE/r19-pair-1.out" 2>"$EVIDENCE/r19-pair-1.err" &
+  local first=$!
+  ( cd "$EARLY_APP" && "$DARTQ" analyze --format json . ) >"$EVIDENCE/r19-pair-2.out" 2>"$EVIDENCE/r19-pair-2.err" &
+  local second=$!
+  wait "$first"
+  wait "$second"
+  early_oracle pair-1
+  cp "$EVIDENCE/r19-pair-1-oracle.out" "$EVIDENCE/r19-pair-2-oracle.out"
+  early_rows pair-1 "the first of two clients at once"
+  early_rows pair-2 "the second of two clients at once"
+  early_settled
+  history_events >>"$EVIDENCE/r19-events.log"
+  early_never_differed
+
+  history_stop
+  unset DARTQ_DART DARTQ_IDE DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD
+}

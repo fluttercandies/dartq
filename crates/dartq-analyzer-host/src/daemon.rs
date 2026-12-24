@@ -591,14 +591,14 @@ struct Host {
     /// directories: the next one reads only those that moved.
     pinned_listings: crate::pinned::Listings,
     /// The live server's capture, loading beside its analysis
-    /// ([`Host::live_capture`]), with the digest it was started for.
-    capturing: Option<(
-        [u8; 32],
-        std::thread::JoinHandle<(
-            Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable>,
-            Option<(PathBuf, crate::libcache::workspace::Table)>,
-        )>,
-    )>,
+    /// ([`Host::live_capture`]).
+    capturing: Option<Capturing>,
+    /// The in-flight ask's start, and whether it carried `metrics`.
+    asked: (Instant, bool),
+    /// What the capture thread already answered the in-flight ask with
+    /// ([`Early`]), and how long after the ask's start: the ask sends
+    /// nothing more.
+    early: Option<(crate::server::Wire, u64)>,
     /// The [`crate::snapshot::tree_digest`] of the roots as the live
     /// server last read them, while that server runs analyzer plugins
     /// itself; `None` otherwise.
@@ -717,6 +717,8 @@ impl Host {
             pinned_moved: false,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
+            asked: (Instant::now(), false),
+            early: None,
             plugin_tree: None,
             record_saved: None,
             pending_record: None,
@@ -1031,7 +1033,8 @@ impl Host {
         if let Some(wire) = self.record_probe(&owned, face) {
             return Reply::Wire(wire);
         }
-        match self.analyze_result(client) {
+        let ask = (!owned.is_empty()).then_some((owned.as_slice(), face));
+        match self.analyze_result(client, ask) {
             Ok(()) => {
                 let server = self.server.as_ref().expect("a live server");
                 if let Some(face) = face {
@@ -1112,6 +1115,7 @@ impl Host {
         let reply = match serde_json::from_str::<Ask>(&line) {
             Ok(ask) => {
                 metrics = ask.metrics;
+                self.asked = (Instant::now(), metrics);
                 self.ungated = ask.no_queue;
                 self.ask_legs = crate::face::Legs::default();
                 self.sidecar.reset();
@@ -1137,13 +1141,21 @@ impl Host {
             }
             Err(error) => Reply::Answer(Answer::Fault(format!("unreadable request: {error}"))),
         };
-        if metrics {
-            send_reply(
-                &stream,
-                Reply::Answer(Answer::Metrics(self.ask_legs.clone())),
-            );
+        match self.early.take() {
+            Some((wire, ms)) => self.files.event(&format!(
+                "dartq analyze: answered from the library cache ahead of the settle ({ms} ms; {})",
+                settled_verdict(&wire, &reply)
+            )),
+            None => {
+                if metrics {
+                    send_reply(
+                        &stream,
+                        Reply::Answer(Answer::Metrics(self.ask_legs.clone())),
+                    );
+                }
+                send_reply(&stream, reply);
+            }
         }
-        send_reply(&stream, reply);
         // The run is over: the idle server holds memory only, so another
         // worktree's job runs under the same cap without releasing it.
         if let Some(lease) = self.lease.as_mut() {
@@ -1193,7 +1205,7 @@ impl Host {
         if let Some(wire) = self.record_probe(aims, face) {
             return Reply::Wire(wire);
         }
-        match self.analyze_result(client) {
+        match self.analyze_result(client, Some((aims, face))) {
             Ok(()) => {
                 let server = self.server.as_ref().expect("a live server");
                 match face {
@@ -1425,15 +1437,83 @@ impl Host {
         }
         let (spec, roots) = (self.spec.clone(), roots.to_vec());
         let mut facts = self.facts.take();
+        let early = std::sync::Arc::new(Early::default());
+        let gate = std::sync::Arc::clone(&early);
         let spawned = std::thread::Builder::new()
             .name("dartq-analyzer-capture".into())
             .spawn(move || {
-                let pinned = pinned.unwrap_or_else(|| pinned_of(&spec, &snapshot));
-                let loaded = load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
+                // The pack is read once the ask opens the gate, beside
+                // the load: the shape it is filed under is the load's.
+                let filed = crate::libcache::base(&roots).map(|base| {
+                    let shape =
+                        crate::libcache::workspace::shape(&base, &roots, spec.packages.as_deref());
+                    (base, shape)
+                });
+                let (loaded, pack) = std::thread::scope(|scope| {
+                    let pack = scope.spawn(|| {
+                        let (base, shape) = filed.as_ref()?;
+                        gate.opened().then(|| {
+                            crate::libcache::Pack::read_shape(&crate::libcache::root(), base, shape)
+                        })?
+                    });
+                    let pinned = pinned.unwrap_or_else(|| pinned_of(&spec, &snapshot));
+                    let loaded = load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
+                    (loaded, pack.join().ok().flatten())
+                });
+                if let Ok(workspace) = &loaded {
+                    gate.answer(workspace, pack, filed.as_ref());
+                }
                 (loaded, facts)
             });
         if let Ok(handle) = spawned {
-            self.capturing = Some((digest, handle));
+            self.capturing = Some(Capturing {
+                digest,
+                early,
+                handle: Some(handle),
+            });
+        }
+    }
+
+    /// Opens the capture's early answer ([`Early`]) for this ask's edit
+    /// — `ask` the aims and face it renders — when the settle that
+    /// follows is the server absorbing the edit in place. The library cache's rows under the keys and the
+    /// mode of the tree the check answered are then the rows that settle
+    /// leaves.
+    fn open_early(&mut self, client: &UnixStream, ask: (&[crate::Aim], Option<&Face>)) {
+        let Some(capturing) = &self.capturing else {
+            return;
+        };
+        let Ok(client) = client.try_clone() else {
+            return;
+        };
+        let (aims, face) = ask;
+        let mut legs = self.ask_legs.clone();
+        legs.sidecar = self.sidecar.status();
+        legs.max_rss_bytes = self.server.as_ref().map_or(0, Server::peak);
+        capturing.early.open(Ticket {
+            client,
+            aims: aims.to_vec(),
+            face: face.cloned(),
+            mode: self.sidecar.served_tag(),
+            renderer: self.renderer,
+            legs: self.asked.1.then_some(legs),
+            asked: self.asked.0,
+        });
+    }
+
+    /// Closes the capture's early answer once the settle returned: from
+    /// here on only the ask writes to the client, unless the capture
+    /// thread answered it already.
+    fn close_early(&mut self) {
+        let Some(capturing) = &self.capturing else {
+            return;
+        };
+        match capturing.early.close() {
+            Some(Ahead::Answered(wire, ms)) => self.early = Some((wire, ms)),
+            Some(Ahead::Missed(why)) => self.files.event(&format!(
+                "dartq analyze: library cache miss ahead of the settle ({why})"
+            )),
+            None => {}
         }
     }
 
@@ -1447,9 +1527,8 @@ impl Host {
     /// archive.
     fn live_persist(&mut self) {
         let due = std::mem::take(&mut self.persist_due);
-        let capturing = self.capturing.take();
-        let captured = capturing.map(|(digest, handle)| {
-            let (loaded, facts) = handle.join().expect("the capture thread does not panic");
+        let captured = self.capturing.take().map(|capturing| {
+            let (digest, (loaded, facts)) = capturing.join();
             self.facts = facts;
             (digest, loaded)
         });
@@ -1674,7 +1753,13 @@ impl Host {
     /// The shared run core: freshness walk, server ensure (one restart
     /// on fault), and the lease's peak record — `Ok` leaves a live
     /// server whose error map is current; `Err` is the answer to send.
-    fn analyze_result(&mut self, client: &UnixStream) -> Result<(), Answer> {
+    /// `ask` is what the answer renders (aims and face), when the library
+    /// cache may answer it ahead of an edit's settle ([`Early`]).
+    fn analyze_result(
+        &mut self,
+        client: &UnixStream,
+        ask: Option<(&[crate::Aim], Option<&Face>)>,
+    ) -> Result<(), Answer> {
         let Some(launch) = self.launch.clone() else {
             return Err(self.fail("the SDK changed under the daemon".into()));
         };
@@ -1782,19 +1867,37 @@ impl Host {
                     .server
                     .as_ref()
                     .is_some_and(|server| server.absorbs(&edits) && server.absorbs(&moves)));
+        let edit = !edits.is_empty() || !moves.is_empty();
         if rebuild {
             self.stop(Stop::Rebuild);
-        } else if self.server.is_some() {
+        } else if let Some(server) = self.server.as_ref() {
+            let runs_plugins = server.runs_plugins();
             // A live server that will compute — edits to push, a plugin
             // host to rebuild — takes its job slot first; an unchanged
             // tree answers from the error map without one. A start takes
             // its slot with its lease.
-            if !edits.is_empty() || !moves.is_empty() || self.sidecar.stale() {
+            let stale = self.sidecar.stale();
+            if edit || stale {
                 self.run_slot(client).map_err(Answer::Budget)?;
             }
             // The plugin host's own inputs — plugin sources the walk
             // above may not cover — re-stat'ed against its key.
             self.sidecar.refresh(&launch.sdk);
+            // The early answer ([`Early`]) only where this server absorbs
+            // an edit in place — no rebuild, so it keeps the pinned inputs
+            // and the links it read — and settles to the tree the check's
+            // capture keys: it runs no plugins itself (their inputs are no
+            // key's), the plugin host rebuilds nothing (its rows would
+            // change mode), and no idle verification walk may still find
+            // a change the check missed.
+            if let Some(ask) = ask
+                && edit
+                && !runs_plugins
+                && !stale
+                && !self.freshness.verifying()
+            {
+                self.open_early(client, ask);
+            }
         }
         // Whether a server lived through the freshness check (false after
         // a rebuild stop): the restart arm's start reason — a live server
@@ -1827,6 +1930,7 @@ impl Host {
             Some(server) => server.wait_idle(|| sample(disk, brake)),
             None => Err(Fault::Server("no server yet".into())),
         };
+        self.close_early();
         // The warm settle is this ask's analysis pass; the no-server arm
         // measured ~0 and the start arm below overwrites with the fresh
         // server's own legs.
@@ -3044,6 +3148,186 @@ fn load_workspace(
 
 /// What the live persist keys its elision on: the tree's every path and
 /// identity under the mode the rows are served in.
+/// The live server's capture ([`Host::live_capture`]): the thread loading
+/// the tree the check answered, with the digest it was started for and
+/// its early answer's gate.
+struct Capturing {
+    digest: [u8; 32],
+    early: std::sync::Arc<Early>,
+    handle: Option<std::thread::JoinHandle<Captured>>,
+}
+
+/// What a capture thread hands back: the loaded tree and the facts table
+/// it took along.
+type Captured = (
+    Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable>,
+    Option<(PathBuf, crate::libcache::workspace::Table)>,
+);
+
+impl Capturing {
+    /// Closes the gate and waits for the thread.
+    fn join(mut self) -> ([u8; 32], Captured) {
+        self.early.close();
+        let handle = self.handle.take().expect("joined once");
+        let captured = handle.join().expect("the capture thread does not panic");
+        (self.digest, captured)
+    }
+}
+
+impl Drop for Capturing {
+    /// A capture dropped unjoined still releases its thread, which may
+    /// wait for the gate.
+    fn drop(&mut self) {
+        self.early.close();
+    }
+}
+
+/// The early answer of an edit: the capture thread, once its load is in,
+/// looks the tree up in the library cache and answers the client on a
+/// hit, ahead of the settle. The ask opens the gate when its settle is
+/// the server absorbing the edit in place and closes
+/// it when that settle returns; the thread writes to the client only
+/// while the gate is open, under the gate's lock, so the client gets one
+/// answer: the thread's, or the ask's own.
+#[derive(Default)]
+struct Early {
+    gate: parking_lot::Mutex<Gate>,
+    moved: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+enum Gate {
+    #[default]
+    Pending,
+    Open(Box<Ticket>),
+    /// The thread took the ticket and probes.
+    Probing,
+    Done(Ahead),
+    Closed,
+}
+
+/// What an open gate hands the thread: the client and what to render.
+struct Ticket {
+    client: UnixStream,
+    aims: Vec<crate::Aim>,
+    face: Option<Face>,
+    /// The plugin mode tag the settled answer is served under.
+    mode: Vec<u8>,
+    renderer: FaceRenderer,
+    /// The metrics line ahead of the answer, when the ask carried the
+    /// flag: the legs as the gate opened.
+    legs: Option<crate::face::Legs>,
+    asked: Instant,
+}
+
+/// The early answer's outcome, for the ask's events log.
+enum Ahead {
+    /// The client got this wire, the given milliseconds after its ask.
+    Answered(crate::server::Wire, u64),
+    Missed(String),
+}
+
+impl Early {
+    fn open(&self, ticket: Ticket) {
+        let mut gate = self.gate.lock();
+        if matches!(*gate, Gate::Pending) {
+            *gate = Gate::Open(Box::new(ticket));
+            self.moved.notify_all();
+        }
+    }
+
+    /// Waits until the ask decided; whether it opened the gate.
+    fn opened(&self) -> bool {
+        let mut gate = self.gate.lock();
+        self.moved
+            .wait_while(&mut gate, |gate| matches!(gate, Gate::Pending));
+        matches!(*gate, Gate::Open(_))
+    }
+
+    /// Closes the gate (waiting out an answer being written) and returns
+    /// what the thread did while it was open.
+    fn close(&self) -> Option<Ahead> {
+        let mut gate = self.gate.lock();
+        let was = std::mem::replace(&mut *gate, Gate::Closed);
+        self.moved.notify_all();
+        match was {
+            Gate::Done(ahead) => Some(ahead),
+            _ => None,
+        }
+    }
+
+    /// The thread's half over its loaded `workspace`: probe `pack` (the
+    /// pack `filed` names, read beside the load) or the store, render a
+    /// hit, and answer the client if the gate is still open.
+    fn answer(
+        &self,
+        workspace: &crate::libcache::workspace::Workspace,
+        pack: Option<crate::libcache::Pack>,
+        filed: Option<&(PathBuf, crate::libcache::Hash)>,
+    ) {
+        let ticket = {
+            let mut gate = self.gate.lock();
+            self.moved
+                .wait_while(&mut gate, |gate| matches!(gate, Gate::Pending));
+            match std::mem::replace(&mut *gate, Gate::Probing) {
+                Gate::Open(ticket) => ticket,
+                other => {
+                    *gate = other;
+                    return;
+                }
+            }
+        };
+        let found = match (pack, filed) {
+            (Some(pack), Some((base, shape)))
+                if *base == workspace.base && *shape == workspace.shape =>
+            {
+                crate::libcache::probe_pack(Some(pack), workspace, &ticket.mode)
+            }
+            _ => crate::libcache::probe(&crate::libcache::root(), workspace, &ticket.mode),
+        };
+        let outcome = match found {
+            crate::libcache::Probe::Miss(why) => Err(why),
+            crate::libcache::Probe::Hit(files) => crate::server::render_cached(
+                files,
+                &ticket.aims,
+                ticket.face.as_ref(),
+                ticket.renderer,
+            )
+            .ok_or_else(|| "an aim the cached tree does not serve".to_owned()),
+        };
+        let mut gate = self.gate.lock();
+        if !matches!(*gate, Gate::Probing) {
+            return;
+        }
+        *gate = Gate::Done(match outcome {
+            Ok((wire, (files, diagnostics))) => {
+                let ms = u64::try_from(ticket.asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if let Some(mut legs) = ticket.legs {
+                    legs.files = files;
+                    legs.diagnostics = diagnostics;
+                    legs.total_ms = ms;
+                    send_reply(&ticket.client, Reply::Answer(Answer::Metrics(legs)));
+                }
+                send_reply(&ticket.client, Reply::Wire(wire.clone()));
+                // The ask's own later frames (notes of a restart, the
+                // settled answer) can no longer reach the client.
+                let _ = ticket.client.shutdown(std::net::Shutdown::Write);
+                Ahead::Answered(wire, ms)
+            }
+            Err(why) => Ahead::Missed(why),
+        });
+    }
+}
+
+/// How the settled answer compares with the early one the client got.
+fn settled_verdict(early: &crate::server::Wire, settled: &Reply) -> &'static str {
+    match settled {
+        Reply::Wire(wire) if wire.pieces() == early.pieces() => "the settled answer matched",
+        Reply::Wire(_) => "the settled answer differed",
+        Reply::Answer(_) => "the settle did not answer",
+    }
+}
+
 fn live_digest(snapshot: &crate::snapshot::Snapshot, mode: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     crate::add(&mut hasher, mode);
@@ -4780,6 +5064,238 @@ mod tests {
         assert!(
             !host.files.gate_wait.exists(),
             "the mark leaves with the wait"
+        );
+    }
+
+    /// A one-library tree, its loaded workspace, and a store holding its
+    /// entries under the mode `mode` (one row in `lib/a.dart`).
+    fn early_tree() -> (
+        tempfile::TempDir,
+        crate::libcache::workspace::Workspace,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("tree");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        std::fs::create_dir_all(base.join(".git")).expect("git dir");
+        for (rel, text) in [
+            (
+                "pkg/pubspec.yaml",
+                "name: app\nenvironment:\n  sdk: ^3.5.0\n",
+            ),
+            (
+                "pkg/.dart_tool/package_config.json",
+                r#"{"configVersion":2,"packages":[{"name":"app","rootUri":"../","packageUri":"lib/","languageVersion":"3.5"}]}"#,
+            ),
+            ("pkg/lib/a.dart", "int a() => missing;\n"),
+        ] {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+            std::fs::write(path, text).expect("write");
+        }
+        let roots = vec![base.join("pkg")];
+        let sdk = base.join("no-sdk");
+        let (snapshot, _) = crate::snapshot::Snapshot::take_with_plan(&roots, None, &sdk);
+        let pinned = Pinned::take(&crate::pinned::dirs(&snapshot, None, &sdk, &sdk));
+        let inputs = crate::libcache::workspace::Inputs {
+            base: &base,
+            roots: &roots,
+            packages: None,
+            sdk_root: &sdk,
+            sdk_version: "3.5.0",
+            sdk_home: &sdk,
+            pinned: &pinned,
+        };
+        let workspace = crate::libcache::workspace::Workspace::load(
+            &inputs,
+            &snapshot,
+            &mut crate::libcache::workspace::Table::default(),
+        )
+        .expect("cacheable");
+        let file = base.join("pkg/lib/a.dart");
+        let row: crate::report::Row = serde_json::from_value(serde_json::json!({
+            "severity": "ERROR",
+            "type": "COMPILE_TIME_ERROR",
+            "location": {"file": file.display().to_string(), "offset": 11, "length": 7,
+                         "startLine": 1, "startColumn": 12, "endLine": 1, "endColumn": 19},
+            "message": "Undefined name 'missing'.",
+            "code": "undefined_identifier",
+        }))
+        .expect("a row");
+        let store = tempfile::tempdir().expect("store");
+        let map = vec![crate::server::CachedFile {
+            path: file.display().to_string().into(),
+            rows: vec![row],
+            served: true,
+        }];
+        crate::libcache::persist(store.path(), &workspace, b"mode", map).expect("persist");
+        (dir, workspace, store)
+    }
+
+    /// An open ticket over a fresh socket pair: the client's end and the
+    /// ticket the gate opens with.
+    fn early_ticket(mode: &[u8], metrics: bool) -> (UnixStream, Ticket) {
+        let (client, served) = UnixStream::pair().expect("socket pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("timeout");
+        let ticket = Ticket {
+            client: served,
+            aims: Vec::new(),
+            face: None,
+            mode: mode.to_vec(),
+            renderer: |_, _| unreachable!("the report line renders no face"),
+            legs: metrics.then(crate::face::Legs::default),
+            asked: Instant::now(),
+        };
+        (client, ticket)
+    }
+
+    /// The early answer's probe over `workspace` in `store`, as the
+    /// capture thread runs it.
+    fn early_answer(
+        early: &Early,
+        workspace: &crate::libcache::workspace::Workspace,
+        store: &Path,
+    ) {
+        let filed = (workspace.base.clone(), workspace.shape);
+        let pack = crate::libcache::Pack::read_shape(store, &filed.0, &filed.1);
+        assert!(pack.is_some(), "the store files the tree's pack");
+        early.answer(workspace, pack, Some(&filed));
+    }
+
+    fn read_all(client: &UnixStream) -> Vec<u8> {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        (&*client).read_to_end(&mut out).expect("read");
+        out
+    }
+
+    /// A hit on an open gate answers the client — the metrics line first
+    /// when asked for, then the answer the cached rows render — and ends
+    /// the client's stream: whatever the ask writes after (a settle that
+    /// failed, a restart's notes) never reaches it. Closing hands the
+    /// ask that answer, once.
+    #[test]
+    fn an_open_gate_answers_a_hit_once_and_ends_the_client_stream() {
+        let (_tree, workspace, store) = early_tree();
+        let early = Early::default();
+        let (client, ticket) = early_ticket(b"mode", true);
+        let late = ticket.client.try_clone().expect("the ask's end");
+        early.open(ticket);
+        assert!(early.opened());
+        early_answer(&early, &workspace, store.path());
+        let Some(Ahead::Answered(wire, _)) = early.close() else {
+            panic!("an answered hit");
+        };
+        assert!(early.close().is_none(), "the outcome is handed over once");
+        // The ask's own frames after the answer: a fault, a note.
+        send_reply(
+            &late,
+            Reply::Answer(Answer::Fault("the settle failed".into())),
+        );
+        note(&late, "a restart's note".into());
+        drop(late);
+
+        let out = read_all(&client);
+        let text = String::from_utf8(out).expect("utf-8");
+        let mut lines = text.lines();
+        let metrics = lines.next().expect("the metrics line");
+        assert!(
+            matches!(
+                serde_json::from_str::<Answer>(metrics),
+                Ok(Answer::Metrics(_))
+            ),
+            "{metrics}"
+        );
+        let answer = lines.next().expect("the answer");
+        assert_eq!(format!("{answer}\n").as_bytes(), wire.pieces().0);
+        assert!(answer.contains("undefined_identifier"), "{answer}");
+        assert!(lines.next().is_none(), "nothing after the answer");
+    }
+
+    /// A miss answers nothing and reports why; a gate closed before the
+    /// probe finished, or never opened, answers nothing either — the
+    /// client's stream is the ask's alone.
+    #[test]
+    fn a_miss_or_a_closed_gate_leaves_the_client_to_the_ask() {
+        let (_tree, workspace, store) = early_tree();
+
+        // Another mode's answer: no entry for this one.
+        let early = Early::default();
+        let (client, ticket) = early_ticket(b"another mode", false);
+        early.open(ticket);
+        early_answer(&early, &workspace, store.path());
+        assert!(matches!(early.close(), Some(Ahead::Missed(_))));
+        assert!(read_all(&client).is_empty());
+
+        // The settle returned first.
+        let early = Early::default();
+        let (client, ticket) = early_ticket(b"mode", false);
+        early.open(ticket);
+        assert!(early.close().is_none());
+        early_answer(&early, &workspace, store.path());
+        assert!(early.close().is_none());
+        assert!(read_all(&client).is_empty());
+
+        // The ask never opened the gate: the thread does not wait for it,
+        // and an open after the close is no answer either.
+        let early = std::sync::Arc::new(Early::default());
+        let waiting = {
+            let early = std::sync::Arc::clone(&early);
+            std::thread::spawn(move || early.opened())
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(early.close().is_none());
+        assert!(!waiting.join().expect("the waiter"), "a closed gate");
+        let (client, ticket) = early_ticket(b"mode", false);
+        early.open(ticket);
+        early_answer(&early, &workspace, store.path());
+        assert!(early.close().is_none());
+        assert!(read_all(&client).is_empty());
+    }
+
+    /// The gate's close waits out an answer being written: a probe that
+    /// races the close either answered before it (and the close says so)
+    /// or answers nothing — never both, never a frame after the close.
+    #[test]
+    fn a_close_racing_the_probe_sees_one_outcome() {
+        let (_tree, workspace, store) = early_tree();
+        let workspace = Arc::new(workspace);
+        for round in 0..20 {
+            let early = std::sync::Arc::new(Early::default());
+            let (client, ticket) = early_ticket(b"mode", false);
+            early.open(ticket);
+            let prober = {
+                let (early, workspace) = (Arc::clone(&early), Arc::clone(&workspace));
+                let store = store.path().to_path_buf();
+                std::thread::spawn(move || early_answer(&early, &workspace, &store))
+            };
+            std::thread::sleep(Duration::from_micros(200 * round));
+            let answered = matches!(early.close(), Some(Ahead::Answered(..)));
+            prober.join().expect("the prober");
+            let later = matches!(early.close(), Some(Ahead::Answered(..)));
+            assert!(!later, "nothing answers after the close");
+            assert_eq!(!read_all(&client).is_empty(), answered, "round {round}");
+        }
+    }
+
+    /// The settled answer's verdict against the early one.
+    #[test]
+    fn the_settled_answer_is_held_to_the_early_one() {
+        let line = |text: &str| crate::server::Wire::Line(Arc::from(text.as_bytes()));
+        let early = line("{\"Report\":1}\n");
+        let verdict = |reply: Reply| settled_verdict(&early, &reply);
+        assert_eq!(
+            verdict(Reply::Wire(line("{\"Report\":1}\n"))),
+            "the settled answer matched"
+        );
+        assert_eq!(
+            verdict(Reply::Wire(line("{\"Report\":2}\n"))),
+            "the settled answer differed"
+        );
+        assert_eq!(
+            verdict(Reply::Answer(Answer::Yield)),
+            "the settle did not answer"
         );
     }
 }

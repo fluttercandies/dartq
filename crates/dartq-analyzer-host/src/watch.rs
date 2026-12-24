@@ -1011,6 +1011,13 @@ impl Freshness {
         self.primed
     }
 
+    /// Whether the last [`Freshness::check_deferred`] left a verification
+    /// walk running: its verdict may still find a change the check
+    /// missed.
+    pub(crate) fn verifying(&self) -> bool {
+        self.verifying.is_some()
+    }
+
     /// The analyzed Dart source size once the baseline is installed —
     /// the ledger's sizing figure off the walk the oracle already paid,
     /// never a second one.

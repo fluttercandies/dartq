@@ -92,6 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and each child's log, with its peak RSS and exit code, lands in
   `target/evidence/release/`. The bench's cap is 4 GiB (it was given in
   bytes where KiB are read).
+- A live resident daemon answers an edit that brings the tree back to a
+  state it already analyzed (switching a file between two versions, a
+  branch switched away from and back) from the library cache as soon as
+  it has loaded the tree, instead of after its analysis server and plugin
+  host settle; they still settle, and the library entries are written
+  from the settled server as before. It answers early only when the
+  server takes the edit in place: never on a restart of the server, a
+  server that runs analyzer plugins itself, a plugin host that rebuilds,
+  or an ask that runs the idle verification walk. The events log names
+  each early answer and whether the settled answer matched it.
 - A live resident daemon's ask re-stats the pinned inputs (the pub-cache
   packages and the SDK's `lib/`) without listing their folders again:
   a folder whose mtime, ctime and inode still hold has the entries it
