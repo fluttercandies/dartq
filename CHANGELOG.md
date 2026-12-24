@@ -387,6 +387,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   got no file comment — in the proposals, the `--role ignore_line` and
   `--role ignore_file` applies, and the daemon and MCP fix faces alike.
   A line reporting the same code more than once still gets one comment.
+- The in-process engine (`--engine`) reads a class's earlier `with` entry
+  declared in another library, applied with type arguments
+  (`class C extends B with Holder<int>, Needs`), as the class writes it.
+  It read the arguments through the declaring library's types, so the
+  check whether that entry implements a later mixin's `on` constraint
+  answered for another type: `mixin_application_not_implemented_interface`
+  went missing or was reported wrongly, or the run panicked (exit 4).
 
 ## [0.1.38] - 2026-12-22
 

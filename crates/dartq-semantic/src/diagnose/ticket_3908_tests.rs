@@ -258,3 +258,56 @@ fn mixin_application_message_keeps_written_arguments() {
         "the written argument list renders verbatim, got {rows:?}"
     );
 }
+
+/// An earlier `with` entry declared in another library, applied with
+/// written arguments, is read in the applying file: `Holder<int>`
+/// satisfies `Needs`'s `on Holder<int>`, and `Holder<String>` does not.
+/// The argument slots belong to the applying file's pool; reading them
+/// through the declaring library's pool picked another list (a wrong
+/// verdict) or ran past its end (a panic).
+#[test]
+fn mixin_application_reads_a_prior_imported_entry_in_the_applying_file() {
+    let source = "import 'a.dart';\n\nmixin Needs on Holder<int> {}\n\nclass Base {}\n\n\
+                  class Good extends Base with Holder<int>, Needs {}\n\n\
+                  class Bad extends Base with Holder<Map<String, List<int>>>, Needs {}\n";
+    let report = report_ops_imports(
+        source,
+        &[RigImport {
+            uri: "package:t/a.dart",
+            prefix: None,
+            source: "mixin Holder<T> {}\n",
+        }],
+    );
+    let bad = source.find("Bad").expect("Bad present");
+    let needs = bad + source[bad..].find("Needs").expect("Needs in Bad");
+    let offset = u32::try_from(source[..needs].encode_utf16().count()).expect("fits u32");
+    assert_eq!(
+        rows_of(&report, NOT_IMPLEMENTED, true),
+        vec![(
+            offset,
+            "'Needs' can't be mixed onto 'Base' because 'Base' doesn't implement \
+             'Holder<int>'."
+                .to_string()
+        )]
+    );
+}
+
+/// The same read where the misread slot stays in range: the declaring
+/// library's own list at that slot answered `Bad`'s `Holder<String>` as
+/// satisfying `on Holder<int>`, and the row went missing.
+#[test]
+fn mixin_application_reports_a_prior_imported_entry_with_other_arguments() {
+    let source = "import 'a.dart';\n\nmixin Needs on Holder<int> {}\n\nclass Base {}\n\n\
+                  class Bad extends Base with Holder<String>, Needs {}\n";
+    let report = report_ops_imports(
+        source,
+        &[RigImport {
+            uri: "package:t/a.dart",
+            prefix: None,
+            source: "mixin Holder<T> {}\n",
+        }],
+    );
+    let rows = rows_of(&report, NOT_IMPLEMENTED, true);
+    assert_eq!(rows.len(), 1, "one row at Bad's `Needs`, got {rows:?}");
+    assert_eq!(rows[0].0, span_of(source, "Needs {}\n").0);
+}

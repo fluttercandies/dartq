@@ -573,9 +573,11 @@ impl<'a> Engine<'a> {
                             (Some(face), Some(sup)) => {
                                 Some(self.ops.is_some_and(|ops| ops.subtype_ids(face, sup)))
                             }
-                            _ => constraint_id.and_then(|sup| {
-                                self.face_subtype(*prior, *prior_file, written, sup)
-                            }),
+                            // The face as this class writes it: the name and
+                            // its argument slots both belong to `self.file`,
+                            // never to the file declaring the prior mixin.
+                            _ => constraint_id
+                                .and_then(|sup| self.face_subtype(*prior, self.file, written, sup)),
                         };
                         if answer.unwrap_or_else(|| {
                             self.supertype_reaches(
