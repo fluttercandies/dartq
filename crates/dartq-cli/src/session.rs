@@ -1287,14 +1287,27 @@ pub(crate) mod tests {
         exchange(&mut UnixStream::connect(socket).expect("connect"), request)
     }
 
-    /// One framed request over a held connection; returns the first
-    /// response body.
+    /// One framed request over a held connection; returns the response
+    /// body. Notifications the server pushes first are skipped: the
+    /// `dartq/diagnostics` push of a memory-degraded row may lead, and in
+    /// a test binary the engine's memory budget reads the RSS of every
+    /// test running beside it.
     fn exchange(stream: &mut UnixStream, request: &str) -> String {
         let body = request.as_bytes();
         write!(stream, "Content-Length: {}\r\n\r\n", body.len()).expect("write frame");
         stream.write_all(body).expect("write body");
         stream.flush().expect("flush");
-        let mut text = String::new();
+        loop {
+            let frame = read_frame(stream);
+            let message: serde_json::Value = serde_json::from_str(&frame).expect("json frame");
+            if message.get("id").is_some() {
+                return frame;
+            }
+        }
+    }
+
+    /// One `Content-Length`-framed body.
+    fn read_frame(stream: &mut UnixStream) -> String {
         let mut header = String::new();
         let mut byte = [0u8; 1];
         // Read until the blank line, then the body.
@@ -1316,8 +1329,7 @@ pub(crate) mod tests {
             .expect("content-length");
         let mut body = vec![0u8; length];
         stream.read_exact(&mut body).expect("body");
-        text.push_str(&String::from_utf8(body).expect("utf-8"));
-        text
+        String::from_utf8(body).expect("utf-8")
     }
 
     /// The events faces after a served client: the session log carries

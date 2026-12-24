@@ -3336,8 +3336,18 @@ thread_local! {
 /// panic that fires under it never unwinds, so `catch_unwind` below stays
 /// the belt-and-suspenders tier for a hook bypass (`panic=abort` builds,
 /// non-hook panic paths), not the mechanism.
+///
+/// The hook is process-global, so it would also take down every other
+/// thread's panic while armed. The binary runs one face per process; a
+/// test binary runs its tests side by side in one process, where a test's
+/// panic — a failing assertion, or one a test provokes and catches — would
+/// exit the whole harness at the internal tier. Test builds therefore arm
+/// only in the self-spawned children that test the hook itself
+/// (`DARTQ_CRASH_TIER_SELFTEST`); elsewhere the tier is the plain
+/// `catch_unwind`.
 pub(crate) fn crash_tier<T>(pass: impl FnOnce() -> T) -> std::thread::Result<T> {
-    if ARMED.get() {
+    let arms = !cfg!(test) || std::env::var_os("DARTQ_CRASH_TIER_SELFTEST").is_some();
+    if !arms || ARMED.get() {
         // Nested tier inside an armed ancestor: the ancestor's hook covers
         // this subtree — run the plain unwind tier rather than re-arm (and
         // rather than serialize on the lock `pass` itself may still hold).
@@ -10140,6 +10150,28 @@ mod tests {
     fn nested_crash_tier_runs_under_the_ancestor_arming() {
         let got = crash_tier(|| crash_tier(|| 7));
         assert!(matches!(got, Ok(Ok(7))));
+    }
+
+    /// A test's own panic while another test's pass is in flight stays that
+    /// test's: the harness runs tests side by side in one process, and the
+    /// armed hook's `process::exit` used to take the whole harness down at
+    /// the internal tier (the parallel-run exit 4). Test builds arm only in
+    /// the self-test children, so this in-process run survives.
+    #[test]
+    fn a_panic_beside_an_in_flight_pass_does_not_exit_the_harness() {
+        let (armed, wait_armed) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let pass = std::thread::spawn(move || {
+            crash_tier(|| {
+                armed.send(()).expect("signal");
+                released.recv().expect("release");
+            })
+        });
+        wait_armed.recv().expect("pass armed");
+        let unwound = std::panic::catch_unwind(|| panic!("a sibling test's panic"));
+        release.send(()).expect("release");
+        assert!(unwound.is_err());
+        pass.join().expect("pass thread").expect("pass");
     }
 
     /// Two tiers on different threads that disarm out of arming order
