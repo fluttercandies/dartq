@@ -787,6 +787,7 @@ dependencies = [
 name = "dartq-toolchain"
 version = "0.1.39"
 dependencies = [
+ "blake3",
  "libc",
  "serde",
  "serde_json",

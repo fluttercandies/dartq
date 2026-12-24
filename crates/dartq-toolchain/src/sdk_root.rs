@@ -75,7 +75,7 @@ fn manager(dart: &Path, real: &Path) -> Option<PathBuf> {
 }
 
 /// The executable `manager` names for the shim `dart` in `cwd`. The
-/// answer is kept in `cache` under a stamp of what can change it (see
+/// answer is kept in `cache` under a digest of what can change it (see
 /// [`stamp`]), so an unchanged directory asks once.
 fn which(
     manager: &Path,
@@ -85,20 +85,22 @@ fn which(
     timeout: Duration,
 ) -> Option<PathBuf> {
     // A stamp that cannot pin the answer keeps nothing: the manager is
-    // asked every time.
-    let stamp = cache.and_then(|_| stamp(manager, dart, cwd));
-    let entry = stamp
-        .as_ref()
-        .and(cache)
-        .map(|dir| dir.join(entry_name(dart, cwd)));
-    if let (Some(entry), Some(stamp)) = (&entry, &stamp)
-        && let Some(path) = cached(entry, stamp)
+    // asked every time. A folder another user owns is never read.
+    let cache = cache.filter(|dir| private_dir(dir));
+    let kept = cache.and_then(|dir| {
+        sweep_old_entries(dir);
+        let stamp = stamp(manager, dart, cwd)?;
+        let entry = Entry::new(manager, dart, cwd, &stamp)?;
+        Some((dir.join(entry_name(dart, cwd)), entry))
+    });
+    if let Some((file, entry)) = &kept
+        && let Some(path) = cached(file, entry)
     {
         return Some(path);
     }
     let path = ask(manager, dart, cwd, timeout)?;
-    if let (Some(entry), Some(stamp)) = (&entry, &stamp) {
-        remember(entry, stamp, &path);
+    if let Some((file, entry)) = &kept {
+        remember(file, entry, &path);
     }
     Some(path)
 }
@@ -492,8 +494,9 @@ impl ManagerCache {
     }
 
     /// Removes what no run reads again: answers whose executable or
-    /// folder is gone, answers unwritten for 30 days, unreadable ones,
-    /// and torn writes older than an hour. `(entries removed, bytes
+    /// folder is gone, answers unwritten for 30 days, unreadable ones
+    /// and those of the earlier format, and torn writes older than an
+    /// hour. `(entries removed, bytes
     /// freed)`; a file that cannot be removed is skipped.
     #[must_use]
     pub fn gc(&self) -> (u64, u64) {
@@ -521,7 +524,7 @@ impl ManagerCache {
             .filter_map(|entry| {
                 let entry = entry.ok()?;
                 let metadata = entry.metadata().ok()?;
-                metadata.is_file().then(|| {
+                (metadata.is_file() && entry.file_name() != SWEPT).then(|| {
                     (
                         entry.path(),
                         metadata.len(),
@@ -536,19 +539,83 @@ fn is_tmp(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "tmp")
 }
 
-/// Whether the kept answer at `entry` can still be served: it reads, and
-/// the executable it names and the folder it was asked in are there.
+/// A kept answer's file: the executable the manager named, then what
+/// `gc` reads to tell whether it can still be served — the manager, the
+/// shim and the folder it was asked in — then the stamp's digest. The
+/// stamp itself (the managers' environment among it, tokens included)
+/// never reaches the disk.
+#[derive(Debug, PartialEq, Eq)]
+struct Entry {
+    manager: String,
+    dart: String,
+    cwd: String,
+    digest: String,
+}
+
+/// The digest line's prefix: a file without it is a kept answer of the
+/// earlier format, which held the stamp in clear.
+const DIGEST: &str = "blake3:";
+
+impl Entry {
+    /// `None` when a path does not fit on one line.
+    fn new(manager: &Path, dart: &Path, cwd: &Path, stamp: &str) -> Option<Self> {
+        let line = |path: &Path| {
+            let line = path.to_str()?;
+            (!line.contains(['\n', '\r'])).then(|| line.to_owned())
+        };
+        Some(Self {
+            manager: line(manager)?,
+            dart: line(dart)?,
+            cwd: line(cwd)?,
+            digest: format!("{DIGEST}{}", blake3::hash(stamp.as_bytes()).to_hex()),
+        })
+    }
+
+    fn render(&self, path: &str) -> String {
+        format!(
+            "{path}\n{}\n{}\n{}\n{}\n",
+            self.manager, self.dart, self.cwd, self.digest
+        )
+    }
+
+    /// The executable and the entry `text` holds; `None` for anything but
+    /// the current format.
+    fn parse(text: &str) -> Option<(PathBuf, Self)> {
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        let (Some(path), Some(manager), Some(dart), Some(cwd), Some(digest), None) = (
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+            lines.next(),
+        ) else {
+            return None;
+        };
+        digest.strip_prefix(DIGEST)?;
+        Some((
+            PathBuf::from(path),
+            Self {
+                manager: manager.to_owned(),
+                dart: dart.to_owned(),
+                cwd: cwd.to_owned(),
+                digest: digest.to_owned(),
+            },
+        ))
+    }
+}
+
+/// Whether the kept answer at `entry` can still be served: it reads in
+/// the current format, and the executable it names and the folder it was
+/// asked in are there.
 fn answer_stands(entry: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(entry) else {
-        return false;
-    };
-    let mut lines = text.lines();
-    let (Some(path), Some(_manager), Some(_dart), Some(cwd)) =
-        (lines.next(), lines.next(), lines.next(), lines.next())
+    let Some((path, entry)) = std::fs::read_to_string(entry)
+        .ok()
+        .and_then(|text| Entry::parse(&text))
     else {
         return false;
     };
-    Path::new(path).exists() && Path::new(cwd).is_dir()
+    path.exists() && Path::new(&entry.cwd).is_dir()
 }
 
 /// `$XDG_CACHE_HOME|~/.cache` + `dartq/shims`.
@@ -560,6 +627,68 @@ fn cache_dir() -> Option<PathBuf> {
         .map(|cache| cache.join("dartq").join("shims"))
 }
 
+/// Makes `dir` (and what is missing above it) and leaves it readable by
+/// this user only: an existing folder is narrowed to `0700`. `false` —
+/// the folder is not used — when it cannot be made, is no real folder,
+/// or another user owns it.
+fn private_dir(dir: &Path) -> bool {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    if builder.create(dir).is_err() {
+        return false;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return false;
+        }
+        if metadata.mode() & 0o777 != 0o700
+            && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The file in the cache folder that says its kept answers are all of
+/// the current format.
+const SWEPT: &str = "format-2";
+
+/// Removes, once per folder, the kept answers of the earlier format —
+/// they held the managers' environment in clear — and marks the folder
+/// swept.
+fn sweep_old_entries(dir: &Path) {
+    let marker = dir.join(SWEPT);
+    if marker.exists() {
+        return;
+    }
+    let cache = ManagerCache {
+        root: dir.to_path_buf(),
+    };
+    for (path, _, _) in cache.files().collect::<Vec<_>>() {
+        if !is_tmp(&path)
+            && std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| Entry::parse(&text))
+                .is_none()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let _ = write_private(&marker, "");
+}
+
 fn entry_name(dart: &Path, cwd: &Path) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let mut hasher = std::hash::DefaultHasher::new();
@@ -567,41 +696,49 @@ fn entry_name(dart: &Path, cwd: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The kept answer: its first line, when the rest is `stamp` and the
-/// executable is still there.
-fn cached(entry: &Path, stamp: &str) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(entry).ok()?;
-    let (path, kept) = text.split_once('\n')?;
-    (kept == stamp && Path::new(path).exists()).then(|| PathBuf::from(path))
+/// The kept answer: the executable `file` names, when its entry is
+/// `entry` and the executable is still there. A file of the earlier
+/// format is removed.
+fn cached(file: &Path, entry: &Entry) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let Some((path, kept)) = Entry::parse(&text) else {
+        let _ = std::fs::remove_file(file);
+        return None;
+    };
+    (kept == *entry && path.exists()).then_some(path)
 }
 
-/// Keeps `path` under `stamp`, best effort: written beside and renamed in,
-/// in a folder only this user may read.
-fn remember(entry: &Path, stamp: &str, path: &Path) {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let (Some(dir), Some(path)) = (entry.parent(), path.to_str()) else {
+/// Keeps `path` under `entry`, best effort.
+fn remember(file: &Path, entry: &Entry, path: &Path) {
+    let Some(path) = path.to_str().filter(|path| !path.contains(['\n', '\r'])) else {
         return;
     };
-    if path.contains('\n') {
-        return;
-    }
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    if builder.create(dir).is_err() {
-        return;
-    }
-    let tmp = entry.with_extension(format!(
+    let _ = write_private(file, &entry.render(path));
+}
+
+/// Writes `text` to `file` whole or not at all: into a new file beside it
+/// only this user may read, renamed in; a failed write leaves no file
+/// behind.
+fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let tmp = file.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let written = std::fs::write(&tmp, format!("{path}\n{stamp}"))
-        .and_then(|()| std::fs::rename(&tmp, entry));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut out| out.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::rename(&tmp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    written
 }
 
 #[cfg(all(test, unix))]
@@ -842,7 +979,11 @@ mod tests {
         let entry = |name: &str, path: &Path, cwd: &Path| {
             scratch.file(
                 &format!("shims/{name}"),
-                &format!("{}\nmise\nshims/dart\n{}\n", path.display(), cwd.display()),
+                &format!(
+                    "{}\nmise\nshims/dart\n{}\nblake3:00\n",
+                    path.display(),
+                    cwd.display()
+                ),
             )
         };
         let age = |path: &Path, secs: u64| {
@@ -858,18 +999,123 @@ mod tests {
         entry("moved", &real, &scratch.0.join("nowhere"));
         age(&entry("old", &real, &cwd), 31 * 24 * 3600);
         scratch.file("shims/torn", "half");
+        // The earlier format held the stamp in clear after the four lines.
+        scratch.file(
+            "shims/clear",
+            &format!(
+                "{}\nmise\nshims/dart\n{}\nMISE_GITHUB_TOKEN=secret\n",
+                real.display(),
+                cwd.display()
+            ),
+        );
         let fresh = scratch.file("shims/live.1-0.tmp", "x");
         age(&scratch.file("shims/live.1-1.tmp", "xy"), 7200);
         let (entries, bytes) = cache.usage();
-        assert_eq!(entries, 5);
+        assert_eq!(entries, 6);
         let (removed, freed) = cache.gc();
-        assert_eq!(removed, 4, "gone, moved, old, torn");
+        assert_eq!(removed, 5, "gone, moved, old, torn, clear");
         let (left, left_bytes) = cache.usage();
         assert_eq!(left, 1);
         assert_eq!(bytes - freed, left_bytes);
         assert!(scratch.0.join("shims/live").exists());
         assert!(fresh.exists(), "a write in flight stays");
         assert!(!scratch.0.join("shims/live.1-1.tmp").exists());
+    }
+
+    /// A kept answer holds the stamp's digest, never the managers'
+    /// environment: a token in `MISE_*` stays off the disk. The folder is
+    /// narrowed to `0700` (an existing one too), the file is `0600`, and a
+    /// file of the earlier format — the stamp in clear — is removed on the
+    /// folder's first use, its own lookup a miss.
+    #[test]
+    fn a_kept_answer_keeps_no_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new("private");
+        let real = scratch.file("installs/dart/3.13.7/bin/dart", "");
+        let log = scratch.0.join("asked");
+        let manager = script(
+            &scratch,
+            "bin/mise",
+            &format!(
+                "#!/bin/sh\necho >> '{}'\nprintf '%s\\n' '{}'\n",
+                log.display(),
+                real.display()
+            ),
+        );
+        let project = scratch.0.join("project");
+        std::fs::create_dir_all(&project).expect("dir");
+        let dart = scratch.0.join("shims/dart");
+        let cache = scratch.0.join("cache/dartq/shims");
+        std::fs::create_dir_all(&cache).expect("dir");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let old = |name: &str| {
+            scratch.file(
+                &format!("cache/dartq/shims/{name}"),
+                &format!(
+                    "{}\n{}\n{}\n{}\nMISE_GITHUB_TOKEN=old-secret\n",
+                    real.display(),
+                    manager.display(),
+                    dart.display(),
+                    project.display()
+                ),
+            )
+        };
+        let other = old("0123456789abcdef");
+        let own = old(&entry_name(&dart, &project));
+        let answer = which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT);
+        assert_eq!(answer, Some(real.clone()));
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .expect("asked")
+                .lines()
+                .count(),
+            1,
+            "an earlier-format answer is a miss"
+        );
+        assert!(!other.exists(), "the earlier format is swept");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&cache), 0o700, "an existing folder is narrowed");
+        let mut kept = 0;
+        for entry in std::fs::read_dir(&cache).expect("cache") {
+            let path = entry.expect("entry").path();
+            let text = std::fs::read_to_string(&path).expect("read");
+            assert!(!text.contains("secret"), "{}: {text}", path.display());
+            assert_eq!(mode(&path), 0o600, "{}", path.display());
+            kept += usize::from(path == own);
+        }
+        assert_eq!(kept, 1, "the answer is kept again");
+        assert!(
+            !std::fs::read_dir(&cache)
+                .expect("cache")
+                .any(|entry| is_tmp(&entry.expect("entry").path())),
+            "no write is left behind"
+        );
+        assert_eq!(
+            which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT),
+            Some(real.clone())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log)
+                .expect("asked")
+                .lines()
+                .count(),
+            1,
+            "the new answer is served"
+        );
+        // The environment reaches the file only through the digest.
+        let stamp = format!(
+            "{}\nMISE_GITHUB_TOKEN=a-secret-token\n",
+            stamp(&manager, &dart, &project).expect("stamp")
+        );
+        let entry = Entry::new(&manager, &dart, &project, &stamp).expect("entry");
+        remember(&own, &entry, &real);
+        let text = std::fs::read_to_string(&own).expect("read");
+        assert!(!text.contains("secret"), "{text}");
+        assert_eq!(cached(&own, &entry), Some(real.clone()));
+        let moved =
+            Entry::new(&manager, &dart, &project, "MISE_GITHUB_TOKEN=other").expect("entry");
+        assert_eq!(cached(&own, &moved), None, "another stamp's digest misses");
     }
 
     /// The version files an installed plugin declares: an asdf plugin's

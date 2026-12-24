@@ -11,6 +11,8 @@ keywords = ["dart", "flutter", "toolchain"]
 
 # The memory ledger's holder records.
 [dependencies]
+# The version managers' kept answers hold a digest of their stamp.
+blake3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

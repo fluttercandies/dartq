@@ -273,7 +273,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discovery looked beside the link and found none, and through a version
   manager's shim (mise, asdf), whose SDK the manager names (`mise which
   dart`, `asdf which dart`): nothing is run through the shim, installed or
-  written. The answer is kept in dartq's cache (`shims/`) until something
+  written. The answer is kept in dartq's cache (`shims/`, a folder only
+  the user may open, in files only the user may read) until something
   mise or asdf read for it changes: their environment (`MISE_*`, `ASDF_*`,
   a tool's version among them) or `PATH`; in the folder, every folder
   above it and the home folder, the mise files (`mise.toml`,
@@ -285,9 +286,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the global and system configs, which configs mise trusts, and the
   plugins and versions installed. A mise config with a template, or one
   that renames the config files, keeps no answer, nor does a plugin whose
-  version files cannot be read off its declaration. `dartq cache
+  version files cannot be read off its declaration. A kept answer holds
+  the executable, the shim, the manager, the folder and a blake3 digest
+  of the rest, never the environment's values (a `MISE_GITHUB_TOKEN`
+  among them); an existing cache folder is narrowed to `0700`, one
+  another user owns is not used, and the answers an earlier build kept
+  with the environment in clear are removed on first use. `dartq cache
   stats|gc` count the kept answers (the `shims` face) and remove those
-  whose executable or folder is gone or that went a month unwritten. A
+  whose executable or folder is gone, that went a month unwritten or that
+  are of the earlier format. A
   manager that gives no answer within 3 s is given up on with a line on
   stderr. A pre-release SDK's `--stats` line says the IDE
   route refuses it (it ran per run without a word).

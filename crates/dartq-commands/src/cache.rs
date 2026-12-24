@@ -866,7 +866,7 @@ mod tests {
         fs::write(&dart, b"").expect("dart");
         let answer = |executable: &Path| {
             format!(
-                "{}\nmise\nshims/dart\n{}\n",
+                "{}\nmise\nshims/dart\n{}\nblake3:00\n",
                 executable.display(),
                 scratch.0.display()
             )
