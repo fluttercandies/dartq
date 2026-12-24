@@ -2422,6 +2422,7 @@ pub struct FileElements {
     pub(crate) decls: NameMap<TopDecl>,
     pub(crate) containers: NameMap<Container>,
     pub(crate) container_order: Box<[StringId]>,
+    pub(crate) decl_order: Box<[StringId]>,
     pub(crate) extension_faces: Box<[ExtensionFace]>,
     pub(crate) duplicates: Box<[DuplicateDecl]>,
     /// The wildcard-`_` duplicate rows: a second `_` declaration is a real
@@ -2653,6 +2654,15 @@ impl FileElements {
     #[must_use]
     pub fn container_order(&self) -> &[StringId] {
         &self.container_order
+    }
+
+    /// Every top-level declaration's name but type parameters', in the
+    /// order of its first declaration (`decls` itself is ordered by
+    /// interned id, which follows first encounter, not the source): the
+    /// order upstream's library declares names into its export scope in.
+    #[must_use]
+    pub fn declaration_order(&self) -> &[StringId] {
+        &self.decl_order
     }
 
     /// Every extension application face of the unit, in declaration order

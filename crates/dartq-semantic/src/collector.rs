@@ -566,6 +566,9 @@ struct Builder<'src, 'tab> {
     /// Declaration-order container names and the unit's extension faces;
     /// sealed into boxed slices at [`Builder::finish`].
     container_order: Vec<StringId>,
+    /// Each `decls` name in the order of its first declaration
+    /// ([`FileElements::declaration_order`]).
+    decl_order: Vec<StringId>,
     extension_faces: Vec<ExtensionFace>,
     /// Capture-time duplicate/arity logs; sealed into boxed slices at
     /// [`Builder::finish`].
@@ -955,6 +958,7 @@ impl<'src, 'tab> Builder<'src, 'tab> {
             member_scopes: Vec::new(),
             top_setters: NameMapBuilder::default(),
             container_order: Vec::new(),
+            decl_order: Vec::new(),
             extension_faces: Vec::new(),
             duplicates: Vec::new(),
             wildcard_dups: Vec::new(),
@@ -1227,6 +1231,9 @@ impl<'src, 'tab> Builder<'src, 'tab> {
             // never collides with a top-level declaration: the real
             // declaration takes the slot.
             Entry::Occupied(existing) if existing.kind == MicroKind::TypeParam => {
+                if decl.kind != MicroKind::TypeParam {
+                    self.decl_order.push(name);
+                }
                 self.decls.insert(name, decl);
                 false
             }
@@ -1255,6 +1262,9 @@ impl<'src, 'tab> Builder<'src, 'tab> {
                 true
             }
             Entry::Vacant(slot) => {
+                if decl.kind != MicroKind::TypeParam {
+                    self.decl_order.push(name);
+                }
                 slot.insert(decl);
                 false
             }
@@ -3274,6 +3284,7 @@ impl<'src, 'tab> Builder<'src, 'tab> {
             const_creations: self.const_creations.finish(),
             containers: self.named_containers.finish(),
             container_order: self.container_order.into_boxed_slice(),
+            decl_order: self.decl_order.into_boxed_slice(),
             extension_faces: self.extension_faces.into_boxed_slice(),
             duplicates: self.duplicates.into_boxed_slice(),
             wildcard_duplicates: self.wildcard_dups.into_boxed_slice(),

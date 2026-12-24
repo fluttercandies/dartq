@@ -21,7 +21,9 @@
 //!   exhaustiveness witness order is semantic), the declaration's
 //!   annotations (spelled name, argument-list source text, position), and
 //!   every member with its full executable shape;
-//! * the merged extension-member pool.
+//! * the merged extension-member pool;
+//! * the top-level names in first-declaration order (the export scope's
+//!   order, which names an importer's `ambiguous_export`).
 //!
 //! The engine folds the directive face (the raw directive-region lexemes —
 //! import/export/part shapes, prefixes, combinators, library and part-of
@@ -38,8 +40,9 @@
 //! canonical only), so the face re-sorts them by text exactly like the
 //! display does ([`crate::model`]'s `display_named`). Ordered faces keep
 //! their semantic order: positional formals and positional record fields
-//! keep declaration order (positional order is the call-site contract), and
-//! enum constants keep declaration order. The rendering writes into one
+//! keep declaration order (positional order is the call-site contract),
+//! enum constants and the top-level declaration list keep declaration
+//! order. The rendering writes into one
 //! scratch buffer and hashes once — no intermediate strings, no String-keyed
 //! maps; the engine's standing memory law).
 //!
@@ -116,8 +119,12 @@ use crate::model::{
 /// record-shape field set and function-shape named-formal set render in
 /// resolved-text order (#4214) — the pools sort by intern-arrival
 /// `StringId`, which moves with the parallel fan-out's interning order, so
-/// the previous byte order forked the digest between runs.
-pub const SIGNATURE_VERSION: u32 = 16;
+/// the previous byte order forked the digest between runs. v17: the
+/// top-level names in first-declaration order — a reorder moves the
+/// export scope's order, which names an importer's `ambiguous_export`
+/// and decides which names the conflicting directive recorded, so it
+/// must flip the L2 gate.
+pub const SIGNATURE_VERSION: u32 = 17;
 
 /// The 128-bit blake3 digest of a file's canonical element face — the same
 /// width family as [`dartq_source::ContentId`].
@@ -484,6 +491,10 @@ impl<'a> Face<'a> {
         for i in 0..self.names.len() {
             let name = self.names[i];
             self.top_decl(name, &elements.decls[&name]);
+        }
+        self.field("decl-order");
+        for &name in elements.declaration_order() {
+            self.name(name);
         }
     }
 
@@ -892,12 +903,14 @@ mod tests {
         pairs
     }
 
-    /// Top-level declarations reorder freely — the canonical-sorted-write
-    /// contract (acceptance 282.c): the face renders decls and containers
-    /// sorted by resolved text, so source order never rides the hash. The
-    /// reorder is confined below the member-bearing container on purpose
-    /// (#1867 v6): a layout change above a member moves its name-token
-    /// anchor, and that IS a face move — the member-reorder case below.
+    /// The face renders decls and containers sorted by resolved text
+    /// (acceptance 282.c), but since v17 it also carries the top-level
+    /// declaration order: a reorder moves the library's export scope, which
+    /// names an importer's `ambiguous_export`, so it must flip the
+    /// signature. The same text in the same order keeps it. The reorder is
+    /// confined below the member-bearing container on purpose (#1867 v6): a
+    /// layout change above a member moves its name-token anchor, and that
+    /// IS a face move — the member-reorder case below.
     ///
     /// The member probe is a pure same-member-set reorder (exactly `f` and
     /// `m` on both sides, order swapped): members render sorted by text, so
@@ -905,17 +918,23 @@ mod tests {
     /// faces and `assert_ne` would not fire — its only way to fire is the
     /// moved `m` anchor.
     #[test]
-    fn reordered_declarations_share_the_signature() {
+    fn reordered_declarations_flip_the_signature() {
         let strings = StringTable::new();
-        let a = elements_of(
-            "class Alpha { int f = 0; void m() {} }\nclass Zed {}\nint top() => 1;\ntypedef T = int;\n",
-            &strings,
+        let source = "class Alpha { int f = 0; void m() {} }\nclass Zed {}\nint top() => 1;\ntypedef T = int;\n";
+        let a = elements_of(source, &strings);
+        assert_eq!(
+            a.api_signature(&strings),
+            elements_of(source, &strings).api_signature(&strings)
         );
         let b = elements_of(
             "class Alpha { int f = 0; void m() {} }\nclass Zed {}\ntypedef T = int;\nint top() => 1;\n",
             &strings,
         );
-        assert_eq!(a.api_signature(&strings), b.api_signature(&strings));
+        assert_ne!(
+            a.api_signature(&strings),
+            b.api_signature(&strings),
+            "a top-level reorder moves the export scope's order — the v17 face flips"
+        );
         // Reordering members moves their name-token anchors — the v6
         // anchor face flips the file signature by design (#1867): the
         // dependents' cross-file context rows must re-anchor.

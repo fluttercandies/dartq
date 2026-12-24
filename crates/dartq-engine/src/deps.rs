@@ -213,6 +213,7 @@ impl DepIndex {
                     .sum::<usize>();
             let model = &*facts.elements;
             elements += size_of::<dartq_semantic::FileElements>()
+                + size_of_val(model.declaration_order())
                 + model
                     .declarations()
                     .map(|(_, decl)| {

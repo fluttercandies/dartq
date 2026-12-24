@@ -498,6 +498,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `expected_class_member` at the `,` and a field `c`, where it recovered
   an operator member named `,` and reported `invalid_operator`,
   `missing_keyword_operator` and `missing_method_parameters` instead.
+- When an export directive brings in several names another export
+  already brought in from elsewhere, the in-process engine
+  (`--engine`) and `dartq daemon` name the same one in its
+  `ambiguous_export` as `dart analyze` does: the first the exported
+  library declares, or the first a `show` clause lists. The name used to
+  follow the order dartq first read the names in, so two runs over the
+  same files could report different names. Reordering top-level
+  declarations now counts as an API change of the file, so a resident
+  daemon recomputes the libraries that export it.
 
 ## [0.1.38] - 2026-12-22
 

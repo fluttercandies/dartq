@@ -246,6 +246,13 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 /// encoding; the snapshot container bumped its own
 /// `SNAPSHOT_FORMAT_VERSION` 5 → 6 in the same train, so a JSON-era
 /// generation misses at the header vault before any entry decodes.
+/// v27: element models carry their top-level names in first-declaration
+/// order (`decl_order`) — the order a library declares into its export
+/// scope, which an `ambiguous_export` report's name follows. A v26
+/// payload decodes order-less, so a warm start would answer export
+/// namespaces in another order than a cold one; the bump forks such
+/// snapshots. The same change raised `dartq_semantic::SIGNATURE_VERSION`
+/// 16 → 17 (the order hashes into the element face).
 ///
 /// # Bump contract (structural guard)
 ///
@@ -264,7 +271,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 /// version too.) The bump lane also forks on capture-behavior changes with
 /// no layout delta: a payload the old producer wrote must not be served to
 /// a producer whose capture output diverges from it.
-const FACTS_SHAPE_VERSION: u32 = 26;
+const FACTS_SHAPE_VERSION: u32 = 27;
 
 /// The facts-cache-key version (the `AstKey.parser_version` component of
 /// `EngineSemanticVersion`): the engine facts shape folded with
@@ -726,6 +733,7 @@ fn element_heap_bytes(elements: &FileElements) -> usize {
         + elements.containers().count()
             * (size_of::<StringId>() + size_of::<dartq_semantic::Container>())
         + std::mem::size_of_val(elements.container_order())
+        + std::mem::size_of_val(elements.declaration_order())
         + std::mem::size_of_val(elements.extension_faces())
         + std::mem::size_of_val(elements.duplicates())
         + std::mem::size_of_val(elements.arity_violations())

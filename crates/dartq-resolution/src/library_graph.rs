@@ -368,6 +368,24 @@ impl Combinators {
         })
     }
 
+    /// The last `show` clause's names in written order, each followed by
+    /// its `name=` spelling — the order upstream's `_show` rebuilds a
+    /// namespace in (`scope.dart` `NamespaceBuilder._show`), the last
+    /// clause's rebuild being the one that stands; `None` without one.
+    #[must_use]
+    pub fn last_show_order(&self) -> Option<Vec<StringId>> {
+        let (_, run) = self
+            .clauses_written()
+            .filter(|(hidden, _)| !hidden)
+            .last()?;
+        Some(
+            run.iter()
+                .flat_map(|token| [Some(token.name), self.setter_spelling(token.name)])
+                .flatten()
+                .collect(),
+        )
+    }
+
     /// Whether the directive carries a `show` clause (the oracle's
     /// `showCombinators.isEmpty` test, `element.dart:8229`).
     #[must_use]
@@ -473,6 +491,12 @@ pub struct ExportEntry {
     pub file: FileId,
     /// `true` for a local public declaration, `false` for a re-export.
     pub is_local: bool,
+    /// The entry's position in the scope's insertion order — upstream's
+    /// export scope is an insertion-ordered map (`summary2/export.dart`
+    /// `ExportScope`): the library's declarations in declaration order,
+    /// then each name the link fixpoint added, as it was added. What a
+    /// namespace iterates in ([`LibraryGraph::export_scope`] does not).
+    pub seq: u32,
 }
 
 /// The terminal declaration kind a names-only SDK face entry carries — the
@@ -905,7 +929,7 @@ impl<'t> LibraryGraphBuilder<'t> {
             if flows_from[source].is_empty() {
                 continue;
             }
-            let names: Vec<StringId> = scopes[source].keys().copied().collect();
+            let names = in_order(&scopes[source]);
             for &flow_index in &flows_from[source] {
                 let flow = &flows[flow_index as usize];
                 for &name in &names {
@@ -923,7 +947,7 @@ impl<'t> LibraryGraphBuilder<'t> {
             if flows_from[source].is_empty() || !is_exporter[source] {
                 continue;
             }
-            let names: Vec<StringId> = scopes[source].keys().copied().collect();
+            let names = in_order(&scopes[source]);
             for &flow_index in &flows_from[source] {
                 let flow = &flows[flow_index as usize];
                 for &name in &names {
@@ -1181,15 +1205,29 @@ fn seed_layers(nodes: &[NodeBuilder], strings: &StringTable) -> SeedLayers {
             // only manifests in already-erroneous duplicate
             // declarations, which the spec pins as
             // non-namespace-shaping.
+            let seq = u32::try_from(scope.len()).expect("more than u32::MAX names");
             scope.entry(*name).or_insert(ExportEntry {
                 file: *file,
                 is_local: true,
+                seq,
             });
         }
         scopes.push(scope);
         locals.push(build_locals(&node.decls, strings));
     }
     (scopes, locals)
+}
+
+/// A scope's names in its insertion order ([`ExportEntry::seq`]): the
+/// order upstream's fixpoint walks an exported library's scope in, so
+/// each target scope gains its names in upstream's order too.
+fn in_order(scope: &FxHashMap<StringId, ExportEntry>) -> Vec<StringId> {
+    let mut names: Vec<(u32, StringId)> = scope
+        .iter()
+        .map(|(&name, entry)| (entry.seq, name))
+        .collect();
+    names.sort_unstable();
+    names.into_iter().map(|(_, name)| name).collect()
 }
 
 /// Applies one flow for `name`: combinator filter, then a first-come-wins
@@ -1214,11 +1252,14 @@ fn apply_flow(
     // First-come-wins insert (`export.dart:105-127`): the vacant branch is
     // the hot path and pays a single probe — no `contains_key` + `insert`
     // double lookup.
-    match scopes[flow.to.index() as usize].entry(name) {
+    let scope = &mut scopes[flow.to.index() as usize];
+    let seq = u32::try_from(scope.len()).expect("more than u32::MAX names");
+    match scope.entry(name) {
         hash_map::Entry::Vacant(slot) => {
             slot.insert(ExportEntry {
                 file,
                 is_local: false,
+                seq,
             });
             true
         }

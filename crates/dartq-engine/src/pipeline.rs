@@ -2522,8 +2522,8 @@ fn declare_element(
 struct LibraryRows {
     /// Top-level declarations `(name, file, class-modifier facts,
     /// extension-kind)` in the serial walk's order — member files, then
-    /// each unit's declaration face — with `TypeParam` entries already
-    /// skipped. The extension flag is the `MicroKind::Extension` +
+    /// each unit's declarations in declaration order — with `TypeParam`
+    /// entries already skipped. The extension flag is the `MicroKind::Extension` +
     /// `ContainerKind::Extension` verdict: named `extension` decls register
     /// through `declare_extension` (the `deferred_import_of_extension`
     /// kind face, `error_verifier.dart:4850` `element is ExtensionElement`);
@@ -2607,10 +2607,7 @@ fn build_library_graph(state: &mut EngineState) -> ResolvedGraph {
                 continue;
             };
             builder.unit(node, file);
-            for (name, declaration) in unit.facts.elements.declarations() {
-                if declaration.kind == MicroKind::TypeParam {
-                    continue;
-                }
+            for &name in unit.facts.elements.declaration_order() {
                 declare_element(builder, node, &unit.facts.elements, name, file);
             }
         }
@@ -2774,10 +2771,7 @@ fn build_library_graph(state: &mut EngineState) -> ResolvedGraph {
             l1::declared_library_name(&unit.facts).unwrap_or_default(),
         );
         builder.unit(node, file);
-        for (name, declaration) in unit.facts.elements.declarations() {
-            if declaration.kind == MicroKind::TypeParam {
-                continue;
-            }
+        for &name in unit.facts.elements.declaration_order() {
             declare_element(&mut builder, node, &unit.facts.elements, name, file);
         }
         dep_nodes.insert(file, node);
@@ -2884,10 +2878,7 @@ fn build_library_graph(state: &mut EngineState) -> ResolvedGraph {
             };
             for file in member_files(info) {
                 let facts = &state.residency[&file];
-                for (name, declaration) in facts.elements.declarations() {
-                    if declaration.kind == MicroKind::TypeParam {
-                        continue;
-                    }
+                for &name in facts.elements.declaration_order() {
                     row.decls.push((
                         name,
                         file,
@@ -3095,9 +3086,9 @@ const STRUCTURE_DIGEST_TAG: &[u8; 12] = b"dq-struct-v1";
 /// rebuild — [`build_library_graph`] plus the `Namespaces` it lazily
 /// carries — reads from this file's facts. The enumerated face:
 ///
-/// - every top-level declaration's interned name and kind, ascending by
-///   name id (`declarations` is a hash map and the build is
-///   order-insensitive over the declared set), skipping
+/// - every top-level declaration's interned name and kind, in declaration
+///   order (the build declares in it, and the export scope's order decides
+///   which name an `ambiguous_export` reports), skipping
 ///   `MicroKind::TypeParam` exactly as the build does, plus the declared
 ///   [`ClassModifiers`] the build registers for every name that resolves
 ///   to a container;
@@ -3132,18 +3123,16 @@ fn structure_digest(facts: &UnitFacts, scratch: &mut Vec<u8>) -> u64 {
     scratch.clear();
     scratch.extend_from_slice(STRUCTURE_DIGEST_TAG);
 
-    // The declared set, canonicalized ascending by interned name.
-    let mut declarations: Vec<(StringId, MicroKind)> = facts
-        .elements
-        .declarations()
-        .filter(|(_, declaration)| declaration.kind != MicroKind::TypeParam)
-        .map(|(name, declaration)| (name, declaration.kind))
-        .collect();
-    declarations.sort_unstable_by_key(|(name, _)| name.index());
+    // The declared names in declaration order: the build declares them in
+    // it, and the export scope's order names an `ambiguous_export`.
+    let declarations = facts.elements.declaration_order();
     digest_u64(scratch, declarations.len() as u64);
-    for (name, kind) in declarations {
+    for &name in declarations {
         digest_u32(scratch, name.index());
-        digest_u8(scratch, kind as u8);
+        digest_u8(
+            scratch,
+            facts.elements.decl(name).expect("declared").kind as u8,
+        );
         match class_modifier_facts(&facts.elements, name) {
             Some(modifiers) => {
                 digest_u8(scratch, 1);
@@ -5243,10 +5232,7 @@ mod tests {
         for library in state.libraries.live() {
             let graph_id = graph_ids[&library];
             for file in member_files(state.libraries.info(library).expect("live library")) {
-                for (name, declaration) in state.residency[&file].elements.declarations() {
-                    if declaration.kind == MicroKind::TypeParam {
-                        continue;
-                    }
+                for &name in state.residency[&file].elements.declaration_order() {
                     match class_modifier_facts(&state.residency[&file].elements, name) {
                         Some(modifiers) => builder.declare_class(graph_id, name, file, modifiers),
                         None => builder.declare(graph_id, name, file),

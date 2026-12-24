@@ -62,14 +62,17 @@
 //!
 //! # Determinism contract
 //!
-//! A directive namespace iterates in interned-name order (ascending
-//! [`dartq_source::StringId`]). The oracle's namespace is an insertion-
-//! ordered map (`scope.dart` builds declaration order + the link fixpoint
-//! order), so when a directive has **several** conflicting names the two
-//! orders may disagree on which name the single `ambiguous_export` report
-//! names — the (severity, code, file) tuple, anchored at the directive, is
-//! unaffected, and the order itself is a total function of the input
-//! (intern ids are first-encounter order). Findings carry declaring
+//! A directive namespace iterates in the oracle's order: the target's
+//! export scope in insertion order ([`crate::library_graph::ExportEntry::seq`]
+//! — its declarations in declaration order, then the names the link
+//! fixpoint brought in, as they came), reordered by the last `show`
+//! clause's written list (`_show` rebuilds the map name by name, each
+//! with its `name=`). When a directive has several conflicting names, the
+//! first in that order is the one `ambiguous_export` names, and only the
+//! names before it are recorded — as upstream. The order is a function of
+//! the source alone: interned ids follow first encounter, which a parallel
+//! scan or the files an engine read before move, so no answer may depend
+//! on them. Findings carry declaring
 //! [`FileId`]s; the message URIs render through
 //! [`LibraryGraph::library_of_file`], the graph's canonical file → library
 //! answer.
@@ -361,7 +364,9 @@ impl LibraryGraph {
         if target_library_internal {
             findings.push(InternalExportFinding::Library);
         }
-        for (name, _) in self.directive_namespace(target, &edge.combinators) {
+        // One finding per name: no order can change the set, and rows are
+        // ordered by their messages downstream.
+        for (name, _) in self.directive_names(target, &edge.combinators) {
             if element_internal(name) {
                 findings.push(InternalExportFinding::Member(name));
                 continue;
@@ -397,8 +402,7 @@ impl LibraryGraph {
         let Some(target) = edge.target else {
             return false;
         };
-        self.directive_namespace(target, &edge.combinators)
-            .into_iter()
+        self.directive_names(target, &edge.combinators)
             .any(|(name, file)| self.is_extension(file, name))
     }
 
@@ -406,19 +410,38 @@ impl LibraryGraph {
     /// the directive's combinators — `createExportNamespaceForDirective2`
     /// (`scope.dart:99-110`: `_getExportMapping` then
     /// `_applyCombinators` in clause order) — as `(name, declaring file)`
-    /// pairs in interned-name order (the module's determinism contract).
+    /// pairs in the oracle's order (the module's determinism contract).
     fn directive_namespace(
         &self,
         target: LibraryId,
         combinators: &Combinators,
     ) -> Vec<(StringId, FileId)> {
-        let mut names: Vec<(StringId, FileId)> = self
+        let mut names: Vec<(u32, StringId, FileId)> = self
             .export_scope(target)
             .filter(|(name, _)| combinators.allows(*name))
-            .map(|(name, entry)| (name, entry.file))
+            .map(|(name, entry)| (entry.seq, name, entry.file))
             .collect();
-        names.sort_unstable_by_key(|&(name, _)| name);
+        names.sort_unstable_by_key(|&(seq, ..)| seq);
+        if let Some(shown) = combinators.last_show_order() {
+            // Every name left is one `shown` lists: the show filter kept it.
+            names.sort_by_key(|&(_, name, _)| shown.iter().position(|&at| at == name));
+        }
         names
+            .into_iter()
+            .map(|(_, name, file)| (name, file))
+            .collect()
+    }
+
+    /// [`Self::directive_namespace`] in no particular order, for a
+    /// question no order can change the answer of.
+    fn directive_names<'a>(
+        &'a self,
+        target: LibraryId,
+        combinators: &'a Combinators,
+    ) -> impl Iterator<Item = (StringId, FileId)> + 'a {
+        self.export_scope(target)
+            .filter(|(name, _)| combinators.allows(*name))
+            .map(|(name, entry)| (name, entry.file))
     }
 }
 
@@ -533,6 +556,75 @@ mod tests {
         assert_eq!(findings[0].name, foo);
         assert_eq!(findings[0].first, file_a);
         assert_eq!(findings[0].second, file_b);
+    }
+
+    /// A directive with several conflicting names reports the one its target
+    /// declared first — the export scope's insertion order — whatever order
+    /// the names were interned in: interning follows first encounter, which
+    /// a parallel scan or what an engine read before moves, and the answer
+    /// must not.
+    #[test]
+    fn ambiguous_name_follows_declaration_order_not_intern_order() {
+        for interned in [["Zeta", "Alpha"], ["Alpha", "Zeta"]] {
+            let mut rig = Rig::new();
+            for name in interned {
+                rig.name(name);
+            }
+            let a = rig.builder.intern("package:x/a.dart");
+            let b = rig.builder.intern("package:x/b.dart");
+            let app = rig.builder.intern("package:x/app.dart");
+            let file_a = rig.file("a.dart");
+            let file_b = rig.file("b.dart");
+            for name in ["Zeta", "Alpha"] {
+                rig.declare(a, name, file_a);
+                rig.declare(b, name, file_b);
+            }
+            rig.export(app, Some(a));
+            rig.export(app, Some(b));
+            let zeta = rig.name("Zeta");
+            let graph = rig.builder.finish();
+            let findings = graph.ambiguous_exports(app);
+            assert_eq!(findings.len(), 1, "{interned:?}");
+            assert_eq!(findings[0].name, zeta, "{interned:?}");
+        }
+    }
+
+    /// A `show` clause rebuilds the namespace in its written order
+    /// (`NamespaceBuilder._show`), so the first conflicting name is the
+    /// first one shown, not the first one declared; with several `show`
+    /// clauses the last rebuild stands.
+    #[test]
+    fn ambiguous_name_follows_the_last_show_order() {
+        let mut rig = Rig::new();
+        let a = rig.builder.intern("package:x/a.dart");
+        let b = rig.builder.intern("package:x/b.dart");
+        let app = rig.builder.intern("package:x/app.dart");
+        let file_a = rig.file("a.dart");
+        let file_b = rig.file("b.dart");
+        for name in ["Zeta", "Alpha"] {
+            rig.declare(a, name, file_a);
+            rig.declare(b, name, file_b);
+        }
+        let zeta = rig.name("Zeta");
+        let alpha = rig.name("Alpha");
+        rig.export(app, Some(a));
+        rig.builder.export(
+            app,
+            ExportEdge {
+                target: Some(b),
+                combinators: Combinators::new(
+                    [
+                        CombinatorClause::Show([zeta, alpha].into()),
+                        CombinatorClause::Show([alpha, zeta].into()),
+                    ],
+                    rig.strings,
+                ),
+            },
+        );
+        let graph = rig.builder.finish();
+        let findings = graph.ambiguous_exports(app);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].name, alpha);
     }
 
     /// The same element arriving through two paths dedupes silently — the

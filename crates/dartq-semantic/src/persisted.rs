@@ -87,6 +87,13 @@ pub struct PersistedElements {
     /// Container names in declaration order (the exhaustiveness witness
     /// order).
     pub container_order: Vec<u32>,
+    /// Top-level names in first-declaration order
+    /// (`FileElements::declaration_order`). Additive after the format
+    /// shipped; a snapshot of an earlier format is refused as a whole
+    /// (the snapshot format moved with it), since a payload without the
+    /// order would answer export namespaces in another order.
+    #[serde(default)]
+    pub decl_order: Vec<u32>,
     pub extension_faces: Vec<PersistedExtensionFace>,
     pub duplicates: Vec<PersistedDuplicate>,
     pub arity_violations: Vec<PersistedArity>,
@@ -991,6 +998,7 @@ impl PersistedElements {
             .map(|(name, container)| (s.id(*name), PersistedContainer::of(container, &mut s)))
             .collect();
         let container_order = s.ids(&elements.container_order);
+        let decl_order = s.ids(&elements.decl_order);
         let extension_faces = elements
             .extension_faces
             .iter()
@@ -1193,6 +1201,7 @@ impl PersistedElements {
             decls,
             containers,
             container_order,
+            decl_order,
             extension_faces,
             duplicates,
             arity_violations,
@@ -1251,6 +1260,7 @@ impl PersistedElements {
                 })
                 .collect(),
             container_order: self.container_order.iter().map(|&at| at_name(at)).collect(),
+            decl_order: self.decl_order.iter().map(|&at| at_name(at)).collect(),
             extension_faces: self
                 .extension_faces
                 .into_iter()
@@ -2083,6 +2093,7 @@ mod tests {
         .into_iter()
         .collect();
         elements.container_order = Box::new([name("C")]);
+        elements.decl_order = Box::new([name("main")]);
         elements.extension_faces = Box::new([ExtensionFace {
             name: Some(name("E")),
             on_type: Some(name("int")),
@@ -2150,6 +2161,7 @@ mod tests {
         assert_eq!(restored.arity_violations, elements.arity_violations);
         assert_eq!(restored.anon_methods, elements.anon_methods);
         assert_eq!(restored.container_order, elements.container_order);
+        assert_eq!(restored.decl_order, elements.decl_order);
         // Members, the extension faces, and the representation formals are
         // inside the hashed face; the signature check above covers them.
         // Spot-check one map for shape.
