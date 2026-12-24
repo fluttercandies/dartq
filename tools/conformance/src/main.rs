@@ -1002,7 +1002,9 @@ fn co19_pin_warnings(co19: &Path, pin_path: &Path) -> Vec<String> {
         )];
     };
     match read_git_head(co19) {
-        Some(rev) if rev == pinned => Vec::new(),
+        // The pin records an abbreviated revision; a checkout's HEAD is
+        // the full one.
+        Some(rev) if rev.starts_with(&pinned) && pinned.len() >= 7 => Vec::new(),
         Some(rev) => vec![format!(
             "co19 checkout {} is at {rev} but the pin is {pinned}; \
              the extracted co19 cases may not match the pinned corpus",
@@ -1162,8 +1164,11 @@ mod tests {
             "mismatch warning must carry both revisions: {warnings:?}"
         );
 
-        // A matching checkout produces no warning.
+        // A matching checkout produces no warning, at the pin's own
+        // abbreviation or at the full revision it abbreviates.
         fake_checkout(&checkout, "a83e2182");
+        assert!(co19_pin_warnings(&checkout, &pin).is_empty());
+        fake_checkout(&checkout, "a83e21823f77cadb853b59443b6ddbaf10fc6848");
         assert!(co19_pin_warnings(&checkout, &pin).is_empty());
 
         // An unreadable checkout warns too.

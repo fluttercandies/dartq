@@ -8,6 +8,9 @@
 #   DART_LINTS_SRC   (optional) the pinned package:lints tree (lints 5.1.1,
 #                    the snapshot the tracked group sets carry), needed by
 #                    linter-meta-gen
+#   DARTQ_CO19       (optional) the co19 checkout of the pin's co19_revision;
+#                    gate 2 needs it whenever the manifest carries co19
+#                    cases (without it they count as missing)
 #   DARTQ_BIN        (optional) the dartq binary, default target/release/dartq
 #   DARTQ_ORACLE_SDK (optional) a released Dart SDK root passed to dartq as
 #                    its --sdk-path; without it dartq resolves $DART_SDK
@@ -44,7 +47,8 @@ cargo run -q -p upstream-gen --bin analyzer-codes-gen -- --check
 cargo run -q -p upstream-gen --bin linter-meta-gen -- --check
 
 echo "== gate 2/4: case corpus matches the pin"
-cargo run -q -p conformance -- extract --check --sdk-src "$DARTQ_SDK_SRC"
+cargo run -q -p conformance -- extract --check --sdk-src "$DARTQ_SDK_SRC" \
+    ${DARTQ_CO19:+--co19 "$DARTQ_CO19"}
 
 echo "== gate 3/4: dartq vs oracle over the corpus"
 if [ -n "${DARTQ_ORACLE_SDK:-}" ]; then
