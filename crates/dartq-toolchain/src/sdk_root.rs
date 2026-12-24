@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the version manager may take to name the executable (mise
 /// and asdf take about 10 ms).
@@ -106,9 +106,10 @@ fn which(
 }
 
 /// `manager which <tool>` run in `cwd`: the absolute path it prints when
-/// it exits 0 within `timeout`. Past it the manager is killed and stderr
-/// says the shim's SDK stays unknown.
+/// it exits 0 within `timeout` — the read and the exit both count. Past
+/// it the manager is killed.
 fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<PathBuf> {
+    let deadline = Instant::now() + timeout;
     let tool = dart.file_stem()?;
     let mut child = Command::new(manager)
         .arg("which")
@@ -130,24 +131,36 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
         let read = std::io::Read::read_to_end(&mut stdout, &mut out);
         let _ = send.send(read.map(|_| out));
     });
-    let answer = receive.recv_timeout(timeout);
-    if !matches!(answer, Ok(Ok(_))) {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
-    let out = match answer {
-        Ok(Ok(out)) => out,
-        Ok(Err(_)) => return None,
-        Err(_) => {
+    let answer = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    // A manager that closed its stdout but stays up is waited for until
+    // the same deadline.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) if matches!(answer, Ok(Ok(_))) => break Some(status),
+            Ok(None) if matches!(answer, Ok(Ok(_))) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let Some(status) = status else {
+        if !matches!(answer, Ok(Err(_))) {
             eprintln!(
                 "dartq: `{} which {}` gave no answer within {} s; the SDK behind {} stays unknown (DART_SDK names one)",
                 manager.display(),
                 tool.to_string_lossy(),
-                timeout.as_secs(),
+                timeout.as_secs_f32(),
                 dart.display()
             );
-            return None;
         }
+        return None;
+    };
+    let Ok(Ok(out)) = answer else {
+        return None;
     };
     if !status.success() {
         return None;
@@ -1142,6 +1155,31 @@ mod tests {
             "#!/bin/sh\nfor f in a b; do echo \"$f\"; done\n",
         );
         assert_eq!(declared_files(&plugins), None);
+    }
+
+    /// A manager that prints its answer and closes stdout but never exits
+    /// is killed at the same timeout: no answer, and no wait past it.
+    #[test]
+    fn a_manager_that_never_exits_times_out() {
+        let scratch = Scratch::new("linger");
+        let manager = script(
+            &scratch,
+            "bin/mise",
+            "#!/bin/sh\necho /bin/dart\nexec 1>&-\nexec sleep 30\n",
+        );
+        let start = std::time::Instant::now();
+        let answer = ask(
+            &manager,
+            &scratch.0.join("shims/dart"),
+            &scratch.0,
+            Duration::from_millis(300),
+        );
+        assert_eq!(answer, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     /// A manager that hangs is killed at the timeout: no answer.

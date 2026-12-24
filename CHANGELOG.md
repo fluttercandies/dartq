@@ -295,8 +295,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stats|gc` count the kept answers (the `shims` face) and remove those
   whose executable or folder is gone, that went a month unwritten or that
   are of the earlier format. A
-  manager that gives no answer within 3 s is given up on with a line on
-  stderr. A pre-release SDK's `--stats` line says the IDE
+  manager that gives no answer within 3 s, or answers and does not exit
+  by then, is killed and given up on with a line on stderr. A pre-release SDK's `--stats` line says the IDE
   route refuses it (it ran per run without a word).
 - On Dart 3.14 and later the json face prints every context message's
   offsets as 0, as `dart analyze` does there: its dartdev reads the
