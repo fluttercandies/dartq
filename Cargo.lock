@@ -528,6 +528,7 @@ dependencies = [
  "dartq-semantic",
  "dartq-snapshot",
  "dartq-source",
+ "dartq-toolchain",
  "filetime",
  "hex",
  "libc",

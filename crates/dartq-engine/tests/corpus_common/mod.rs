@@ -15,10 +15,13 @@
 //!
 //! The tests need the pinned Dart SDK on disk (cases import `dart:`
 //! libraries). Resolution order: `DART_SDK` env, `$HOME/.dartq-oracle/*`
-//! (the oracle pin layout), then a `dart` executable on `PATH`. The case
-//! corpus itself is generated: `target/conformance/cases/` must exist
-//! (`conformance extract` produces it); a missing corpus fails the test
-//! with instructions rather than passing vacuously.
+//! (the oracle pin layout), then dartq's own discovery steps (`.fvmrc`, the
+//! `dart` on `PATH`, the fvm default); with none found the test skips
+//! with a note. The case corpus itself is generated
+//! (`conformance extract` produces `target/conformance/cases/`): an absent
+//! corpus root skips with the same kind of note, while a root that exists
+//! without the family's slice fails — that is extraction drift, never a
+//! vacuous pass.
 
 #![allow(
     clippy::useless_conversion,
@@ -758,18 +761,22 @@ fn load_family_cases(prefix: &str) -> Result<Vec<(PathBuf, Case)>, String> {
 // ---------------------------------------------------------------------------
 
 /// Resolves the Dart SDK root: `DART_SDK` env → `$HOME/.dartq-oracle/*`
-/// (pinned oracle layout) → `dart` on `PATH` (ancestor of the binary
-/// carrying `lib/libraries.json`).
-fn sdk_root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("DART_SDK") {
+/// (pinned oracle layout) → dartq's own discovery steps: the nearest
+/// `.fvmrc` pin, the `dart` on `PATH` (a plain SDK, Flutter's wrapper, or
+/// a version manager's shim), then the fvm default. `None` when nothing
+/// resolves — the caller skips loudly. A `DART_SDK` naming no SDK panics:
+/// a named root is honored, never silently swapped.
+fn sdk_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DART_SDK").filter(|dir| !dir.is_empty()) {
         let dir = PathBuf::from(dir);
-        if looks_like_sdk(&dir) {
-            return dir;
+        match dartq_sdk::dart_sdk_root(&dir).filter(|root| looks_like_sdk(root)) {
+            Some(root) => return Some(root),
+            None => panic!("DART_SDK={} is not a Dart SDK root", dir.display()),
         }
-        panic!("DART_SDK={} is not a Dart SDK root", dir.display());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let oracle = PathBuf::from(home).join(".dartq-oracle");
+    let home = std::env::home_dir();
+    if let Some(home) = &home {
+        let oracle = home.join(".dartq-oracle");
         if let Ok(entries) = std::fs::read_dir(&oracle) {
             let mut candidates: Vec<PathBuf> = entries
                 .flatten()
@@ -778,38 +785,27 @@ fn sdk_root() -> PathBuf {
                 .collect();
             candidates.sort();
             if let Some(first) = candidates.into_iter().next() {
-                return first;
+                return Some(first);
             }
         }
     }
-    // `dart` on PATH: <sdk>/bin/dart → sdk root is two levels up.
-    if let Some(path) = find_on_path("dart")
-        && let Some(bin) = path.parent()
-        && let Some(root) = bin.parent()
-        && looks_like_sdk(root)
-    {
-        return root.to_path_buf();
-    }
-    panic!(
-        "no Dart SDK found: set DART_SDK, install under ~/.dartq-oracle/, or put `dart` on PATH"
-    );
+    let home = home.as_deref();
+    let fvmrc = dartq_toolchain::fvmrc_versions(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .filter_map(|version| dartq_toolchain::fvm_version_dir(home, &version));
+    let path =
+        dartq_toolchain::find_dart(None).and_then(|dart| dartq_sdk::dart_sdk_root_of_dart(&dart));
+    let fvm_default = dartq_toolchain::fvm_default_root(home);
+    fvmrc
+        .chain(path)
+        .chain(fvm_default)
+        .filter_map(|root| dartq_sdk::dart_sdk_root(&root))
+        .find(|root| looks_like_sdk(root))
 }
 
 fn looks_like_sdk(dir: &Path) -> bool {
     dir.join("version").is_file()
         && dir.join("lib/libraries.json").is_file()
         && dir.join("lib/_internal/allowed_experiments.json").is_file()
-}
-
-fn find_on_path(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,8 +1006,14 @@ pub fn run_family(prefix: &str) {
     }
     let cases = load_family_cases(prefix).unwrap_or_else(|e| panic!("family {prefix}: {e}"));
     assert!(!cases.is_empty(), "family {prefix}: no cases found");
+    let Some(sdk) = sdk_root() else {
+        eprintln!(
+            "no Dart SDK found; skipping family {prefix} (set DART_SDK, install under \
+             ~/.dartq-oracle/, or put `dart` on PATH)"
+        );
+        return;
+    };
     let expected = expected_map();
-    let sdk = sdk_root();
     let mocks = mocks_root();
     let mocks_abs = std::fs::canonicalize(&mocks).unwrap_or(mocks);
 
