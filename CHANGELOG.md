@@ -447,6 +447,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always fails again: both rewrites expected spans the analyzer does not
   report (the label's name without its colon, the `!` without its
   operand), so neither fix was offered.
+- The engine's exhaustiveness witness for a record lists its named fields
+  by name, as `dart analyze` does (`(a: E.b, b: false)`); it listed them
+  in the order their names were first seen in the run, so the same file
+  could read either way depending on what was analyzed before it.
 - The library cache no longer answers for a pubspec path whose stat fails
   for another reason than its absence (a folder on the way closed by a
   chmod) with the rows of the tree where the path is absent, or the other

@@ -248,3 +248,28 @@ fn switch_expression_witness_renders_the_empty_parens() {
     assert_eq!(got[0].0, at(src, "switch (x)"), "{got:?}");
     assert_eq!(got[0].1, 6, "{got:?}");
 }
+
+/// A record witness lists its named fields by name, as the record type
+/// does — never in the order their names were first seen (here `b`
+/// before `a`).
+#[test]
+fn record_witness_lists_named_fields_by_name() {
+    let src = concat!(
+        "var b = 0;\n",
+        "var a = 0;\n",
+        "void f(({bool b, bool a}) r) {\n",
+        "  switch (r) {\n",
+        "    case (a: true, b: _):\n",
+        "  }\n",
+        "}\n",
+    );
+    let report = report_ops(src);
+    let got = rows(&report, "non_exhaustive_switch_statement");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0]
+            .2
+            .ends_with("doesn't match the pattern '(a: false, b: _)'."),
+        "{got:?}"
+    );
+}

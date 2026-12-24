@@ -2333,10 +2333,18 @@ impl ExhaustivenessWorld for NameWorld<'_> {
                 text.push_str(field(&Key::RecordIndex(index)).unwrap_or("_"));
                 comma = ", ";
             }
-            for (name, _) in &shape.named {
+            // The shape keeps its named fields in interning order (by
+            // string id, which the files analyzed before decide); the
+            // record type lists them by name.
+            let mut named: Vec<&str> = shape
+                .named
+                .iter()
+                .map(|(name, _)| self.strings.resolve(*name))
+                .collect();
+            named.sort_unstable();
+            for name in named {
                 text.push_str(comma);
                 comma = ", ";
-                let name = self.strings.resolve(*name);
                 text.push_str(name);
                 text.push_str(": ");
                 text.push_str(field(&Key::RecordName(name.to_string())).unwrap_or("_"));
