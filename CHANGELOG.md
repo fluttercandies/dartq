@@ -394,6 +394,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check whether that entry implements a later mixin's `on` constraint
   answered for another type: `mixin_application_not_implemented_interface`
   went missing or was reported wrongly, or the run panicked (exit 4).
+- The in-process engine (`--engine`) counts a call inside a closure as an
+  operand of a constructor call the closure itself makes. It dropped the
+  call, so a conditional in that constructor call's arguments
+  (`() => Box(child: pick(x) ? make(x) : x)`) folded the wrong operands:
+  `non_const_call_to_literal_constructor` was reported for a creation
+  whose arguments are not constant, or the run panicked (exit 4).
 
 ## [0.1.38] - 2026-12-22
 

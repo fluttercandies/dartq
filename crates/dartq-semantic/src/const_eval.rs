@@ -2384,9 +2384,11 @@ pub struct ConstCapture {
     string_interps: Vec<Vec<Node>>,
     /// Operand-stack length at each `begin_literal_string`.
     string_marks: Vec<usize>,
-    /// Latched stack lengths of open opaque groups (`await`, `new`,
-    /// cascades, function literals): body debris truncates away.
-    opaque_marks: Vec<usize>,
+    /// Per open opaque group (`await`, `new`, cascades, function
+    /// literals): the latched stack length (body debris truncates away)
+    /// and the open window count, which tells a window the body opened
+    /// from the ones around the group.
+    opaque_marks: Vec<(usize, usize)>,
     /// The const set/map literals whose parts await the ERROR-tier
     /// duplicate check (#2261): staged at `literal_set_or_map`'s const
     /// path, drained LIFO by the engine at the literal's value push
@@ -3983,7 +3985,7 @@ impl ConstCapture {
         let callee_pushed = self
             .opaque_marks
             .last()
-            .is_none_or(|&mark| self.stack.len() > mark);
+            .is_none_or(|&(mark, _)| self.stack.len() > mark);
         let selector = std::mem::take(&mut self.selector_callee);
         if callee_pushed && self.stack.len() > base {
             self.stack.pop();
@@ -4082,9 +4084,17 @@ impl ConstCapture {
             self.args.clear();
             return None;
         }
-        // Inside an opaque group (a function-literal body): the group's
-        // end truncates the debris — nothing here can report.
-        if !self.opaque_marks.is_empty() {
+        // Inside an opaque group (a function-literal body) the group's end
+        // truncates the debris, so nothing here reports for the windows
+        // around the group. A window the body opened itself (a candidate
+        // creation inside a closure) counts this call as an operand like
+        // any other: skipping it there leaves a latch one node short, and
+        // a `c() ? a : b` then pops below the window's base.
+        if self
+            .opaque_marks
+            .last()
+            .is_some_and(|&(_, windows)| self.windows.len() <= windows)
+        {
             self.depth -= 1;
             self.args.pop();
             return None;
@@ -4634,7 +4644,8 @@ impl ConstCapture {
     pub fn begin_opaque_group(&mut self) {
         if self.open() {
             self.depth += 1;
-            self.opaque_marks.push(self.stack.len());
+            self.opaque_marks
+                .push((self.stack.len(), self.windows.len()));
         }
     }
 
@@ -4644,7 +4655,7 @@ impl ConstCapture {
         }
         self.apply_unaries_at(self.depth - 1);
         self.depth -= 1;
-        if let Some(mark) = self.opaque_marks.pop() {
+        if let Some((mark, _)) = self.opaque_marks.pop() {
             self.stack.truncate(mark);
         }
         self.push(

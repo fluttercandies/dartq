@@ -361,3 +361,49 @@ fn nested_candidate_reports_inner_once() {
         code_names(&rep)
     );
 }
+
+/// A call inside a closure is an operand of a candidate the closure body
+/// opened: `Point(pick(first) ? make(first) : first, 0)` folds its
+/// conditional from its own operands, so the non-constant argument keeps
+/// the creation silent (the oracle reports only `Point(1, 2)`).
+#[test]
+fn closure_calls_stay_operands_of_a_candidate_opened_in_the_closure() {
+    let src = "import 'package:meta/meta.dart';\n\
+               class Point {\n  final Object x, y;\n  @literal\n  const Point(this.x, this.y);\n}\n\
+               const items = [1];\n\
+               bool pick(int i) => i > 0;\n\
+               int make(int i) => i;\n\
+               final constant = () => Point(1, 2);\n\
+               final called = () => Point(make(1), 2);\n\
+               final picked = Point(() {\n  final first = items.first;\n  \
+               return () => Point(pick(first) ? make(first) : first, 0);\n}, 0);\n";
+    let rep = literal_report(src, true);
+    let offsets: Vec<u32> = rep
+        .diagnostics
+        .iter()
+        .filter(|d| d.code.name == "non_const_call_to_literal_constructor")
+        .map(|d| d.range.offset)
+        .collect();
+    let at = u32::try_from(src.find("Point(1, 2)").expect("constant creation")).unwrap();
+    assert_eq!(offsets, vec![at], "{:?}", code_names(&rep));
+}
+
+/// The same shape where the conditional's latch sat one node below the
+/// candidate's window: the closure's call pushed no operand, the
+/// conditional popped past the window's base, and the candidate's close
+/// split the operand stack out of range (a panic).
+#[test]
+fn closure_conditional_never_pops_below_the_candidate_window() {
+    let src = "class Box {\n  const Box({Object? child});\n}\n\
+               const items = [1];\n\
+               bool pick(int i) => i > 0;\n\
+               Object make(int i) => i;\n\
+               Object build() => Box(\n  child: () {\n    final first = items.first;\n    \
+               return Box(child: () => Box(child: pick(first) ? make(first) : first));\n  },\n);\n";
+    let rep = literal_report(src, false);
+    assert!(
+        !code_names(&rep).contains(&"non_const_call_to_literal_constructor"),
+        "{:?}",
+        code_names(&rep)
+    );
+}
