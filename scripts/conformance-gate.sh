@@ -5,7 +5,8 @@
 #
 # Environment:
 #   DARTQ_SDK_SRC    (required) the pinned Dart SDK source tree
-#   DART_LINTS_SRC   (optional) the pinned package:lints tree, needed by
+#   DART_LINTS_SRC   (optional) the pinned package:lints tree (lints 5.1.1,
+#                    the snapshot the tracked group sets carry), needed by
 #                    linter-meta-gen
 #   DARTQ_BIN        (optional) the dartq binary, default target/release/dartq
 #   DARTQ_ORACLE_SDK (optional) a released Dart SDK root passed to dartq as

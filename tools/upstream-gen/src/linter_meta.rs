@@ -771,7 +771,7 @@ pub fn render_rule_meta(
     out.push_str("//!   registrations, group sets from the pinned package:lints snapshot\n");
     out.push_str("//!   (lib/core.yaml, lib/recommended.yaml), removed/deprecated since\n");
     out.push_str("//!   versions from those registrations (version constants of\n");
-    out.push_str("//!   pkg/analyzer/lib/analysis_rule/rule_state.dart).\n");
+    out.push_str("//!   `pkg/analyzer/lib/analysis_rule/rule_state.dart`).\n");
     let _ = writeln!(
         out,
         "//! {} consts fold to {} name rows; the selection chain, its overrides,",
@@ -779,10 +779,11 @@ pub fn render_rule_meta(
         rows.len()
     );
     out.push_str("//!   and the pinned wordings are documented in tools/upstream-gen/src/\n");
-    out.push_str("//!   linter_meta.rs. Rows are sorted by name; messages render '{i}'\n");
+    out.push_str("//!   `linter_meta.rs`. Rows are sorted by name; messages render '{i}'\n");
     out.push_str("//!   positional slots (the yaml '#param' references resolved through\n");
     out.push_str("//!   the const's parameter order). Removed rules carry no message —\n");
-    out.push_str("//!   the options face renders the removed_lint templates.\n\n");
+    out.push_str("//!   the options face renders the `removed_lint` templates.\n\n");
+    out.push_str("#![allow(clippy::semicolon_if_nothing_returned)]\n");
     out.push_str("use crate::registry::Group;\n\n");
     out.push_str(
         "/// The upstream rule state the option faces render. `Stable` covers\n\
@@ -824,7 +825,7 @@ pub fn render_rule_meta(
         };
         let _ = writeln!(
             out,
-            "    RuleMeta {{ name: {:?}, group: Group::{}, problem: {:?}, correction: {:?}, state: {}, docs_published: {} }},",
+            "    RuleMeta {{\n        name: {:?},\n        group: Group::{},\n        problem: {:?},\n        correction: {:?},\n        state: {},\n        docs_published: {},\n    }},",
             row.name,
             group_camel(row.group),
             row.problem,
@@ -859,7 +860,9 @@ pub(crate) const fn meta_group(name: &str) -> Group {
         }
         i += 1;
     }
-    panic!("lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list");
+    panic!(
+        "lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list"
+    );
 }
 
 /// The compile-time `problemMessage` face of [`meta_group`].
@@ -871,7 +874,9 @@ pub(crate) const fn meta_problem(name: &str) -> &'static str {
         }
         i += 1;
     }
-    panic!("lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list");
+    panic!(
+        "lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list"
+    );
 }
 
 /// The compile-time `correctionMessage` face of [`meta_group`].
@@ -883,7 +888,9 @@ pub(crate) const fn meta_correction(name: &str) -> &'static str {
         }
         i += 1;
     }
-    panic!("lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list");
+    panic!(
+        "lint rule has no generated metadata row; regenerate the table or add the name to the registry exemption list"
+    );
 }
 
 const fn str_eq(a: &str, b: &str) -> bool {
@@ -1145,9 +1152,13 @@ mod tests {
             "dart 3.13.7, stable",
         );
         assert!(doc.contains("pub static RULE_META: &[RuleMeta] = TABLE;"));
-        assert!(
-            doc.contains("RuleMeta { name: \"avoid_empty_else\", group: Group::Core, problem: \"Empty else block.\", correction: \"\", state: MetaState::Stable, docs_published: true },")
-        );
+        // The rows render in rustfmt's own layout, so `cargo fmt` leaves
+        // the tracked file byte-identical to the generator's output.
+        assert!(doc.contains(
+            "    RuleMeta {\n        name: \"avoid_empty_else\",\n        group: Group::Core,\n        \
+             problem: \"Empty else block.\",\n        correction: \"\",\n        \
+             state: MetaState::Stable,\n        docs_published: true,\n    },\n"
+        ));
         assert!(doc.contains("pub(crate) const fn meta_group"));
         assert!(doc.contains("1 consts fold to 1 name rows"));
         assert!(doc.contains(
