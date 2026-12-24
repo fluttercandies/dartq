@@ -3589,13 +3589,12 @@ impl<'s, L: ParserListener> Parser<'s, '_, '_, L> {
         is_user_definable_operator_kind(kind)
     }
 
-    /// `token.isOperator` (any operator token).
+    /// `token.isOperator` (any operator token). A comma is none
+    /// (`TokenType.COMMA` carries no `isOperator`): a stray `,` member is
+    /// an `expected_class_member`, never an operator named `,`.
     fn is_operator_token(kind: TokenKind) -> bool {
         Self::is_user_definable_operator(kind)
-            || matches!(
-                kind,
-                TokenKind::Eq | TokenKind::Bang | TokenKind::Comma | TokenKind::Question
-            )
+            || matches!(kind, TokenKind::Eq | TokenKind::Bang | TokenKind::Question)
     }
 
     pub(crate) fn peek_is_reserved_at(&self, n: usize) -> bool {

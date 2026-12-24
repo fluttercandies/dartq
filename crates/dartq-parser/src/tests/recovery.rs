@@ -805,3 +805,23 @@ fn pin_function_typed_field_formal_parses_silently() {
         );
     }
 }
+
+/// A `,` after a getter name is no operator: `TokenType.COMMA` carries no
+/// `isOperator`, so `var get b, c;` recovers as a body-less getter `b`
+/// followed by an `expected_class_member` at the `,` and a type-less
+/// field `c` — never as an operator member named `,`. Oracle rows
+/// (`dart analyze`): `var_return_type` at `var`, `missing_function_body`
+/// and `expected_class_member` at `,`, `missing_const_final_var_or_type`
+/// at `c`.
+#[test]
+fn pin_comma_after_getter_name_is_no_operator() {
+    let source = "class C { var get b, c; }";
+    let mut want = vec![
+        ("var_return_type".to_string(), 10, 13),
+        ("missing_function_body".to_string(), 19, 20),
+        ("expected_class_member".to_string(), 19, 20),
+        ("missing_const_final_var_or_type".to_string(), 21, 22),
+    ];
+    want.sort();
+    assert_eq!(unit_error_spans(source), want);
+}
