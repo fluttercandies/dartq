@@ -343,6 +343,10 @@ final class _DartqInputs extends dartq_io.IOOverrides {
   static final _paths =
       dartq_physical.PhysicalResourceProvider.INSTANCE.pathContext;
 
+  /// The inputs file's format (`sidecar::inputs::VERSION`). 2: a failed
+  /// stat other than absence fingerprints as `e`, no longer `n`.
+  static const _version = 2;
+
   final _seen = <String, String>{};
 
   /// Seen paths not yet in the inputs file.
@@ -444,7 +448,9 @@ final class _DartqInputs extends dartq_io.IOOverrides {
   /// What a reader can observe at [path], as 16 hex digits of FNV-1a 64
   /// over a tag and a payload: `f` + the content, `d` + the wrapping sum
   /// of each entry's hash (its name, a zero byte, `f`/`d`/`l`), `n` for
-  /// nothing there, `u` for unreadable, `o` for anything else. dartq's
+  /// nothing there, `e` for a stat that failed otherwise (a folder on the
+  /// way closed, a link loop, a file on the way: a reader's error differs
+  /// from absence's), `u` for unreadable, `o` for anything else. dartq's
   /// `sidecar::inputs::fingerprint` is the same function.
   String _fingerprint(String path) {
     switch (super.fseGetTypeSync(path, true)) {
@@ -478,7 +484,16 @@ final class _DartqInputs extends dartq_io.IOOverrides {
         var sumBytes = [for (var i = 0; i < 8; i++) (sum >> (8 * i)) & 0xff];
         return _hex(_fnv(sumBytes, _fnv('d'.codeUnits)));
       case dartq_io.FileSystemEntityType.notFound:
-        return _hex(_fnv('n'.codeUnits));
+        // The type reads any failed stat as absence; the path's
+        // resolution names the failure (ENOENT is absence).
+        try {
+          super.createFile(path).resolveSymbolicLinksSync();
+        } on dartq_io.FileSystemException catch (error) {
+          var absent = error.osError?.errorCode == 2;
+          return _hex(_fnv((absent ? 'n' : 'e').codeUnits));
+        }
+        // Appeared meanwhile: an input that moved.
+        return _hex(_fnv('o'.codeUnits));
       default:
         return _hex(_fnv('o'.codeUnits));
     }
@@ -552,6 +567,8 @@ final class _DartqInputs extends dartq_io.IOOverrides {
       var json =
           dartq_convert.jsonDecode(dartq_io.File(_file!).readAsStringSync())
               as Map<String, Object?>;
+      // Another format's fingerprints do not compare with these.
+      if (json['version'] != _version) return null;
       return (
         generation: json['generation'] as String,
         inputs: Map<String, String>.from(json['inputs'] as Map),
@@ -566,7 +583,7 @@ final class _DartqInputs extends dartq_io.IOOverrides {
     var temp = dartq_io.File('$_file.${dartq_io.pid}.tmp');
     temp.writeAsStringSync(
       dartq_convert.jsonEncode({
-        'version': 1,
+        'version': _version,
         'generation': generation,
         'inputs': inputs,
       }),

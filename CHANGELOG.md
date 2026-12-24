@@ -459,6 +459,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `asset_does_not_exist` and its family on the second. The same holds for
   an options include outside the walk and the SDK's release files. Entries
   of the earlier format are a miss.
+- The plugin host no longer takes a file its plugin code reads behind a
+  closed folder, behind a file, or through a link loop for an absent one:
+  its input fingerprint spelled every failed stat as absence, so a
+  plugin that reads `File.existsSync()` false either way but gets
+  another error from the read kept its live host and its answer records
+  across the switch. Absence and any other failure now fingerprint apart,
+  on the host's side and dartq's alike; an inputs file of the earlier
+  format pins nothing.
 
 ## [0.1.38] - 2026-12-22
 

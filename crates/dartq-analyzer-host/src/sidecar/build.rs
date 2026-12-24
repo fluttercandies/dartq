@@ -288,7 +288,7 @@ const SETTLE_CACHE_HOOKS: &[(&str, usize, &str)] = &[
 const INPUTS_MARK: &str = "/// The paths plugin code reached through dart:io";
 
 /// The input recorder (`_DartqInputs`), shared by both tails.
-fn inputs_tail() -> &'static str {
+pub(super) fn inputs_tail() -> &'static str {
     &CACHE_TAIL[CACHE_TAIL
         .find(INPUTS_MARK)
         .expect("the recorder is in the tail")..]
