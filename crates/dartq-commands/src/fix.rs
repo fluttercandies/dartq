@@ -472,8 +472,10 @@ pub fn select_by_codes(per_file: Vec<FileFixSet>, codes: &[String]) -> Vec<FileF
 /// bulk-fix posture (one canonical fix per lint; ignore comments are
 /// never auto-applied). A suppression role keeps exactly that role's
 /// rows — the plugin rows drop (they are primary candidates) — and
-/// never deduplicates: the producers already mint one row per line,
-/// code, and options file. Sets left without rows drop. Rows filtered
+/// never deduplicates (the producers already mint one row per line,
+/// code, and options file), but folds the rows that write at one spot
+/// into one: `// ignore: a, b`, one
+/// `analyzer: errors:` section. Sets left without rows drop. Rows filtered
 /// out here never reach an apply record (the record carries only the
 /// selected rows); the proposal document keeps listing every candidate.
 #[must_use]
@@ -507,6 +509,7 @@ pub fn select_by_role(per_file: Vec<FileFixSet>, role: FixRole) -> Vec<FileFixSe
                 .retain(|fix| fix.role == FixRole::Primary && keep.contains(&fix.group));
         } else {
             set.fixes.retain(|fix| fix.role == role);
+            set.fixes = fold_suppressions(std::mem::take(&mut set.fixes));
             set.plugin.clear();
         }
     }

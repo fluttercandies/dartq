@@ -15,6 +15,14 @@ unnecessary_new_rows() {
   grep -c 'UNNECESSARY_NEW' "$EVIDENCE/$2.out"
 }
 
+# oracle_rows DIR ID — the row count `dart analyze` (the real SDK,
+# DARTQ_DART_SDK) reports over DIR.
+oracle_rows() {
+  ( cd "$1" && "$DARTQ_DART_SDK/bin/dart" analyze --format=machine . ) \
+    >"$EVIDENCE/$2.out" 2>&1
+  grep -c '|' "$EVIDENCE/$2.out"
+}
+
 legs_06_run() {
   local base="$E2E_WORK/write"
   mkdir -p "$base"
@@ -145,6 +153,80 @@ var b = new B(), c = new B();" "b.dart carries its file ignore comment"
   if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
     assert_eq "$(unnecessary_new_rows "$base/ig" fix-ig-oracle-file)" 0 \
       "dart analyze reports no unnecessary_new after the file ignores"
+  else
+    skip "no Dart SDK at $DARTQ_DART_SDK (the oracle recheck)"
+  fi
+
+  # --- fix: one line's codes land in one comment --------------------------
+  # Two codes on one line: the ignore_line apply writes one
+  # `// ignore: a, b` (the analyzer reads only the comment right above
+  # the line), spliced into an existing comment as one insertion; the
+  # ignore_file apply one `// ignore_for_file: a, b`; the suppress apply
+  # one `analyzer: errors:` section. A dry run naming the role prints the
+  # rows the apply writes, and `dart analyze` reports nothing after each.
+  leg_begin fix-ignore-fold "fix folds the codes of one spot into one comment"
+  make_pkg "$base/fold" "fold"
+  local fold_options='linter:
+  rules:
+    - unnecessary_new
+    - avoid_init_to_null
+' fold_src='class A {}
+A? b = null; var a = new A();
+  // ignore: unused_element
+  A? c = null; var d = new A();
+'
+  wf "$base/fold/analysis_options.yaml" "$fold_options"
+  wf "$base/fold/lib/a.dart" "$fold_src"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(oracle_rows "$base/fold" fix-fold-oracle-before)" 4 \
+      "dart analyze reports the two codes of each line first"
+  fi
+  run_dartq_in fix-fold-dry "$base/fold" fix --dry-run --role ignore_line lib
+  assert_eq "$DQ_RC" 0 "the role dry run proposes without writing"
+  assert_eq "$(grep -o 'role:ignore_line' "$(out_file fix-fold-dry)" | wc -l | tr -d ' ')" 2 \
+    "the role dry run prints one row per line"
+  assert_contains "$(cat "$(out_file fix-fold-dry)")" 'text:"// ignore: avoid_init_to_null, unnecessary_new\n"' \
+    "the new comment lists both codes"
+  assert_contains "$(cat "$(out_file fix-fold-dry)")" 'text:" avoid_init_to_null, unnecessary_new,"' \
+    "the splice into the existing comment lists both codes"
+  run_dartq_in fix-fold-line "$base/fold" fix --role ignore_line lib
+  assert_contains "$(cat "$(out_file fix-fold-line)")" 'summary:{applied:2 stale:0}' \
+    "the apply writes the rows the dry run printed"
+  assert_eq "$(cat "$base/fold/lib/a.dart")" "class A {}
+// ignore: avoid_init_to_null, unnecessary_new
+A? b = null; var a = new A();
+  // ignore: avoid_init_to_null, unnecessary_new, unused_element
+  A? c = null; var d = new A();" "one comment per line"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(oracle_rows "$base/fold" fix-fold-oracle-line)" 0 \
+      "dart analyze reports nothing after the line comments"
+  fi
+  wf "$base/fold/lib/a.dart" "$fold_src"
+  run_dartq_in fix-fold-file "$base/fold" fix --role ignore_file lib
+  assert_contains "$(cat "$(out_file fix-fold-file)")" 'summary:{applied:1 stale:0}' \
+    "the file codes land as one row"
+  assert_contains "$(cat "$base/fold/lib/a.dart")" "// ignore_for_file: " \
+    "the file comment is written"
+  assert_eq "$(grep -c 'ignore_for_file' "$base/fold/lib/a.dart")" 1 "one file comment"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(oracle_rows "$base/fold" fix-fold-oracle-file)" 0 \
+      "dart analyze reports nothing after the file comment"
+  fi
+  wf "$base/fold/lib/a.dart" "$fold_src"
+  run_dartq_in fix-fold-suppress "$base/fold" fix --role suppress lib
+  assert_contains "$(cat "$(out_file fix-fold-suppress)")" 'summary:{applied:1 stale:0}' \
+    "the options codes land as one row"
+  assert_eq "$(cat "$base/fold/analysis_options.yaml")" "linter:
+  rules:
+    - unnecessary_new
+    - avoid_init_to_null
+analyzer:
+  errors:
+    avoid_init_to_null: ignore
+    unnecessary_new: ignore" "one analyzer section"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(oracle_rows "$base/fold" fix-fold-oracle-suppress)" 0 \
+      "dart analyze reports nothing after the suppression"
   else
     skip "no Dart SDK at $DARTQ_DART_SDK (the oracle recheck)"
   fi

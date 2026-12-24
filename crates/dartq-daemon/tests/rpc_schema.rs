@@ -553,9 +553,9 @@ fn dartq_fix_documents_validate_with_their_provenance() {
 
     // The suppression role keeps the options file's document alone — the
     // hit file's rows are primary/ignore-roled, so its set drops — keeping
-    // the cross-file document schema-pinned through its own role: one row
-    // per code, each appending the `analyzer: errors:` ignore at the
-    // options file's end, provenance-tagged `builtin-ignore`.
+    // the cross-file document schema-pinned through its own role: the two
+    // codes' rows fold into one appending the `analyzer: errors:` section
+    // at the options file's end, provenance-tagged `builtin-ignore`.
     h.step(
         &request(
             5,
@@ -582,9 +582,16 @@ fn dartq_fix_documents_validate_with_their_provenance() {
             .to_string()
     );
     let edits = files[0]["edits"].as_array().expect("edits array");
-    assert_eq!(edits.len(), 2, "one suppression row per code");
+    assert_eq!(
+        edits.len(),
+        1,
+        "the codes' entries fold into one row (one `analyzer:` section)"
+    );
     assert_eq!(edits[0]["src"], "builtin-ignore");
     assert_eq!(edits[0]["role"], "suppress");
+    let text = edits[0]["text"].as_str().expect("text");
+    assert_eq!(text.matches("analyzer:").count(), 1, "{text}");
+    assert_eq!(text.matches(": ignore").count(), 2, "{text}");
     assert_valid_at_tier(&files[0], Domain::FixPatch, Verbosity::Compact);
 
     let (code, _) = h.join_ended();

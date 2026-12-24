@@ -3,6 +3,87 @@ use super::{
     utf16_count,
 };
 
+/// One file's rows of a suppression role, with the rows that write at one
+/// spot folded into one: the ignore trio's producers mint one row per
+/// code against the file's text, so two codes on one line (or two file
+/// codes, or two options codes) would each insert their own comment or
+/// `analyzer:` section there — and the analyzer reads only the comment
+/// right above the line, YAML no repeated key. The folded row lists the
+/// codes in one comment (`// ignore: a, b`) or one section, in a fixed
+/// order: a line's codes by their diagnostics' columns, the file and
+/// options codes as their rows came. Rows apart stay as they are.
+pub(super) fn fold_suppressions(rows: Vec<RuleFix>) -> Vec<RuleFix> {
+    let mut spots: Vec<Vec<RuleFix>> = Vec::new();
+    for row in rows {
+        let spot = spots.iter_mut().find(|spot| {
+            let edit = &spot[0].edit;
+            spot[0].role == row.role
+                && spot[0].target == row.target
+                && edit.offset == row.edit.offset
+                && edit.length == row.edit.length
+                && edit.source == row.edit.source
+        });
+        match spot {
+            Some(spot) => spot.push(row),
+            None => spots.push(vec![row]),
+        }
+    }
+    spots
+        .into_iter()
+        .flat_map(|mut spot| {
+            if spot.len() == 1 {
+                return spot;
+            }
+            spot.sort_by_key(|row| row.diag.map(|diag| diag.offset));
+            let codes: Vec<&str> = spot.iter().map(|row| row.rule).collect();
+            match folded(&spot[0], &codes) {
+                Some(row) => vec![row],
+                None => spot,
+            }
+        })
+        .collect()
+}
+
+/// `first`'s row writing every one of `codes` (`first`'s own first).
+fn folded(first: &RuleFix, codes: &[&str]) -> Option<RuleFix> {
+    let text = &first.edit.replacement;
+    let replacement = match first.role {
+        FixRole::IgnoreLine | FixRole::IgnoreFile => {
+            // `… <code>` then the line ends (a new comment) or `,` (spliced
+            // into an existing one).
+            let end = text.trim_end_matches(['\n', '\r', ',']).len();
+            let start = end.checked_sub(first.rule.len())?;
+            (text.get(start..end)? == first.rule)
+                .then(|| format!("{}{}{}", &text[..start], codes.join(", "), &text[end..]))?
+        }
+        FixRole::Suppress => {
+            // `… <indent><code>: ignore<eol>`: one entry line per code.
+            let eol = if text.ends_with("\r\n") { "\r\n" } else { "\n" };
+            let body = text.strip_suffix(eol)?;
+            let line = &body[body.rfind('\n').map_or(0, |at| at + 1)..];
+            let indent = &line[..line.len() - line.trim_start().len()];
+            if line.trim_start() != format!("{}: ignore", first.rule) {
+                return None;
+            }
+            let mut replacement = text.clone();
+            for code in &codes[1..] {
+                replacement.push_str(&format!("{indent}{code}: ignore{eol}"));
+            }
+            replacement
+        }
+        FixRole::Primary => return None,
+    };
+    let quoted: Vec<String> = codes.iter().map(|code| format!("'{code}'")).collect();
+    let mut row = first.clone();
+    row.message = match first.role {
+        FixRole::IgnoreLine => format!("Ignore {} for this line", quoted.join(", ")),
+        FixRole::IgnoreFile => format!("Ignore {} for the whole file", quoted.join(", ")),
+        _ => format!("Ignore {} in `analysis_options.yaml`", quoted.join(", ")),
+    };
+    row.edit.replacement = replacement;
+    Some(row)
+}
+
 /// The `// ignore: <code>` row for the diagnostic at `range`: spliced
 /// into the previous line's ignore comment when one is there (the new
 /// code first, the official insertion point), else inserted above the

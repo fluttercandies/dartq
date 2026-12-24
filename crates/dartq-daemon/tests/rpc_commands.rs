@@ -1527,8 +1527,9 @@ fn dartq_context_routes_and_unknown_tag_fails_loud() {
 /// default `primary` role serves one code change per diagnostic — the lint
 /// rewrite plus the `builtin-semantic` unused-local rename, each row
 /// carrying its `role` key — while the ignore-comment candidates answer
-/// only under their own role spelling (`ignore_line` pinned here: the two
-/// line comments alone, still provenance-tagged `builtin-ignore`).
+/// only under their own role spelling (`ignore_line` pinned here: the one
+/// line comment both codes fold into, still provenance-tagged
+/// `builtin-ignore`).
 #[test]
 fn dartq_fix_emits_real_builtin_rows_with_provenance() {
     let _guard = workspace_lock();
@@ -1584,8 +1585,8 @@ fn dartq_fix_emits_real_builtin_rows_with_provenance() {
     assert_eq!(edits[1]["anchor"]["line"], 1);
 
     // The suppression spelling opts into its own candidates alone: the
-    // line-comment offers for both codes, anchored at the file head — the
-    // lint code first, then the semantic one.
+    // line-comment offers for both codes fold into one comment at the file
+    // head, the codes by their columns.
     h.step(
         &request(
             3,
@@ -1606,19 +1607,21 @@ fn dartq_fix_emits_real_builtin_rows_with_provenance() {
     );
     assert_eq!(files[0]["file"], fixable.display().to_string());
     let edits = files[0]["edits"].as_array().expect("edits array");
-    assert_eq!(edits.len(), 2, "one line-comment offer per code");
+    assert_eq!(
+        edits.len(),
+        1,
+        "the line's two codes in one comment (the analyzer reads only the \
+         comment right above the line)"
+    );
     assert_eq!(edits[0]["src"], "builtin-ignore");
     assert_eq!(edits[0]["role"], "ignore_line");
     assert_eq!(edits[0]["off"], 0);
     assert_eq!(edits[0]["len"], 0);
-    assert_eq!(edits[0]["text"], "// ignore: unnecessary_new\n");
+    assert_eq!(
+        edits[0]["text"],
+        "// ignore: unused_local_variable, unnecessary_new\n"
+    );
     assert_eq!(edits[0]["anchor"]["line"], 1);
-    assert_eq!(edits[1]["src"], "builtin-ignore");
-    assert_eq!(edits[1]["role"], "ignore_line");
-    assert_eq!(edits[1]["off"], 0);
-    assert_eq!(edits[1]["len"], 0);
-    assert_eq!(edits[1]["text"], "// ignore: unused_local_variable\n");
-    assert_eq!(edits[1]["anchor"]["line"], 1);
 
     h.step(
         &request(

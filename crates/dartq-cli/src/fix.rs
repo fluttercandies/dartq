@@ -12,7 +12,7 @@
 //!   key (`primary`, `ignore_line`, `ignore_file`, `suppress`); an apply
 //!   run writes only `--role`'s candidates — `primary` by default, one
 //!   code change per diagnostic, the ignore comments never
-//!   auto-applied;
+//!   auto-applied — and a dry run with `--role` prints those rows;
 //! - both faces dispatch the discovered plugin hosts (the `plugins/`
 //!   convention and the pub-native `plugins:` section under the working
 //!   directory): built-in lint rows, the
@@ -67,10 +67,11 @@ pub(crate) struct FixArgs {
     /// the code change that resolves each diagnostic, one candidate per
     /// diagnostic; the ignore-comment spellings apply only when named) or
     /// one of `ignore_line`, `ignore_file`, `suppress`. `--dry-run`
-    /// always lists every candidate with its `role` key, whatever this
-    /// flag says.
-    #[arg(long, value_parser = parse_role, default_value = "primary")]
-    pub(crate) role: fix::FixRole,
+    /// lists every candidate with its `role` key, or, with this flag,
+    /// the rows an apply of the role writes (one line's codes in one
+    /// comment).
+    #[arg(long, value_parser = parse_role)]
+    pub(crate) role: Option<fix::FixRole>,
     /// Targets; empty resolves to the current directory.
     #[arg(default_value = ".")]
     pub(crate) paths: Vec<PathBuf>,
@@ -376,11 +377,11 @@ fn run(args: &FixArgs, out: &mut impl Write) -> u8 {
     let per_file = fix::select_by_codes(per_file, &args.code);
     // The proposal lists every candidate with its `role` key; an apply
     // run writes only the selected role's candidates — primary by
-    // default, one code change per diagnostic.
-    let per_file = if args.dry_run {
-        per_file
-    } else {
-        fix::select_by_role(per_file, args.role)
+    // default, one code change per diagnostic — and a dry run naming a
+    // role prints just what that apply writes.
+    let per_file = match (args.dry_run, args.role) {
+        (true, None) => per_file,
+        (_, role) => fix::select_by_role(per_file, role.unwrap_or_default()),
     };
     apply_and_report(&per_file, args.dry_run, args.format, out)
 }
@@ -660,9 +661,9 @@ mod tests {
             "default target cwd"
         );
 
-        // The role axis: primary is the default; the three suppression
+        // The role axis: unnamed, an apply writes primary; the three suppression
         // spellings parse; anything else is clap's usage tier.
-        assert_eq!(parse(&["fix"]).role, fix::FixRole::Primary);
+        assert_eq!(parse(&["fix"]).role, None);
         for (flag, role) in [
             ("primary", fix::FixRole::Primary),
             ("ignore_line", fix::FixRole::IgnoreLine),
@@ -670,7 +671,7 @@ mod tests {
             ("suppress", fix::FixRole::Suppress),
         ] {
             let arg = format!("--role={flag}");
-            assert_eq!(parse(&["fix", arg.as_str()]).role, role);
+            assert_eq!(parse(&["fix", arg.as_str()]).role, Some(role));
         }
 
         for rejected in [

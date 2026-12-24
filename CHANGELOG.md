@@ -158,6 +158,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dartq fix --role ignore_line` writes one `// ignore: a, b` above a line
+  that reports several codes, where it stacked one comment per code and
+  the analyzer read only the last, so the other codes still reported;
+  into an existing `// ignore:` comment above the line the codes splice
+  as one insertion. The codes list by their columns. Likewise
+  `--role ignore_file` writes one `// ignore_for_file:` (or splices into
+  the existing one) and `--role suppress` one `analyzer: errors:`
+  section, where several codes wrote a repeated `analyzer:` key. The
+  daemon's and MCP's `dartq/fix` answer the folded rows, and
+  `dartq fix --dry-run` with `--role` prints the rows that apply writes
+  (without `--role` it still lists every candidate).
 - A daemon-less answer from the library cache writes the answered-turn
   record, as an answer from the analysis server does: a tree the library
   cache already covered (one analyzed by an earlier dartq binary, or a

@@ -9626,3 +9626,125 @@ fn assist_package_to_relative_import_cross_package_declines() {
         "Convert to relative import",
     );
 }
+
+/// The rows of a suppression role that write at one spot fold into one:
+/// two codes on one line land in one `// ignore:` comment (the analyzer
+/// reads only the comment right above the line), by their columns, and
+/// splice into an existing comment as one insertion; two file codes land
+/// in one `// ignore_for_file:`; two options codes in one `analyzer:`
+/// section. Applied, each folded row writes what the analyzer reads.
+#[test]
+fn suppressions_at_one_spot_fold_into_one_row() {
+    let apply_role = |source: &str, rows: Vec<RuleFix>, role: FixRole| {
+        let sets = select_by_role(
+            vec![FileFixSet {
+                basis: dartq_source::content_hash(source.as_bytes()),
+                path: "a.dart".to_owned(),
+                fixes: rows,
+                plugin: Vec::new(),
+            }],
+            role,
+        );
+        let edits: Vec<Edit> = sets[0].fixes.iter().map(|fix| fix.edit.clone()).collect();
+        let (patched, outcomes) = apply(source, &edits);
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| *outcome == EditOutcome::Applied)
+        );
+        (sets[0].fixes.len(), patched)
+    };
+    let source = "class A {}\nA? b = null; var a = new A();\n";
+    let lines = LineIndex::new(source);
+    // The later column's row first: the comment still lists by column.
+    let rows = vec![
+        ignore_line_fix("unnecessary_new", 32..35, source, &lines).expect("line"),
+        ignore_line_fix("avoid_init_to_null", 14..22, source, &lines).expect("line"),
+    ];
+    assert_eq!(
+        apply_role(source, rows, FixRole::IgnoreLine),
+        (
+            1,
+            "class A {}\n// ignore: avoid_init_to_null, unnecessary_new\nA? b = null; var a = new A();\n"
+                .to_owned()
+        )
+    );
+    let source = "class A {}\n  // ignore: type=lint\n  A? b = null; var a = new A();\n";
+    let lines = LineIndex::new(source);
+    let rows = vec![
+        ignore_line_fix("avoid_init_to_null", 37..45, source, &lines).expect("line"),
+        ignore_line_fix("unnecessary_new", 55..58, source, &lines).expect("line"),
+    ];
+    let (count, patched) = apply_role(source, rows, FixRole::IgnoreLine);
+    assert_eq!(count, 1);
+    assert_eq!(
+        patched,
+        "class A {}\n  // ignore: avoid_init_to_null, unnecessary_new, type=lint\n  A? b = null; var a = new A();\n"
+    );
+    // Rows on other lines stay apart.
+    let source = "var a = new A();\nvar b = new A();\n";
+    let lines = LineIndex::new(source);
+    let rows = vec![
+        ignore_line_fix("unnecessary_new", 8..11, source, &lines).expect("line"),
+        ignore_line_fix("unnecessary_new", 25..28, source, &lines).expect("line"),
+    ];
+    assert_eq!(apply_role(source, rows, FixRole::IgnoreLine).0, 2);
+
+    for (source, folded) in [
+        (
+            "class A {}\n",
+            "// ignore_for_file: unnecessary_new, avoid_init_to_null\n\nclass A {}\n",
+        ),
+        (
+            "// ignore_for_file: type=lint\nclass A {}\n",
+            "// ignore_for_file: unnecessary_new, avoid_init_to_null, type=lint\nclass A {}\n",
+        ),
+    ] {
+        let lines = LineIndex::new(source);
+        let rows = vec![
+            ignore_file_fix("unnecessary_new", source, &lines).expect("file"),
+            ignore_file_fix("avoid_init_to_null", source, &lines).expect("file"),
+        ];
+        assert_eq!(
+            apply_role(source, rows, FixRole::IgnoreFile),
+            (1, folded.to_owned())
+        );
+    }
+
+    for (options, folded) in [
+        (
+            "linter:\n  rules:\n    - unnecessary_new\n",
+            "linter:\n  rules:\n    - unnecessary_new\nanalyzer:\n  errors:\n    avoid_init_to_null: ignore\n    unnecessary_new: ignore\n",
+        ),
+        (
+            "analyzer:\n  language:\n    strict-casts: true\n",
+            "analyzer:\n  language:\n    strict-casts: true\n  errors:\n    avoid_init_to_null: ignore\n    unnecessary_new: ignore\n",
+        ),
+        (
+            "analyzer:\n  errors:\n    todo: ignore\n",
+            "analyzer:\n  errors:\n    todo: ignore\n    avoid_init_to_null: ignore\n    unnecessary_new: ignore\n",
+        ),
+    ] {
+        let lines = LineIndex::new(options);
+        let rows = ["avoid_init_to_null", "unnecessary_new"]
+            .into_iter()
+            .map(|code| {
+                let (offset, length, replacement) =
+                    ignore_options_edit(code, options).expect("edit");
+                RuleFix {
+                    rule: code,
+                    message: String::new(),
+                    source: BUILTIN_IGNORE_SOURCE,
+                    edit: anchored_edit(options, &lines, offset, length, &replacement),
+                    target: None,
+                    role: FixRole::Suppress,
+                    diag: None,
+                    group: 0,
+                }
+            })
+            .collect();
+        let (count, patched) = apply_role(options, rows, FixRole::Suppress);
+        assert_eq!((count, patched.as_str()), (1, folded));
+        serde_yaml::from_str::<Yaml>(&patched).expect("one valid document");
+    }
+}
