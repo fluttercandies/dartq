@@ -68,6 +68,22 @@ int main() => 2;
     "the file-level ignore candidate is listed too"
   assert_contains "$(cat "$base/fx/lib/main.dart")" "import 'helper.dart';" \
     "the dry run left the file untouched"
+  # The same file spelled from its own folder and from a sibling one:
+  # the same edit set, each in the caller's spelling (a bare name used to
+  # lose the workspace and every semantic row).
+  mkdir -p "$base/fx/tool"
+  local main_set spelled
+  main_set="$(grep '^{file:lib/main.dart ' "$(out_file fix-dry)" | sed 's/^{file:[^ ]* //')"
+  for spelled in "lib|main.dart" "lib|./main.dart" "tool|../lib/main.dart"; do
+    run_dartq_in "fix-dry-${spelled%%|*}" "$base/fx/${spelled%%|*}" fix --dry-run "${spelled#*|}"
+    if [ -n "$main_set" ] &&
+      [ "$(grep "^{file:${spelled#*|} " "$(out_file "fix-dry-${spelled%%|*}")" | sed 's/^{file:[^ ]* //')" = "$main_set" ]; then
+      ok "fix ${spelled#*|} from $(basename "${spelled%%|*}"): the edit set of lib/main.dart"
+    else
+      bad "fix ${spelled#*|} from $(basename "${spelled%%|*}"): the edit set of lib/main.dart" \
+        "$(head -c 300 "$(out_file "fix-dry-${spelled%%|*}")") $(err_of "fix-dry-${spelled%%|*}" | head -2)"
+    fi
+  done
 
   run_dartq_in fix-apply "$base/fx" fix lib
   assert_eq "$DQ_RC" 0 "the apply run exits clean"

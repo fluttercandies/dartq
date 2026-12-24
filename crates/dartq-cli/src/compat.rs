@@ -37,7 +37,8 @@ use crate::exit;
 #[derive(Args)]
 pub(crate) struct CompatArgs {
     /// The queried file — the matrix's subject; must be an analyzed `.dart`
-    /// file of the workspace.
+    /// file of the workspace. A relative path resolves against the working
+    /// directory, or against DIR when it names no file there.
     pub(crate) path: PathBuf,
     /// Package directory holding pubspec.yaml and
     /// `.dart_tool/package_config.json`; defaults to the current directory.
@@ -103,7 +104,8 @@ fn run(args: &CompatArgs, out: &mut impl Write) -> u8 {
         Ok(slot) => slot,
         Err(code) => return code,
     };
-    let (report, notices) = match query_compat(&args.dir, &args.path, &roots) {
+    let target = crate::face_target(&args.path, &args.dir);
+    let (report, notices) = match query_compat(&args.dir, &target, &roots) {
         Ok(faces) => faces,
         Err(CompatError::Usage(message)) => {
             eprintln!("error: {message}");

@@ -2550,6 +2550,23 @@ pub(crate) fn engine_slot(target: &Path) -> Result<Option<JobSlot>, String> {
 
 /// [`engine_slot`] for a CLI face: a timed-out wait is reported on stderr
 /// and answers the internal tier, as in [`analyze_targets`].
+/// The file argument of a face that also takes a package directory
+/// `dir` (`impact`, `compat`, `rename`): an absolute path as given; a
+/// relative one against the working directory, every face's rule, or —
+/// naming nothing there — against `dir`, a path spelled from the package
+/// it names. Nothing found either way keeps the spelling for the error.
+pub(crate) fn face_target(path: &Path, dir: &Path) -> PathBuf {
+    if path.is_absolute() || path.exists() {
+        return path.to_path_buf();
+    }
+    let joined = dir.join(path);
+    if joined.exists() {
+        joined
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub(crate) fn engine_gate(target: &Path) -> Result<Option<JobSlot>, u8> {
     engine_slot(target).map_err(|reason| {
         eprintln!("dartq: {reason}");

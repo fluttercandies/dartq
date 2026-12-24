@@ -37,7 +37,8 @@ use crate::exit;
 #[derive(Args)]
 pub(crate) struct ImpactArgs {
     /// The changed file to assess; must be an analyzed `.dart` file of the
-    /// workspace. A relative path resolves against DIR.
+    /// workspace. A relative path resolves against the working directory,
+    /// or against DIR when it names no file there.
     pub(crate) path: PathBuf,
     /// Package directory holding pubspec.yaml and
     /// `.dart_tool/package_config.json`; defaults to the current directory.
@@ -110,15 +111,11 @@ pub(crate) fn run(args: &ImpactArgs, out: &mut impl Write) -> u8 {
             return exit::USAGE;
         }
     };
-    // The target resolves against `--dir`, not the process cwd: a relative
-    // path joins the assembly's canonical package directory — the same
-    // resolution base the daemon's workspace-root resolution serves. An
-    // absolute path passes through (the core canonicalizes either way).
-    let target = if args.path.is_absolute() {
-        args.path.clone()
-    } else {
-        dir.join(&args.path)
-    };
+    // The target resolves against the working directory, else the
+    // assembly's canonical package directory ([`crate::face_target`]) —
+    // the resolution the daemon's route takes too. The core canonicalizes
+    // either way.
+    let target = crate::face_target(&args.path, &dir);
     let report = match query_impact(&mut engine, &target, &args.symbols) {
         Ok(report) => report,
         // Target problems, plus the environments axis' unusable inputs (a
@@ -409,10 +406,9 @@ mod tests {
         fs::remove_dir_all(&root).ok();
     }
 
-    /// A relative target resolves against `--dir`, not the process cwd: the
-    /// fixture answers through `lib/a.dart` joined onto the package
-    /// directory. (The retired resolution canonicalized the raw path
-    /// against the cwd and reported `Missing` for any cwd without one.)
+    /// A relative target that names no file in the working directory
+    /// resolves against `--dir`: the fixture answers through `lib/a.dart`
+    /// joined onto the package directory.
     #[test]
     fn relative_path_resolves_against_dir() {
         let root = fixture("relative");

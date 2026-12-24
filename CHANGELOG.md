@@ -464,6 +464,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `asset_does_not_exist` and its family on the second. The same holds for
   an options include outside the walk and the SDK's release files. Entries
   of the earlier format are a miss.
+- `dartq fix` resolves a relative file
+  against the working directory: a bare file name (`dartq fix a.dart` in
+  its folder) found no workspace, so the semantic pass did not run, and a
+  path spelled `./a.dart` or from below the package root missed the
+  analysis options file above it, so its lints did not fire. Every
+  spelling of a file now answers the same sets, in the caller's spelling;
+  an options file a relative target found is spelled relative to the
+  working directory.
+- `dartq impact`, `dartq compat`, `dartq rename` and `dartq debug launch`
+  resolve a relative file against the working directory, or, when it
+  names no file there, against their package (or worktree) directory:
+  `impact` resolved it against the directory argument only, so
+  `dartq impact a.dart ..` from `lib/` was refused, and `compat` and
+  `rename` against the working directory only.
 - An answered-turn record or library cache entry no longer answers for a
   plugin host whose plugin code reads what the host cannot record (the
   clock, the environment, processes, the network, randomness): with no

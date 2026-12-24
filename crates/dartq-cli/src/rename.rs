@@ -41,7 +41,9 @@ use crate::exit;
 pub(crate) struct RenameArgs {
     /// The rename anchor: `PATH:LINE:COL` (1-based; the column counts
     /// UTF-16 code units) or `PATH:OFFSET` (0-based UTF-16 code-unit
-    /// offset — the unit every `off` in the answer rows uses).
+    /// offset — the unit every `off` in the answer rows uses). A relative
+    /// PATH resolves against the working directory, or against DIR when it
+    /// names no file there.
     pub(crate) target: String,
     /// The new identifier: a legal Dart identifier, not a reserved word.
     #[arg(long = "new-name", value_name = "IDENT")]
@@ -116,7 +118,7 @@ pub(crate) fn run(args: &RenameArgs, out: &mut impl Write) -> u8 {
             return exit::USAGE;
         }
     };
-    let path = if let Ok(path) = path.canonicalize() {
+    let path = if let Ok(path) = crate::face_target(&path, &args.dir).canonicalize() {
         path
     } else {
         eprintln!("error: Directory or file doesn't exist: {}", args.target);

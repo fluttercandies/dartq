@@ -65,7 +65,22 @@ pub fn collect_set_with_evidence(
     hosts: &mut PluginHosts,
     sdk: Option<&Path>,
 ) -> Result<(Vec<FileFixSet>, Vec<FileEvidence>), DiscoverError> {
-    let files = discover::discover(paths)?;
+    // Each target resolves against the working directory, lexically (the
+    // oracle's normalization, links kept): a bare `a.dart` has an empty
+    // parent and a relative ancestry ends at its first component, so the
+    // workspace, the governing options file and the package language
+    // version above it would go unfound. The sets keep the caller's
+    // spelling; an options file a relative target found is spelled
+    // relative to the working directory.
+    let cwd = std::env::current_dir()?;
+    let mut spelled: FxHashMap<PathBuf, PathBuf> = FxHashMap::default();
+    for path in discover::discover(paths)? {
+        spelled
+            .entry(dartq_source::normalize_lexical(&cwd.join(&path)))
+            .or_insert(path);
+    }
+    let files: std::collections::BTreeSet<PathBuf> = spelled.keys().cloned().collect();
+    let relative = paths.iter().any(|path| path.is_relative());
     // The walk's global progress fuse (#1687-class backstop): every
     // planner loop family below routes through its counted step.
     let fuse = PlannerFuse::new(files.len());
@@ -116,8 +131,13 @@ pub fn collect_set_with_evidence(
     // The semantic source's engine check pass, before the per-file loop;
     // the synthesis evidence face and the import-synthesis harvest ride
     // the same pass.
-    let (semantic, evidence, import_contexts, mut analyzed) =
+    let (semantic, mut evidence, import_contexts, mut analyzed) =
         semantic_fix_diagnostics(&files, sdk, &fuse);
+    for file in &mut evidence {
+        if let Some(shown) = spelled.get(Path::new(&file.path)) {
+            file.path = shown.display().to_string();
+        }
+    }
     // The per-options-file codes the ignore-diagnostic face's third
     // producer groups into its own file sets after the walk.
     let mut options_codes: FxHashMap<PathBuf, Vec<&'static str>> = FxHashMap::default();
@@ -136,6 +156,7 @@ pub fn collect_set_with_evidence(
         if !fuse.step() {
             break 'files;
         }
+        let shown = &spelled[path];
         let Some(dir) = path.parent() else {
             continue;
         };
@@ -178,7 +199,7 @@ pub fn collect_set_with_evidence(
         // rejection notice — the fix set loses the file, the run
         // continues over its siblings.
         if stat_capacity_error(path).is_some() {
-            eprintln!("{}", rejection_notice(path));
+            eprintln!("{}", rejection_notice(shown));
             continue;
         }
         // A file the engine rows came from keeps the engine's text: every
@@ -196,7 +217,7 @@ pub fn collect_set_with_evidence(
             },
         };
         if text.len() > MAX_SOURCE_BYTES {
-            eprintln!("{}", rejection_notice(path));
+            eprintln!("{}", rejection_notice(shown));
             continue;
         }
         let parsed = parse_unit(&text, unit_features(table.as_ref(), path));
@@ -289,7 +310,7 @@ pub fn collect_set_with_evidence(
         match_line_ends(&mut applied, &text);
         if !applied.is_empty() || !plugin.is_empty() {
             out.push(FileFixSet {
-                path: path.display().to_string(),
+                path: shown.display().to_string(),
                 basis: if bom {
                     content_hash(format!("\u{FEFF}{text}").as_bytes())
                 } else {
@@ -342,8 +363,13 @@ pub fn collect_set_with_evidence(
         let mut fixes = fixes;
         match_line_ends(&mut fixes, &options_text);
         if !fixes.is_empty() {
+            let shown = if relative {
+                relative_to(&cwd, &file)
+            } else {
+                file
+            };
             out.push(FileFixSet {
-                path: file.display().to_string(),
+                path: shown.display().to_string(),
                 basis: content_hash(options_text.as_bytes()),
                 fixes,
                 plugin: Vec::new(),
@@ -360,6 +386,21 @@ pub fn collect_set_with_evidence(
         );
     }
     Ok((out, evidence))
+}
+
+/// `path` spelled from the directory `base` (both absolute, lexical).
+fn relative_to(base: &Path, path: &Path) -> PathBuf {
+    let mut base = base.components().peekable();
+    let mut path = path.components().peekable();
+    while let (Some(a), Some(b)) = (base.peek(), path.peek())
+        && a == b
+    {
+        base.next();
+        path.next();
+    }
+    base.map(|_| std::path::Component::ParentDir)
+        .chain(path)
+        .collect()
 }
 
 /// One `request/fixes` per lint hit against the hosts. The request names

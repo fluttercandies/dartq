@@ -125,7 +125,8 @@ struct WorktreeArgs {
 struct LaunchArgs {
     /// The entrypoint to run: a Dart script (`dart <script>`) or a
     /// Flutter target (`flutter run -t <script>`); relative resolves
-    /// against the worktree root.
+    /// against the working directory, or against the worktree root when it
+    /// names no file there.
     script: PathBuf,
     /// Which toolchain launches.
     #[arg(long, value_enum, default_value_t = LaunchKindArg::Dart)]
@@ -685,7 +686,7 @@ impl DebugArgs {
 // ---------------------------------------------------------------------------
 
 pub fn run_entry(args: &DebugArgs) -> u8 {
-    let request = args.request();
+    let mut request = args.request();
     let root = match std::fs::canonicalize(request.dir) {
         Ok(root) => root,
         Err(error) => {
@@ -693,6 +694,19 @@ pub fn run_entry(args: &DebugArgs) -> u8 {
             return exit::USAGE;
         }
     };
+    // A relative entrypoint resolves against the working directory, or
+    // against the worktree root when it names no file there
+    // ([`crate::face_target`]); the daemon joins a relative one onto the
+    // root, so one the working directory resolves elsewhere goes absolute.
+    if let Some(script) = request.params.get_mut("script")
+        && request.method == "dartq/debug/launch"
+        && let Some(path) = script.as_str().map(Path::new)
+        && path.is_relative()
+        && let Ok(target) = crate::face_target(path, &root).canonicalize()
+        && root.join(path).canonicalize().ok() != Some(target.clone())
+    {
+        *script = json!(target.display().to_string());
+    }
     let format = request.format;
     let face_is_status = request.method == "dartq/debug/status";
     let mcp = Mcp::attach(root, request.sdk);

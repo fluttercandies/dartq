@@ -1026,14 +1026,11 @@ pub(crate) fn route_query_batch(args: &crate::BatchArgs, out: &mut impl Write) -
 /// the same `--symbol` narrowing list (#2666).
 pub(crate) fn route_impact(args: &crate::impact::ImpactArgs, out: &mut impl Write) -> Option<u8> {
     let (root, dir) = face_root(&args.dir)?;
-    // The same resolution base the cold face resolves against (the
-    // assembly's canonical package directory): a relative target joins it,
-    // an absolute one passes through (the core canonicalizes either way).
-    let target = if args.path.is_absolute() {
-        args.path.clone()
-    } else {
-        dir.join(&args.path)
-    };
+    // The cold face's resolution ([`crate::face_target`]); the daemon
+    // canonicalizes either way, against its own cwd, so a relative
+    // spelling goes absolute.
+    let target = std::path::absolute(crate::face_target(&args.path, &dir))
+        .unwrap_or_else(|_| args.path.clone());
     let params = json!({
         "path": target.display().to_string(),
         "symbols": args.symbols,
