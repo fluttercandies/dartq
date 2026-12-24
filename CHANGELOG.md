@@ -428,6 +428,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it reported `undefined_identifier_await`, `undefined_class` and
   `unused_local_variable` where `dart analyze` reports `x` and `y`
   undefined.
+- The library cache no longer answers for a pubspec path whose stat fails
+  for another reason than its absence (a folder on the way closed by a
+  chmod) with the rows of the tree where the path is absent, or the other
+  way round: its key took both for one, while the pubspec validators
+  throw on the first (the pubspec loses every diagnostic) and report
+  `asset_does_not_exist` and its family on the second. The same holds for
+  an options include outside the walk and the SDK's release files. Entries
+  of the earlier format are a miss.
 
 ## [0.1.38] - 2026-12-22
 

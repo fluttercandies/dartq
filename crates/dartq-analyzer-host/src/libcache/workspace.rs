@@ -50,7 +50,7 @@ use crate::pinned::Pinned;
 use crate::snapshot::{Snapshot, lexical};
 
 /// The cache format; part of every key.
-pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-2";
+pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-3";
 
 /// One walked stamp: path, size, mtime, dev, ino.
 pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64, u64, u64)>;
@@ -1068,13 +1068,24 @@ fn environment(
 /// directory's entry names and kinds.
 fn fingerprint(path: &Path) -> Vec<u8> {
     match std::fs::metadata(path) {
-        Err(_) => b"n".to_vec(),
+        Err(error) => failed(&error).to_vec(),
         Ok(meta) if meta.is_file() => match std::fs::read(path) {
             Ok(bytes) => [b"f".as_slice(), &hash_of(&bytes)].concat(),
             Err(_) => b"u".to_vec(),
         },
         Ok(meta) if meta.is_dir() => listing(path),
         Ok(_) => b"o".to_vec(),
+    }
+}
+
+/// A failed stat's leg: absence (`n`) apart from any other failure
+/// (`u`) — a folder on the way closed by a chmod makes the pubspec
+/// validators throw, where an absent path draws their diagnostic.
+fn failed(error: &std::io::Error) -> &'static [u8] {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        b"n"
+    } else {
+        b"u"
     }
 }
 
@@ -1220,8 +1231,11 @@ fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Unc
             match std::fs::metadata(&target) {
                 Ok(meta) if meta.is_dir() => crate::put(&mut out, &list(&target)),
                 Ok(_) => crate::put(&mut out, b"f"),
-                Err(_) => {
-                    crate::put(&mut out, b"n");
+                Err(error) => {
+                    crate::put(&mut out, failed(&error));
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return out;
+                    }
                     // Only an asset is looked up among its directory's
                     // resolution variants.
                     if !assets.contains(string) {
@@ -1237,7 +1251,11 @@ fn pubspec_paths(out: &mut Vec<u8>, path: &Path, bytes: &[u8]) -> Result<(), Unc
                     for entry in std::fs::read_dir(parent).into_iter().flatten().flatten() {
                         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                             let variant = entry.path().join(name);
-                            crate::put(&mut out, &[u8::from(variant.exists())]);
+                            let held: &[u8] = match std::fs::metadata(&variant) {
+                                Ok(_) => b"f",
+                                Err(error) => failed(&error),
+                            };
+                            crate::put(&mut out, held);
                         }
                     }
                 }
@@ -1455,4 +1473,46 @@ fn libraries(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pubspec path whose stat fails for another reason than its
+    /// absence keys apart from an absent one: the validators throw there
+    /// (the pubspec loses every diagnostic) where an absent asset draws
+    /// `asset_does_not_exist`, so one entry must never answer for both.
+    /// The asset sits two folders below a folder that is first absent,
+    /// then present and closed: both fail the asset's stat and its
+    /// folder's, and only the failure's kind tells them apart.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_on_a_pubspec_path_keys_apart_from_an_absent_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pubspec = dir.path().join("pubspec.yaml");
+        let text = b"name: p\nflutter:\n  assets:\n    - closed/icons/a.png\n";
+        std::fs::write(&pubspec, text).expect("pubspec");
+        let legs = || {
+            let mut out = Vec::new();
+            pubspec_paths(&mut out, &pubspec, text).expect("legs");
+            out
+        };
+        let absent = legs();
+
+        let closed = dir.path().join("closed");
+        std::fs::create_dir_all(closed.join("icons")).expect("folders");
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let shut = std::fs::metadata(closed.join("icons/a.png"))
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+            .then(legs);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        // A privileged user stats through any mode: nothing to compare.
+        let Some(shut) = shut else { return };
+        assert_ne!(absent, shut);
+        std::fs::remove_dir_all(&closed).expect("remove");
+        assert_eq!(legs(), absent, "gone again, the path keys as absent");
+    }
 }
