@@ -1478,9 +1478,9 @@ impl Host {
 
     /// Opens the capture's early answer ([`Early`]) for this ask's edit
     /// — `ask` the aims and face it renders — when the settle that
-    /// follows is the server absorbing the edit in place. The library cache's rows under the keys and the
-    /// mode of the tree the check answered are then the rows that settle
-    /// leaves.
+    /// follows is the server absorbing the edit in place: the library
+    /// cache's rows under the keys and the mode of the tree the check
+    /// answered are then the rows that settle leaves.
     fn open_early(&mut self, client: &UnixStream, ask: (&[crate::Aim], Option<&Face>)) {
         let Some(capturing) = &self.capturing else {
             return;
@@ -1503,7 +1503,7 @@ impl Host {
         });
     }
 
-    /// Closes the capture's early answer once the settle returned: from
+    /// Closes the capture's early answer once the settle is over: from
     /// here on only the ask writes to the client, unless the capture
     /// thread answered it already.
     fn close_early(&mut self) {
