@@ -169,6 +169,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   daemon's and MCP's `dartq/fix` answer the folded rows, and
   `dartq fix --dry-run` with `--role` prints the rows that apply writes
   (without `--role` it still lists every candidate).
+- A line `dartq fix` inserts into a CRLF file ends in CRLF: the
+  `// ignore:` and `// ignore_for_file:` comments, an
+  `analysis_options.yaml` entry or section, and the line breaks of the
+  code changes and of the built-in assists' edits take the break of the
+  line they land on (the file's own on its last line), where they were
+  always LF; re-spelling an existing `analyzer: errors:` entry in a CRLF
+  options file keeps the line's CR, which it dropped. `dartq rename`
+  inserts no line.
 - A daemon-less answer from the library cache writes the answered-turn
   record, as an answer from the analysis server does: a tree the library
   cache already covered (one analyzed by an earlier dartq binary, or a

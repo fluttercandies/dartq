@@ -9748,3 +9748,91 @@ fn suppressions_at_one_spot_fold_into_one_row() {
         serde_yaml::from_str::<Yaml>(&patched).expect("one valid document");
     }
 }
+
+/// New lines take the file's line break at their spot: the line's own
+/// terminator, else (the last line) the file's. A CRLF file's ignore
+/// comments, file comment and options entries come out CRLF, a re-spelt
+/// options value keeps its `\r`, and a slice of the file the edit keeps
+/// is not doubled.
+#[test]
+fn inserted_lines_take_the_files_line_break() {
+    assert_eq!(eol_at("a\r\nb\n", 0), "\r\n");
+    assert_eq!(eol_at("a\r\nb\n", 3), "\n");
+    assert_eq!(eol_at("a\r\nb", 3), "\r\n", "the last line: the file's");
+    assert_eq!(eol_at("a\nb", 2), "\n");
+    let bare_lf = |text: &str| text.replace("\r\n", "").contains('\n');
+    let written = |text: &str, mut fix: RuleFix| {
+        match_line_ends(core::slice::from_mut(&mut fix), text);
+        let (patched, outcomes) = apply(text, &[fix.edit]);
+        assert_eq!(outcomes, [EditOutcome::Applied]);
+        patched
+    };
+    let source = "class A {}\r\n  var a = new A();\r\n";
+    let lines = LineIndex::new(source);
+    let patched = written(
+        source,
+        ignore_line_fix("unnecessary_new", 22..25, source, &lines).expect("line"),
+    );
+    assert_eq!(
+        patched,
+        "class A {}\r\n  // ignore: unnecessary_new\r\n  var a = new A();\r\n"
+    );
+    let patched = written(
+        source,
+        ignore_file_fix("unnecessary_new", source, &lines).expect("file"),
+    );
+    assert_eq!(
+        patched,
+        "// ignore_for_file: unnecessary_new\r\n\r\nclass A {}\r\n  var a = new A();\r\n"
+    );
+    let source = "// header\r\n\r\nclass A {}";
+    let patched = written(
+        source,
+        ignore_file_fix("unnecessary_new", source, &LineIndex::new(source)).expect("file"),
+    );
+    assert!(!bare_lf(&patched), "{patched:?}");
+    // A LF line of a mixed file keeps LF.
+    let source = "class A {}\r\nvar a = new A();\n";
+    let patched = written(
+        source,
+        ignore_line_fix("unnecessary_new", 20..23, source, &LineIndex::new(source)).expect("line"),
+    );
+    assert_eq!(
+        patched,
+        "class A {}\r\n// ignore: unnecessary_new\nvar a = new A();\n"
+    );
+    for options in [
+        "linter:\r\n  rules:\r\n    - unnecessary_new\r\n",
+        "analyzer:\r\n  language:\r\n    strict-casts: true\r\n",
+        "analyzer:\r\n  errors:\r\n    unnecessary_new: warning\r\n    todo: ignore\r\n",
+        "- a\r\n",
+    ] {
+        let (offset, length, replacement) =
+            ignore_options_edit("unnecessary_new", options).expect("edit");
+        let edit = anchored_edit(
+            options,
+            &LineIndex::new(options),
+            offset,
+            length,
+            &replacement,
+        );
+        let patched = written(
+            options,
+            RuleFix {
+                rule: "unnecessary_new",
+                message: String::new(),
+                source: BUILTIN_IGNORE_SOURCE,
+                edit,
+                target: None,
+                role: FixRole::Suppress,
+                diag: None,
+                group: 0,
+            },
+        );
+        assert!(!bare_lf(&patched), "{options:?} -> {patched:?}");
+        assert!(
+            patched.contains("unnecessary_new: ignore\r\n"),
+            "{patched:?}"
+        );
+    }
+}

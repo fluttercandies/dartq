@@ -5,10 +5,10 @@ use super::{
     convert_to_map_literal, convert_to_set_literal, convert_to_spread, convert_to_switch_statement,
     depth0_find, doc_comment_to_line, field_formal_to_normal, for_each_to_for_index,
     getter_to_final_field, hit_tokens, if_case_statement, if_case_statement_chain, kind_of,
-    line_of, matching_open, mirror_op, package_to_relative_import, paren_removable, parse_unit,
-    ride_line_comments, slice16, span_over, token_at, token_end_byte, token_starting_at,
-    unit_features, utf16_count, utf16_end, utf16_len_of, utf16_offset_to_byte, utf16_span_between,
-    word_at,
+    line_of, match_line_end, matching_open, mirror_op, package_to_relative_import, paren_removable,
+    parse_unit, ride_line_comments, slice16, span_over, token_at, token_end_byte,
+    token_starting_at, unit_features, utf16_count, utf16_end, utf16_len_of, utf16_offset_to_byte,
+    utf16_span_between, word_at,
 };
 
 /// The evidence one built-in assist producer reads: the file text, the
@@ -469,7 +469,10 @@ pub(crate) fn builtin_assists_with(
             let anchored = edits
                 .into_iter()
                 .map(|(edit_offset, edit_length, replacement)| {
-                    anchored_edit(text, &parsed.lines, edit_offset, edit_length, &replacement)
+                    let mut edit =
+                        anchored_edit(text, &parsed.lines, edit_offset, edit_length, &replacement);
+                    match_line_end(&mut edit, text);
+                    edit
                 })
                 .collect::<Vec<Edit>>();
             (!anchored.is_empty()).then(|| {

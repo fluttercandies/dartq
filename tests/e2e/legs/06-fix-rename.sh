@@ -23,6 +23,18 @@ oracle_rows() {
   grep -c '|' "$EVIDENCE/$2.out"
 }
 
+# line_break_faults FILE... — the bare LFs and lone CRs the files hold.
+line_break_faults() {
+  python3 - "$@" <<'PY'
+import sys
+faults = 0
+for path in sys.argv[1:]:
+    data = open(path, 'rb').read().replace(b'\r\n', b'')
+    faults += data.count(b'\n') + data.count(b'\r')
+print(faults)
+PY
+}
+
 legs_06_run() {
   local base="$E2E_WORK/write"
   mkdir -p "$base"
@@ -230,6 +242,48 @@ analyzer:
   else
     skip "no Dart SDK at $DARTQ_DART_SDK (the oracle recheck)"
   fi
+
+  # --- fix: a CRLF file keeps CRLF ------------------------------------------
+  # Every line a fix inserts takes the file's line break at its spot:
+  # the ignore comments, the file comment, the options section, and the
+  # code changes leave no bare LF (nor a lone CR) in a CRLF file, and
+  # `dart analyze` reports nothing after each.
+  leg_begin fix-crlf "fix writes a CRLF file's new lines as CRLF"
+  make_pkg "$base/crlf" "crlf"
+  local cr=$'\r'
+  local crlf_options="linter:$cr
+  rules:$cr
+    - unnecessary_new$cr
+" crlf_src="import 'helper.dart';$cr
+$cr
+class A {}$cr
+var a = new A();$cr
+"
+  wf "$base/crlf/lib/helper.dart" "int helper() => 1;$cr
+"
+  local crlf_role
+  for crlf_role in ignore_line ignore_file suppress primary; do
+    wf "$base/crlf/analysis_options.yaml" "$crlf_options"
+    wf "$base/crlf/lib/main.dart" "$crlf_src"
+    if [ "$crlf_role" = primary ]; then
+      run_dartq_in "fix-crlf-$crlf_role" "$base/crlf" fix lib
+    else
+      run_dartq_in "fix-crlf-$crlf_role" "$base/crlf" fix --role "$crlf_role" lib
+    fi
+    assert_eq "$DQ_RC" 0 "the $crlf_role apply exits clean"
+    assert_contains "$(cat "$(out_file "fix-crlf-$crlf_role")")" " stale:0}" \
+      "the $crlf_role apply writes every row"
+    assert_eq "$(line_break_faults "$base/crlf/lib/main.dart" "$base/crlf/analysis_options.yaml")" 0 \
+      "the $crlf_role apply leaves no bare LF or lone CR"
+    if [ "$crlf_role" = primary ]; then
+      assert_not_contains "$(cat "$base/crlf/lib/main.dart")" "new A" \
+        "the primary apply removed the keyword"
+    fi
+    if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+      assert_eq "$(oracle_rows "$base/crlf" "fix-crlf-oracle-$crlf_role")" 0 \
+        "dart analyze reports nothing after the $crlf_role apply"
+    fi
+  done
 
   # --- fix: changed-under-us is refused, not clobbered -------------------
   # The snapshot contract: every row of a file's set is computed from one

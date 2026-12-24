@@ -6,8 +6,8 @@ use super::{
     PlannerFuse, PluginFix, PluginHostError, PluginHosts, PrioritizedChange, RULES, RuleFix,
     SourceRange, anchored_edit, builtin_assists, builtin_assists_with, capacity_error, discover,
     from_imports, from_switch_cases, ignore_file_fix, ignore_line_fix, ignore_options_edit,
-    parse_unit, read_source, rejection_notice, run, semantic_fix_diagnostics, starts_with_bom,
-    stat_capacity_error, unit_features, utf16_len_of,
+    match_line_ends, parse_unit, read_source, rejection_notice, run, semantic_fix_diagnostics,
+    starts_with_bom, stat_capacity_error, unit_features, utf16_len_of,
 };
 use dartq_source::content_hash;
 
@@ -286,6 +286,7 @@ pub fn collect_set_with_evidence(
         if fuse.tripped() {
             break 'files;
         }
+        match_line_ends(&mut applied, &text);
         if !applied.is_empty() || !plugin.is_empty() {
             out.push(FileFixSet {
                 path: path.display().to_string(),
@@ -338,6 +339,8 @@ pub fn collect_set_with_evidence(
                 Some(row)
             })
             .collect();
+        let mut fixes = fixes;
+        match_line_ends(&mut fixes, &options_text);
         if !fixes.is_empty() {
             out.push(FileFixSet {
                 path: file.display().to_string(),

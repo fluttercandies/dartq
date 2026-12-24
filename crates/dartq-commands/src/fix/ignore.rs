@@ -1,7 +1,53 @@
 use super::{
-    BUILTIN_IGNORE_SOURCE, FixRole, LineIndex, RuleFix, SourceRange, Yaml, anchored_edit,
-    utf16_count,
+    BUILTIN_IGNORE_SOURCE, Edit, FixRole, LineIndex, RuleFix, SourceRange, Yaml, anchored_edit,
+    utf16_count, utf16_offset_to_byte,
 };
+
+/// The line break a new line written at byte `at` of `text` takes: the
+/// one ending the line `at` is in, else (the last line) `\r\n` when any
+/// line of the file ends so.
+pub(crate) fn eol_at(text: &str, at: usize) -> &'static str {
+    let crlf = match text[at..].find('\n') {
+        Some(end) => text[..at + end].ends_with('\r'),
+        None => text.contains("\r\n"),
+    };
+    if crlf { "\r\n" } else { "\n" }
+}
+
+/// Writes every line break the rows of `text`'s own set insert as the
+/// file's at the row's spot ([`match_line_end`]); the rows addressing
+/// another file are left alone.
+pub(crate) fn match_line_ends(rows: &mut [RuleFix], text: &str) {
+    for row in rows.iter_mut().filter(|row| row.target.is_none()) {
+        match_line_end(&mut row.edit, text);
+    }
+}
+
+/// Writes every line break `edit` inserts into `text` as the file's at
+/// the edit's spot ([`eol_at`]): the producers spell new lines `\n`,
+/// which a CRLF file would carry mixed. Breaks already `\r\n` (a slice
+/// of the file the edit keeps) are left alone.
+pub(crate) fn match_line_end(edit: &mut Edit, text: &str) {
+    if edit.replacement.contains('\n')
+        && eol_at(text, utf16_offset_to_byte(text, edit.offset)) == "\r\n"
+    {
+        edit.replacement = crlf(&edit.replacement);
+    }
+}
+
+/// `text` with every bare `\n` written `\r\n`.
+fn crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut previous = '\0';
+    for c in text.chars() {
+        if c == '\n' && previous != '\r' {
+            out.push('\r');
+        }
+        out.push(c);
+        previous = c;
+    }
+    out
+}
 
 /// One file's rows of a suppression role, with the rows that write at one
 /// spot folded into one: the ignore trio's producers mint one row per
@@ -343,6 +389,12 @@ pub fn ignore_options_edit(code: &str, text: &str) -> Option<(u32, u32, String)>
                             .map(|(at, _)| at);
                     if let Some(at) = existing {
                         let line_end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+                        // A CRLF line keeps its `\r`.
+                        let line_end = if text[..line_end].ends_with('\r') {
+                            line_end - 1
+                        } else {
+                            line_end
+                        };
                         let colon = text[at..line_end].find(':')?;
                         return Some((
                             u32::try_from(utf16_count(&text[..=(at + colon)])).ok()?,
