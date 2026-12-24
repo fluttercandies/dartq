@@ -1373,9 +1373,9 @@ pub(crate) struct FactsKey {
 #[derive(Debug)]
 pub(crate) enum PendingChange {
     /// Content override as a [`SourceText`] lease: canonical text with its
-    /// [`ContentId`] baked in (the pipeline downstream is `&str`; invalid
-    /// sequences became U+FFFD at canonicalization, documented at
-    /// `Engine::set_content`). The lease is shared by refcount between the
+    /// [`ContentId`] baked in (the pipeline downstream is `&str`; bytes that
+    /// are not UTF-8 became the empty text at canonicalization, documented
+    /// at `Engine::set_content`). The lease is shared by refcount between the
     /// overlay, the apply batch, and the content store — no text copy on
     /// any seam.
     Set(SourceText),

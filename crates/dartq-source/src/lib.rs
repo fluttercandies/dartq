@@ -47,7 +47,10 @@ pub use store::{
     PooledSourceStore, SourceStore,
 };
 pub use string_table::{StringId, StringTable};
-pub use text::{MAX_SOURCE_BYTES, MMAP_MIN_BYTES, OpenError, SourceText, open_mapped, open_source};
+pub use text::{
+    MAX_SOURCE_BYTES, MMAP_MIN_BYTES, OpenError, SourceText, is_undecodable, open_mapped,
+    open_source,
+};
 
 /// Saturating `usize` → `u32` conversion for pool-slot and length caps
 /// (the stability audit's pool-cap class). Pool-backed ids across the

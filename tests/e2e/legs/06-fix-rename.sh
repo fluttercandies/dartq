@@ -285,6 +285,38 @@ var a = new A();$cr
     fi
   done
 
+  # --- a file that is not UTF-8 ------------------------------------------
+  # `dart analyze` cannot read a UTF-16 file (nor any that is not UTF-8):
+  # it reports nothing in it, and a URI naming it does not exist. The
+  # engine face answers the same set, and fix offers no row for it.
+  leg_begin fix-utf16 "a UTF-16 file is no source, as dart analyze reads it"
+  make_pkg "$base/u16" "u16"
+  python3 - "$base/u16/lib" <<'PY'
+import sys
+lib = sys.argv[1]
+open(lib + '/le.dart', 'wb').write(b'\xff\xfe' + "import 'dart:io';\nint x = 1;\n".encode('utf-16-le'))
+open(lib + '/be.dart', 'wb').write(b'\xfe\xff' + "int y = 2;\n".encode('utf-16-be'))
+open(lib + '/bad.dart', 'wb').write(b'int w = ;\n// \xff\n')
+open(lib + '/main.dart', 'w').write("import 'le.dart';\nexport 'bad.dart';\nint z = x;\n")
+PY
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    run_dartq_in fix-utf16-engine "$base/u16" analyze --engine --format=json --sdk-path "$DARTQ_DART_SDK" .
+    ( cd "$base/u16" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json . ) \
+      >"$EVIDENCE/fix-utf16-oracle.out" 2>&1
+    local u16_norm='import json,sys
+d=json.load(open(sys.argv[1]))
+print(sorted((x["code"],x["location"]["file"].rsplit("/",1)[-1],x["location"]["range"]["start"]["line"],x["location"]["range"]["start"]["column"]) for x in d["diagnostics"]))'
+    assert_eq "$(python3 -c "$u16_norm" "$(out_file fix-utf16-engine)")" \
+      "$(python3 -c "$u16_norm" "$EVIDENCE/fix-utf16-oracle.out")" \
+      "the engine face answers dart analyze's set"
+  else
+    skip "no Dart SDK at $DARTQ_DART_SDK (the oracle comparison)"
+  fi
+  run_dartq_in fix-utf16-dry "$base/u16" fix --dry-run lib
+  assert_not_contains "$(cat "$(out_file fix-utf16-dry)")" "file:lib/le.dart" "no row for the UTF-16 LE file"
+  assert_not_contains "$(cat "$(out_file fix-utf16-dry)")" "file:lib/be.dart" "no row for the UTF-16 BE file"
+  assert_not_contains "$(cat "$(out_file fix-utf16-dry)")" "file:lib/bad.dart" "no row for the file with a stray byte"
+
   # --- fix: changed-under-us is refused, not clobbered -------------------
   # The snapshot contract: every row of a file's set is computed from one
   # text (the engine pass's), and the apply writes only while the file

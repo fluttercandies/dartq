@@ -2,8 +2,11 @@
 //! `&str` with no per-access cost.
 //!
 //! A [`SourceText`] is the engine's unit of source: the canonical form is
-//! one leading UTF-8 BOM stripped, invalid UTF-8 lossily decoded (the
-//! oracle read-layer posture — see `SourceStore::load_file`). The bytes are
+//! one leading UTF-8 BOM stripped; a file that is not UTF-8 (a UTF-16 one
+//! among them) reads as empty and is recorded as undecodable
+//! ([`is_undecodable`]) — the analyzer's read layer fails on it, so
+//! `dart analyze` reports nothing in it and a URI naming it does not
+//! exist. The bytes are
 //! held either owned (`Arc<str>`) or as a read-only file mapping
 //! (`Arc<MappedRange>`); both variants are cheap-clone leases, so the
 //! pending overlay, the apply batch, and the content store share one
@@ -33,8 +36,9 @@ use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
 
@@ -76,6 +80,10 @@ pub enum OpenError {
         /// The file's byte size.
         len: u64,
     },
+    /// The file is not UTF-8 (a UTF-16 one among them): the analyzer
+    /// cannot read it, so it is no source ([`open_source`] only).
+    #[error("source is not UTF-8")]
+    Undecodable,
 }
 
 /// Canonical source text with its content id baked in. `Clone` is a
@@ -116,23 +124,25 @@ impl SourceText {
     }
 
     /// Canonicalizes raw file bytes into engine text: exactly one leading
-    /// UTF-8 BOM stripped, invalid sequences lossily decoded to U+FFFD.
-    /// The common case — valid UTF-8, no BOM — borrows `bytes` directly
-    /// into the owned slot with a single copy (the bytes arrive borrowed,
-    /// so something must own the text).
+    /// UTF-8 BOM stripped; bytes that are not UTF-8 read as the empty
+    /// text, the analyzer's content for a file it cannot read. The common
+    /// case — valid UTF-8, no BOM — borrows `bytes` directly into the
+    /// owned slot with a single copy (the bytes arrive borrowed, so
+    /// something must own the text).
     #[must_use]
     pub fn canonical(bytes: &[u8]) -> Self {
+        Self::decode(bytes).unwrap_or_else(|| Self::owned(String::new()))
+    }
+
+    /// [`SourceText::canonical`]'s text, `None` for bytes that are not
+    /// UTF-8.
+    fn decode(bytes: &[u8]) -> Option<Self> {
         let stripped = strip_one_bom(bytes);
-        match simdutf8::basic::from_utf8(stripped) {
-            Ok(text) => Self {
-                id: content_hash(stripped),
-                inner: TextInner::Owned(Arc::from(text)),
-            },
-            // The oracle-parity fallback: the lossy decode of the stripped
-            // bytes is the text (rare — an undecodable file contributes
-            // zero diagnostics under the analyzer's read layer).
-            Err(_) => Self::owned(String::from_utf8_lossy(stripped).into_owned()),
-        }
+        let text = simdutf8::basic::from_utf8(stripped).ok()?;
+        Some(Self {
+            id: content_hash(stripped),
+            inner: TextInner::Owned(Arc::from(text)),
+        })
     }
 
     /// The content id — computed once at construction.
@@ -205,6 +215,12 @@ impl MappedRange {
     /// this stat between the check and the mapping lands on the engine's
     /// apply-time gate — the intake funnel's backstop.
     pub(crate) fn open(path: &Path) -> Result<SourceText, OpenError> {
+        Ok(Self::open_decoded(path)?.unwrap_or_else(|| SourceText::owned(String::new())))
+    }
+
+    /// [`MappedRange::open`]'s text, `None` for a file that is not UTF-8
+    /// (recorded, [`is_undecodable`]).
+    fn open_decoded(path: &Path) -> Result<Option<SourceText>, OpenError> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         if len > MAX_SOURCE_BYTES as u64 {
@@ -212,25 +228,26 @@ impl MappedRange {
         }
         if len == 0 {
             // mmap rejects zero-length mappings; empty text needs none.
-            return Ok(SourceText::owned(String::new()));
+            record_decoding(path, true);
+            return Ok(Some(SourceText::owned(String::new())));
         }
         // Safety: a read-only mapping of a file we hold open; the mapping
         // lifetime contract on `SourceText` rules out in-place truncation
         // while any lease is alive.
         let map = unsafe { Mmap::map(&file)? };
         let stripped = strip_one_bom(&map);
-        match simdutf8::basic::from_utf8(stripped) {
-            Ok(text) => {
-                let start = stripped.as_ptr() as usize - map.as_ptr() as usize;
-                let range = start..start + text.len();
-                let id = content_hash(text.as_bytes());
-                Ok(SourceText {
-                    id,
-                    inner: TextInner::Mapped(Arc::new(MappedRange { map, range })),
-                })
-            }
-            Err(_) => Ok(SourceText::canonical(stripped)),
-        }
+        let decoded = simdutf8::basic::from_utf8(stripped);
+        record_decoding(path, decoded.is_ok());
+        let Ok(text) = decoded else {
+            return Ok(None);
+        };
+        let start = text.as_ptr() as usize - map.as_ptr() as usize;
+        let range = start..start + text.len();
+        let id = content_hash(text.as_bytes());
+        Ok(Some(SourceText {
+            id,
+            inner: TextInner::Mapped(Arc::new(MappedRange { map, range })),
+        }))
     }
 
     pub(crate) fn as_str(&self) -> &str {
@@ -289,7 +306,7 @@ pub fn open_source(path: &Path) -> Result<SourceText, OpenError> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
     if len >= MMAP_MIN_BYTES {
-        return MappedRange::open(path);
+        return MappedRange::open_decoded(path)?.ok_or(OpenError::Undecodable);
     }
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
@@ -298,7 +315,46 @@ pub fn open_source(path: &Path) -> Result<SourceText, OpenError> {
             len: bytes.len() as u64,
         });
     }
-    Ok(SourceText::canonical(&bytes))
+    let text = SourceText::decode(&bytes);
+    record_decoding(path, text.is_some());
+    text.ok_or(OpenError::Undecodable)
+}
+
+/// Whether any file is recorded undecodable: a run with none (the usual
+/// one) answers [`is_undecodable`] without the lock.
+static ANY_UNDECODABLE: AtomicBool = AtomicBool::new(false);
+/// The files the last load found not UTF-8, by [`crate::normalize_path`].
+static UNDECODABLE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Records whether the load of `path` decoded.
+fn record_decoding(path: &Path, decoded: bool) {
+    if decoded && !ANY_UNDECODABLE.load(Ordering::Acquire) {
+        return;
+    }
+    let path = crate::normalize_path(path);
+    let Ok(mut undecodable) = UNDECODABLE.lock() else {
+        return;
+    };
+    match undecodable.iter().position(|known| *known == path) {
+        Some(at) if decoded => {
+            undecodable.swap_remove(at);
+        }
+        None if !decoded => undecodable.push(path),
+        _ => {}
+    }
+    ANY_UNDECODABLE.store(!undecodable.is_empty(), Ordering::Release);
+}
+
+/// Whether the last load of the file at the normalized `path`
+/// ([`crate::normalize_path`]) in this process found bytes that are not
+/// UTF-8: the analyzer cannot read such a file, so a URI naming it does
+/// not exist.
+#[must_use]
+pub fn is_undecodable(path: &Path) -> bool {
+    ANY_UNDECODABLE.load(Ordering::Acquire)
+        && UNDECODABLE
+            .lock()
+            .is_ok_and(|undecodable| undecodable.iter().any(|known| known == path))
 }
 
 #[cfg(test)]
@@ -323,12 +379,38 @@ mod tests {
     }
 
     #[test]
-    fn canonical_lossy_decodes_invalid_utf8() {
-        // FF FE in code position: U+FFFD replacement, matching the
-        // analyzer's lossy text face.
+    fn canonical_reads_invalid_utf8_as_empty() {
+        // The analyzer cannot read such a file: its content is empty.
         let text = SourceText::canonical(b"a\xffb");
-        assert_eq!(text.as_str(), "a\u{FFFD}b");
+        assert_eq!(text.as_str(), "");
         assert!(!text.is_mapped());
+    }
+
+    /// A UTF-16 file (or any not UTF-8) is no source, small or mapped,
+    /// and is recorded undecodable until a load decodes it again; the
+    /// store's own load reads it empty.
+    #[test]
+    fn a_file_that_is_not_utf8_is_recorded() {
+        let dir = std::env::temp_dir().join(format!("dq_text_utf16_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let small = dir.join("small.dart");
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("int x = 1;\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&small, &utf16).expect("write");
+        let large = dir.join("large.dart");
+        let mut big = utf16.clone();
+        big.resize(usize::try_from(MMAP_MIN_BYTES).expect("size") + 2, 0);
+        std::fs::write(&large, &big).expect("write");
+        for path in [&small, &large] {
+            assert!(matches!(open_source(path), Err(OpenError::Undecodable)));
+            assert!(is_undecodable(&crate::normalize_path(path)));
+            assert_eq!(MappedRange::open(path).expect("open").as_str(), "");
+        }
+        std::fs::write(&small, "int x = 1;\n").expect("write");
+        assert_eq!(open_source(&small).expect("open").as_str(), "int x = 1;\n");
+        assert!(!is_undecodable(&crate::normalize_path(&small)));
+        assert!(is_undecodable(&crate::normalize_path(&large)));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -416,17 +498,20 @@ mod tests {
     }
 
     /// `open_source` yields the canonical text and id of `open_mapped` on
-    /// both sides of the mapping threshold, BOM and invalid UTF-8 included;
-    /// only the resident form differs.
+    /// both sides of the mapping threshold, BOM included; only the resident
+    /// form differs. A file that is not UTF-8 maps empty and is no source.
     #[test]
     fn open_source_matches_open_mapped() {
         let dir = std::env::temp_dir().join(format!("dartq-source-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dir");
         let large = "x".repeat(usize::try_from(MMAP_MIN_BYTES).expect("fits") + 7);
-        let cases: [(&str, Vec<u8>); 4] = [
+        let invalid = dir.join("invalid.dart");
+        std::fs::write(&invalid, b"a\xffb").expect("write");
+        assert_eq!(open_mapped(&invalid).expect("mapped").as_str(), "");
+        assert!(matches!(open_source(&invalid), Err(OpenError::Undecodable)));
+        let cases: [(&str, Vec<u8>); 3] = [
             ("small", b"var x = 1;\n".to_vec()),
             ("bom", "\u{FEFF}var y;".as_bytes().to_vec()),
-            ("lossy", b"a\xffb".to_vec()),
             ("large", large.into_bytes()),
         ];
         for (name, bytes) in cases {

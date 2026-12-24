@@ -177,6 +177,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   always LF; re-spelling an existing `analyzer: errors:` entry in a CRLF
   options file keeps the line's CR, which it dropped. `dartq rename`
   inserts no line.
+- A Dart file that is not UTF-8 (a UTF-16 one with its byte order mark,
+  or one stray byte) is no source to the engine faces, as to
+  `dart analyze`, which cannot read it: `analyze --engine` reports nothing
+  in it and `uri_does_not_exist` for an import, export or part naming it,
+  and `dartq fix` offers no row for it. The engine read such a file with
+  each bad byte replaced, reported a row for nearly every character, and
+  `dartq fix` offered rows that all came back stale on apply. UTF-8
+  content an overlay sets for such a path is analyzed as given.
 - A daemon-less answer from the library cache writes the answered-turn
   record, as an answer from the analysis server does: a tree the library
   cache already covered (one analyzed by an earlier dartq binary, or a

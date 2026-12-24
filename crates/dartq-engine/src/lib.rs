@@ -630,24 +630,19 @@ impl Engine {
     /// `remove_file` before apply nets to a no-op for that path.
     ///
     /// The bytes decode as UTF-8 eagerly (the whole pipeline downstream is
-    /// `&str`); invalid sequences become U+FFFD. Oracle parity: the analyzer
-    /// read layer (`FileContentCache._read`,
+    /// `&str`); bytes that are not UTF-8 set the empty text. Oracle parity:
+    /// the analyzer read layer (`FileContentCache._read`,
     /// `pkg/analyzer/lib/src/dart/analysis/file_content_cache.dart`) decodes
     /// strictly and on any decode failure marks the file nonexistent
     /// (`exists = false`, empty content) — an undecodable file contributes
-    /// zero diagnostics. The `encoding` diagnostic ("Unable to decode bytes
-    /// as UTF-8.", pkg/_`fe_analyzer_shared/lib/src/messages/diagnostic.g.dart`,
-    /// scanner-path translation at pkg/analyzer/lib/src/dart/scanner/
-    /// `translate_error_token.dart`) belongs to the compiler's byte-scanner
-    /// path and is never reached by `dart analyze`; probed on 3.13.1: FF FE
-    /// in a comment, inside a string literal, and in a code position all
-    /// yield zero rows. dartq keeps analyzing the lossy text: the scanner
-    /// culls U+FFFD silently (`replacement_char_is_skipped_silently` in
-    /// dartq-scanner), which matches that output for bytes inside comments
-    /// or string literals. Bytes landing in code positions are a known
-    /// divergence: the cull can leave a broken token stream (e.g.
-    /// `var <FFFD> = 1;` scans as `var = 1;`) that may surface parser
-    /// diagnostics where the oracle emits none.
+    /// zero diagnostics, and a URI naming it does not exist. Probed on
+    /// 3.11.6, 3.12.2 and 3.13.7: a UTF-16 file (either byte order) and a
+    /// stray FF byte in a comment both yield zero rows, and an import,
+    /// export or part of either reports `uri_does_not_exist`. The workspace
+    /// walk loads no such file ([`dartq_source::OpenError::Undecodable`]),
+    /// and the URI resolver counts it absent on disk
+    /// ([`dartq_source::is_undecodable`]); content set here is resident
+    /// all the same (an overlay the disk does not hold).
     ///
     /// Exactly one leading UTF-8 BOM is dropped before decode (oracle
     /// read-layer parity: the analyzer read path strips it before scanning,
@@ -658,8 +653,8 @@ impl Engine {
     }
 
     /// Enqueues pre-canonicalized text (the overlay face): `text` is already
-    /// the engine's canonical form — one leading BOM stripped, invalid UTF-8
-    /// lossily decoded — and is stored as-is, with no second decode (a
+    /// the engine's canonical form — one leading BOM stripped, bytes that
+    /// are not UTF-8 the empty text — and is stored as-is, with no second decode (a
     /// leading BOM in already-canonical text stays content). The lease's
     /// content id is the identity residency derives on apply.
     pub(crate) fn set_source(&mut self, path: &Path, text: SourceText) -> FileId {
@@ -1543,19 +1538,20 @@ impl Engine {
         // `put_text`). Per file the intern/enqueue path and the stats are
         // identical to the per-root form.
         for chunk in accepted.chunks(DISCOVERY_LOAD_CHUNK) {
-            let reads: Vec<Result<(SourceText, u64, PathBuf), OpenError>> = chunk
+            let reads: Vec<(PathBuf, Result<(SourceText, u64), OpenError>)> = chunk
                 .par_chunks(32)
                 .flat_map_iter(|slice| {
                     let refs: Vec<&Path> = slice.iter().map(PathBuf::as_path).collect();
                     let normalized = dartq_source::normalize_paths(&refs);
                     slice.iter().zip(normalized).map(|(path, normalized)| {
-                        dartq_source::open_source(path).map(|text| {
+                        let read = dartq_source::open_source(path).map(|text| {
                             let loc = u64::from(
                                 u32::try_from(memchr::memchr_iter(b'\n', text.as_bytes()).count())
                                     .unwrap_or(u32::MAX),
                             );
-                            (text, loc, normalized)
-                        })
+                            (text, loc)
+                        });
+                        (normalized, read)
                     })
                 })
                 .collect();
@@ -1569,9 +1565,9 @@ impl Engine {
             // recorded for the notice face and skipped, and the walk
             // continues (an over-capacity file must cost a notice, not the
             // run).
-            for (path, read) in chunk.iter().zip(reads) {
+            for (path, (normalized, read)) in chunk.iter().zip(reads) {
                 match read {
-                    Ok((text, loc, normalized)) => {
+                    Ok((text, loc)) => {
                         stats.loc_total += loc;
                         stats.file_count += 1;
                         self.set_source_normalized(path, normalized.clone(), text);
@@ -1581,6 +1577,12 @@ impl Engine {
                         self.source_stamps.insert(normalized, stamp(path));
                     }
                     Err(OpenError::TooLarge { .. }) => stats.oversized.push(path.clone()),
+                    // A file that is not UTF-8 is no source, as the
+                    // analyzer cannot read it; stamped, so a refresh reads
+                    // it again only once it changes.
+                    Err(OpenError::Undecodable) => {
+                        self.source_stamps.insert(normalized, stamp(path));
+                    }
                     Err(OpenError::Io(error)) => return Err(error),
                 }
             }
@@ -1661,6 +1663,12 @@ impl Engine {
                         stats.reloaded += 1;
                         if !known {
                             live += 1;
+                        }
+                    }
+                    // No longer UTF-8: the source leaves, the stamp stays.
+                    Err(dartq_source::OpenError::Undecodable) => {
+                        if known && self.remove_file(&normalized).is_ok() {
+                            stats.removed += 1;
                         }
                     }
                     // Too-large or unreadable now: drop the stamp so the

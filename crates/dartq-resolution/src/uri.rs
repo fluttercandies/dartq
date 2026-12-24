@@ -828,9 +828,10 @@ impl<'a> UriResolver<'a> {
         }
     }
 
-    /// Whether the analyzed world holds `path`: on disk, or resident in the
-    /// engine (an id the owner of [`Self::resident`] declared content for —
-    /// a declared overlay the disk has never seen). Memoized per normalized
+    /// Whether the analyzed world holds `path`: on disk and UTF-8 (the
+    /// analyzer reads no other file, [`dartq_source::is_undecodable`]), or
+    /// resident in the engine (an id the owner of [`Self::resident`]
+    /// declared content for — a declared overlay the disk has never seen). Memoized per normalized
     /// path for this resolver's lifetime: the analyzed world does not mutate
     /// while one resolver runs, so a stat answered once is not paid again —
     /// a cold 10⁵-file analysis otherwise pays one stat syscall per resolved
@@ -841,7 +842,9 @@ impl<'a> UriResolver<'a> {
         if let Some(&known) = self.existence.get(path) {
             return known;
         }
-        let found = path.exists()
+        // A file on disk that is not UTF-8 the analyzer cannot read: it
+        // does not exist for a URI, unless content was declared for it.
+        let found = (path.exists() && !dartq_source::is_undecodable(path))
             || self
                 .files
                 .try_file_id(path)

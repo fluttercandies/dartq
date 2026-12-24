@@ -1338,18 +1338,19 @@ mod tests {
         let file = TempFile::write("corrupt", b"var s = 'e';\n");
 
         // Truncate mid-UTF-8-sequence (the 0xC3 tail of a two-byte
-        // character): the mapped validation falls back to the owned lossy
-        // form — no mapping aliases the corrupt bytes, and nothing panics.
+        // character): the mapped validation falls back to the owned empty
+        // text, the analyzer's for a file it cannot read — no mapping
+        // aliases the corrupt bytes, and nothing panics.
         fs::write(file.path(), b"var s = '\xC3").expect("corrupt file");
         let corrupt = store.load_file(file.path()).expect("load corrupt");
-        assert_eq!(corrupt.as_str(), "var s = '\u{FFFD}");
+        assert_eq!(corrupt.as_str(), "");
         assert!(!corrupt.is_mapped(), "invalid UTF-8 takes the owned form");
 
         // The healthy bytes are gone from disk, so their id is a miss —
         // never a wrong answer served from a stale slot.
         assert_eq!(store.get(healthy_id), None, "corruption is a miss");
         assert_eq!(store.len(), 1);
-        assert_eq!(store.len_bytes(), 12);
+        assert_eq!(store.len_bytes(), 0);
 
         // Repairing the file re-derives the canonical text under the
         // canonical address; both spellings keep their own CAS slots.
@@ -1358,6 +1359,6 @@ mod tests {
         assert_eq!(repaired.content_id(), healthy_id);
         assert_eq!(store.get(healthy_id), Some(&b"var s = 'e';\n"[..]));
         assert_eq!(store.len(), 2);
-        assert_eq!(store.len_bytes(), 25);
+        assert_eq!(store.len_bytes(), 13);
     }
 }

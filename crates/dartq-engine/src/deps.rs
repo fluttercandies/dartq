@@ -1337,8 +1337,9 @@ fn directive_uris(files: &FileTable, strings: &StringTable, file: FileId) -> Vec
     let Some(bytes) = files.path(file).and_then(|path| std::fs::read(path).ok()) else {
         return Vec::new();
     };
-    let source = String::from_utf8_lossy(&bytes);
-    let text: &str = source.strip_prefix('\u{feff}').unwrap_or(&*source);
+    // A file that is not UTF-8 reads as empty, as the analyzer reads it.
+    let source = std::str::from_utf8(&bytes).unwrap_or_default();
+    let text: &str = source.strip_prefix('\u{feff}').unwrap_or(source);
     // Directive extraction reads keyword/string/punctuation tokens only;
     // neither lexical gate changes them.
     let config = ScanConfig {

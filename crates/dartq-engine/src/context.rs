@@ -809,18 +809,16 @@ mod tests {
 
     /// A non-UTF-8 overlay write yields ONE identity across all three
     /// faces — shared store, standing overlay, engine residency — because
-    /// the overlay boundary canonicalizes to the same lossy text residency
-    /// stores. Before the fix the overlay hashed raw bytes while residency
-    /// hashed lossy text, splitting the identity.
+    /// the overlay boundary canonicalizes to the same text residency
+    /// stores: the empty text, the analyzer's for content it cannot read.
     #[test]
     fn overlay_matches_residency_cid_on_invalid_utf8() {
         let (mut runtime, id, root) = overlay_runtime("overlay-cid");
         let path = root.join("lib/main.dart");
         let overlay_cid = overlay_set(&mut runtime, id, &path, b"void f() {} // \xff\xfe broken\n");
 
-        let canonical = "void f() {} // \u{FFFD}\u{FFFD} broken\n";
-        let expected = content_hash(canonical.as_bytes());
-        assert_eq!(overlay_cid, expected, "the overlay hashes the lossy text");
+        let expected = content_hash(b"");
+        assert_eq!(overlay_cid, expected, "the overlay hashes the empty text");
         assert_eq!(
             residency_cid(&runtime, id, &path),
             expected,
@@ -828,8 +826,8 @@ mod tests {
         );
         assert_eq!(
             runtime.shared.get(expected),
-            Some(canonical.as_bytes()),
-            "the shared store holds the lossy text under that id"
+            Some(&b""[..]),
+            "the shared store holds the empty text under that id"
         );
     }
 
