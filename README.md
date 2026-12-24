@@ -441,7 +441,7 @@ directory per face:
 | `snapshots/` | L2 facts snapshots — one generation directory per save, evicted whole |
 | `store/` | L3 content store — source blobs sharded by content digest, LRU under a byte cap |
 | `cas/` | the `flutter` shim's build cache — flutter tool outputs, content-addressed |
-| `shims/` | which `dart` a mise or asdf shim runs in a folder, kept until what the manager reads changes |
+| `shims/` | which `dart` a version manager's shim runs in a folder, kept until what the manager reads changes |
 | `sessions/` | resident-session registry — runtime state, reported but never collected |
 
 `dartq cache stats` prints one JSON line per face plus a total (read-only).

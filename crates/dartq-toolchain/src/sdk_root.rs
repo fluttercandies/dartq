@@ -11,6 +11,11 @@
 //! it runs depends on the directory it runs in, so the manager is asked —
 //! `mise which dart`, `asdf which dart` — the question that names the
 //! executable without running it, installing anything, or writing a file.
+//! Any other manager's shim in a `shims` folder (proto's, scoop's, a
+//! pyenv-style script) is run once with a one-line script that prints
+//! the VM's own executable: written in a folder of dartq's cache only the
+//! user may open, run with an empty package config so no `pubspec.yaml`,
+//! package or build hook of the directory is read, and removed.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +24,19 @@ use std::time::{Duration, Instant};
 /// How long the version manager may take to name the executable (mise
 /// and asdf take about 10 ms).
 const ASK_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long another manager's shim may take to run the probe script: a
+/// VM start takes about half a second, a shim may first install the
+/// version it pins.
+const RUN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How the executable behind a shim is learned.
+#[derive(Debug, PartialEq, Eq)]
+enum Shim {
+    /// The version manager's `which` (mise, asdf).
+    Which(PathBuf),
+    /// Run through the shim, the VM names itself (any other manager).
+    Run,
+}
 
 /// The SDK root behind `dart`: the first layout root `qualifies` accepts
 /// — the real binary's, else, for a version manager's shim, the one
@@ -33,7 +51,12 @@ fn behind(dart: &Path, qualifies: impl Fn(&Path) -> bool, cache: Option<&Path>) 
     let real = std::fs::canonicalize(dart).unwrap_or_else(|_| dart.to_path_buf());
     layout_root(&real, &qualifies).or_else(|| {
         let cwd = std::env::current_dir().ok()?;
-        let resolved = which(&manager(dart, &real)?, dart, &cwd, cache, ASK_TIMEOUT)?;
+        let shim = shim(dart, &real)?;
+        let timeout = match shim {
+            Shim::Which(_) => ASK_TIMEOUT,
+            Shim::Run => RUN_TIMEOUT,
+        };
+        let resolved = which(&shim, dart, &cwd, cache, timeout)?;
         let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
         (resolved != real)
             .then(|| layout_root(&resolved, &qualifies))
@@ -53,32 +76,35 @@ fn layout_root(dart: &Path, qualifies: &impl Fn(&Path) -> bool) -> Option<PathBu
     .find(|root| qualifies(root))
 }
 
-/// The version manager whose shim `dart` is: mise's shim is a link to
-/// mise itself (`rtx` its former name); asdf's is a script in a `shims`
-/// folder that execs asdf (`exec <asdf> exec "dart" "$@"`).
-fn manager(dart: &Path, real: &Path) -> Option<PathBuf> {
+/// Whose shim `dart` is: mise's shim is a link to mise itself (`rtx`
+/// its former name); asdf's is a script in a `shims` folder that execs
+/// asdf (`exec <asdf> exec "dart" "$@"`); any other executable in a
+/// `shims` folder is another manager's. `None` for anything else.
+fn shim(dart: &Path, real: &Path) -> Option<Shim> {
     let name = real.file_stem().and_then(|name| name.to_str());
     if matches!(name, Some("mise" | "rtx")) {
-        return Some(real.to_path_buf());
+        return Some(Shim::Which(real.to_path_buf()));
     }
     if dart.parent()?.file_name()? != "shims" {
         return None;
     }
-    let script = std::fs::read_to_string(real).ok()?;
-    script.lines().find_map(|line| {
-        let mut words = line.split_whitespace();
-        (words.next() == Some("exec")).then_some(())?;
-        let program = words.next()?;
-        (words.next() == Some("exec") && Path::new(program).file_name()? == "asdf")
-            .then(|| PathBuf::from(program))
-    })
+    let asdf = std::fs::read_to_string(real).ok().and_then(|script| {
+        script.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some("exec")).then_some(())?;
+            let program = words.next()?;
+            (words.next() == Some("exec") && Path::new(program).file_name()? == "asdf")
+                .then(|| PathBuf::from(program))
+        })
+    });
+    Some(asdf.map_or(Shim::Run, Shim::Which))
 }
 
-/// The executable `manager` names for the shim `dart` in `cwd`. The
-/// answer is kept in `cache` under a digest of what can change it (see
-/// [`stamp`]), so an unchanged directory asks once.
+/// The executable behind the shim `dart` in `cwd`. The answer is kept in
+/// `cache` under a digest of what can change it (see [`stamp`]), so an
+/// unchanged directory asks once.
 fn which(
-    manager: &Path,
+    shim: &Shim,
     dart: &Path,
     cwd: &Path,
     cache: Option<&Path>,
@@ -89,8 +115,8 @@ fn which(
     let cache = cache.filter(|dir| private_dir(dir));
     let kept = cache.and_then(|dir| {
         sweep_old_entries(dir);
-        let stamp = stamp(manager, dart, cwd)?;
-        let entry = Entry::new(manager, dart, cwd, &stamp)?;
+        let stamp = stamp(shim, dart, cwd)?;
+        let entry = Entry::new(&shim_manager(shim, dart), dart, cwd, &stamp)?;
         Some((dir.join(entry_name(dart, cwd)), entry))
     });
     if let Some((file, entry)) = &kept
@@ -101,27 +127,93 @@ fn which(
     if unanswered_why(dart, cwd).is_some() {
         return None;
     }
-    let path = ask(manager, dart, cwd, timeout)?;
+    let path = match shim {
+        Shim::Which(manager) => ask(manager, dart, cwd, timeout)?,
+        Shim::Run => probe(dart, cwd, cache?, timeout)?,
+    };
     if let Some((file, entry)) = &kept {
         remember(file, entry, &path);
     }
     Some(path)
 }
 
+/// The program that answers for `shim`: the manager, or the shim's real
+/// executable.
+fn shim_manager(shim: &Shim, dart: &Path) -> PathBuf {
+    match shim {
+        Shim::Which(manager) => manager.clone(),
+        Shim::Run => std::fs::canonicalize(dart).unwrap_or_else(|_| dart.to_path_buf()),
+    }
+}
+
 /// `manager which <tool>` run in `cwd`: the absolute path it prints when
-/// it exits 0 within `timeout` — the read and the exit both count. Past
-/// it the manager is killed.
+/// it exits 0 within `timeout`.
 fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<PathBuf> {
-    let deadline = Instant::now() + timeout;
     let tool = dart.file_stem()?;
-    let mut child = Command::new(manager)
+    let mut command = Command::new(manager);
+    command
         .arg("which")
         .arg(tool)
         .current_dir(cwd)
         // Belt and braces: `which` installs nothing, whatever mise's
         // settings say.
         .env("MISE_AUTO_INSTALL", "0")
-        .env("MISE_NOT_FOUND_AUTO_INSTALL", "0")
+        .env("MISE_NOT_FOUND_AUTO_INSTALL", "0");
+    let what = format!("`{} which {}`", manager.display(), tool.to_string_lossy());
+    answer(command, dart, cwd, timeout, &what)
+}
+
+/// What the VM behind the shim `dart` reports running, in `cwd`: a script
+/// that prints `Platform.resolvedExecutable`, run with an empty package
+/// config, both files new in a folder of `cache` only this user may
+/// open, and removed after.
+fn probe(dart: &Path, cwd: &Path, cache: &Path, timeout: Duration) -> Option<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = cache.join("probe");
+    if !private_dir(&dir) {
+        return None;
+    }
+    let stem = dir.join(format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let script = stem.with_extension("dart");
+    let packages = stem.with_extension("json");
+    let written = create_private(
+        &script,
+        "import 'dart:io';\nvoid main() => stdout.write(Platform.resolvedExecutable);\n",
+    )
+    .and_then(|()| create_private(&packages, r#"{"configVersion":2,"packages":[]}"#));
+    let path = written.ok().and_then(|()| {
+        let mut command = Command::new(dart);
+        let mut flag = std::ffi::OsString::from("--packages=");
+        flag.push(&packages);
+        command.arg(flag).arg(&script).current_dir(cwd);
+        let what = format!(
+            "{} (running a script that prints its executable)",
+            dart.display()
+        );
+        answer(command, dart, cwd, timeout, &what)
+    });
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&packages);
+    path
+}
+
+/// The absolute path `command` prints when it exits 0 within `timeout` —
+/// the read and the exit both count. Past it the program is killed and
+/// the lookup of `dart` in `cwd` is recorded as unanswered (`what` names
+/// the program).
+fn answer(
+    mut command: Command,
+    dart: &Path,
+    cwd: &Path,
+    timeout: Duration,
+    what: &str,
+) -> Option<PathBuf> {
+    let deadline = Instant::now() + timeout;
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -135,7 +227,7 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
         let _ = send.send(read.map(|_| out));
     });
     let answer = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-    // A manager that closed its stdout but stays up is waited for until
+    // A program that closed its stdout but stays up is waited for until
     // the same deadline.
     let status = loop {
         match child.try_wait() {
@@ -155,12 +247,7 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
             unanswered(
                 dart,
                 cwd,
-                format!(
-                    "`{} which {}` gave no answer within {} s",
-                    manager.display(),
-                    tool.to_string_lossy(),
-                    timeout.as_secs_f32()
-                ),
+                format!("{what} gave no answer within {} s", timeout.as_secs_f32()),
             );
         }
         return None;
@@ -202,6 +289,58 @@ pub fn shim_unanswered(dart: &Path) -> Option<String> {
     unanswered_why(dart, &std::env::current_dir().ok()?)
 }
 
+/// What the answer for `shim` depends on ([`manager_stamp`],
+/// [`run_stamp`]).
+fn stamp(shim: &Shim, dart: &Path, cwd: &Path) -> Option<String> {
+    match shim {
+        Shim::Which(manager) => manager_stamp(manager, dart, cwd),
+        Shim::Run => Some(run_stamp(dart, cwd)),
+    }
+}
+
+/// What another manager's shim may decide by, its rules unknown: the
+/// shim and the executable it is; the directory; the manager's
+/// environment — the variables named after its home folder (`PROTO_*`
+/// for `~/.proto/shims/dart`) — with `HOME`, `PATH` and the XDG folders;
+/// that home folder three levels down (its configs and installed
+/// versions); in the directory, every folder above it and the home
+/// folder, the files named after the manager (`.prototools`) and the
+/// version files a manager may read for a tool with a `dart`, as for
+/// mise and asdf.
+fn run_stamp(dart: &Path, cwd: &Path) -> String {
+    use std::fmt::Write as _;
+    let real = std::fs::canonicalize(dart).unwrap_or_else(|_| dart.to_path_buf());
+    let mut stamp = Stamp::default();
+    let _ = write!(
+        stamp.text,
+        "run\n{}\n{}\n{}\n",
+        real.display(),
+        dart.display(),
+        cwd.display()
+    );
+    let home_dir = dart.parent().and_then(Path::parent);
+    let name = home_dir
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map(|name| name.trim_start_matches('.').to_lowercase())
+        .filter(|name| name.len() > 1);
+    let prefix = name
+        .as_deref()
+        .map(|name| format!("{}_", name.to_uppercase().replace('-', "_")));
+    stamp.vars(prefix.as_slice());
+    stamp.file(dart);
+    stamp.file(&real);
+    if let Some(dir) = home_dir {
+        stamp.tree(dir, 3);
+    }
+    let home = std::env::home_dir();
+    let outside = home.as_deref().filter(|home| !cwd.starts_with(home));
+    for dir in cwd.ancestors().chain(outside) {
+        stamp.versions(dir, &[], name.as_deref());
+    }
+    stamp.text
+}
+
 /// What a manager's answer depends on, spelled out, as mise's and asdf's
 /// documentation lists it: the manager binary and the shim; the
 /// directory; the managers' environment (`MISE_*`, `RTX_*`, `ASDF_*`, a
@@ -222,7 +361,7 @@ pub fn shim_unanswered(dart: &Path) -> Option<String> {
 /// template (which may run a command or read any file), one that renames
 /// the config files, and a plugin whose version files cannot be read off
 /// its declaration.
-fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> Option<String> {
+fn manager_stamp(manager: &Path, dart: &Path, cwd: &Path) -> Option<String> {
     use std::fmt::Write as _;
     let mut stamp = Stamp::default();
     let _ = write!(
@@ -232,27 +371,7 @@ fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> Option<String> {
         dart.display(),
         cwd.display()
     );
-    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
-        .filter(|(name, _)| {
-            name.to_str().is_some_and(|name| {
-                ["MISE_", "RTX_", "ASDF_"]
-                    .iter()
-                    .any(|prefix| name.starts_with(prefix))
-                    || [
-                        "HOME",
-                        "PATH",
-                        "XDG_CONFIG_HOME",
-                        "XDG_DATA_HOME",
-                        "XDG_STATE_HOME",
-                    ]
-                    .contains(&name)
-            })
-        })
-        .collect();
-    vars.sort();
-    for (name, value) in &vars {
-        let _ = writeln!(stamp.text, "{}={}", name.display(), value.display());
-    }
+    stamp.vars(&["MISE_".to_owned(), "RTX_".to_owned(), "ASDF_".to_owned()]);
     stamp.file(manager);
     stamp.file(dart);
     let var = |name: &str| {
@@ -291,7 +410,7 @@ fn stamp(manager: &Path, dart: &Path, cwd: &Path) -> Option<String> {
     }
     let outside = home.as_deref().filter(|home| !cwd.starts_with(home));
     for dir in cwd.ancestors().chain(outside) {
-        stamp.versions(dir, &names);
+        stamp.versions(dir, &names, None);
     }
     for file in [
         var("MISE_GLOBAL_CONFIG_FILE"),
@@ -327,11 +446,38 @@ struct Stamp {
 }
 
 impl Stamp {
+    /// The environment variables named with one of `prefixes`, with
+    /// `HOME`, `PATH` (a `system` version) and the XDG folders.
+    fn vars(&mut self, prefixes: &[String]) {
+        use std::fmt::Write as _;
+        let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .filter(|(name, _)| {
+                name.to_str().is_some_and(|name| {
+                    prefixes
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix.as_str()))
+                        || [
+                            "HOME",
+                            "PATH",
+                            "XDG_CONFIG_HOME",
+                            "XDG_DATA_HOME",
+                            "XDG_STATE_HOME",
+                        ]
+                        .contains(&name)
+                })
+            })
+            .collect();
+        vars.sort();
+        for (name, value) in &vars {
+            let _ = writeln!(self.text, "{}={}", name.display(), value.display());
+        }
+    }
+
     /// The version files in `dir` (the names asdf's and mise's
-    /// environment and the installed plugins give them among them):
-    /// their names, and the stamps of the files and of their folders'
-    /// trees.
-    fn versions(&mut self, dir: &Path, names: &[String]) {
+    /// environment and the installed plugins give them among them, and
+    /// any holding `mark`): their names, and the stamps of the files and
+    /// of their folders' trees.
+    fn versions(&mut self, dir: &Path, names: &[String], mark: Option<&str>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -346,6 +492,7 @@ impl Stamp {
                         || name.ends_with("version")
                         || name.starts_with(".fvm")
                         || names.iter().any(|named| named == name)
+                        || mark.is_some_and(|mark| name.contains(mark))
                 })
             })
             .collect();
@@ -560,6 +707,15 @@ impl ManagerCache {
                 removed.1 += len;
             }
         }
+        // A probe a killed run left behind.
+        let probes = Self {
+            root: self.root.join("probe"),
+        };
+        for (path, len, mtime) in probes.files().collect::<Vec<_>>() {
+            if age(mtime) > TMP_GRACE && std::fs::remove_file(&path).is_ok() {
+                removed.1 += len;
+            }
+        }
         removed
     }
 
@@ -763,26 +919,33 @@ fn remember(file: &Path, entry: &Entry, path: &Path) {
 }
 
 /// Writes `text` to `file` whole or not at all: into a new file beside it
-/// only this user may read, renamed in; a failed write leaves no file
-/// behind.
+/// ([`create_private`]), renamed in.
 fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let tmp = file.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    let written = create_private(&tmp, text).and_then(|()| std::fs::rename(&tmp, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Creates `file`, which must not exist, readable by this user only, and
+/// writes `text` to it; a failed write leaves no file behind.
+fn create_private(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options
-        .open(&tmp)
-        .and_then(|mut out| out.write_all(text.as_bytes()))
-        .and_then(|()| std::fs::rename(&tmp, file));
+    let mut out = options.open(file)?;
+    let written = out.write_all(text.as_bytes());
     if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(file);
     }
     written
 }
@@ -818,6 +981,10 @@ mod tests {
 
     fn sdk(root: &Path) -> bool {
         root.join("version").is_file()
+    }
+
+    fn shim_of(dart: &Path) -> Option<Shim> {
+        shim(dart, &std::fs::canonicalize(dart).expect("real"))
     }
 
     /// The tool cache's `<version>/x64`, a Flutter checkout's wrapper, and
@@ -908,8 +1075,73 @@ mod tests {
         let stub = script(&scratch, "tools/dart", &touch);
         assert_eq!(behind(&stub, sdk, None), None);
         let other = script(&scratch, "other/shims/dart", &touch);
-        assert_eq!(behind(&other, sdk, None), None);
+        assert_eq!(behind(&other, sdk, None), None, "no cache, no probe");
         assert!(!marker.exists(), "nothing but a manager's which is run");
+    }
+
+    /// Another manager's shim in a `shims` folder runs the probe: a new
+    /// `0600` script and an empty package config in a `0700` folder of the
+    /// cache, both gone after; the VM's answer names the SDK and is kept
+    /// under the shim's stamp — the manager's home folder and the files
+    /// named after it among it.
+    #[test]
+    fn another_managers_shim_runs_the_probe() {
+        let scratch = Scratch::new("probe");
+        let real = scratch.file("home/.proto/tools/dart/3.13.7/bin/dart", "");
+        scratch.file("home/.proto/tools/dart/3.13.7/version", "3.13.7");
+        let log = scratch.0.join("ran");
+        let shim = script(
+            &scratch,
+            "home/.proto/shims/dart",
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in --packages=*) ;; *) exit 9 ;; esac\n\
+                 config=\"${{1#--packages=}}\"\n\
+                 {{ ls -l \"$config\" \"$2\" | cut -c1-10; ls -ld \"$(dirname \"$2\")\" | cut -c1-10; cat \"$config\"; echo; cat \"$2\"; }} >> '{}'\n\
+                 printf '%s' '{}'\n",
+                log.display(),
+                real.display()
+            ),
+        );
+        let project = scratch.0.join("project");
+        std::fs::create_dir_all(&project).expect("dir");
+        let cache = scratch.0.join("cache/dartq/shims");
+        let resolve = || which(&Shim::Run, &shim, &project, Some(&cache), RUN_TIMEOUT);
+        assert_eq!(shim_of(&shim), Some(Shim::Run));
+        assert_eq!(resolve(), Some(real.clone()));
+        let ran = std::fs::read_to_string(&log).expect("ran");
+        assert!(
+            ran.starts_with("-rw-------\n-rw-------\ndrwx------\n"),
+            "{ran}"
+        );
+        assert!(
+            ran.contains(r#"{"configVersion":2,"packages":[]}"#),
+            "{ran}"
+        );
+        assert!(ran.contains("Platform.resolvedExecutable"), "{ran}");
+        assert_eq!(
+            std::fs::read_dir(cache.join("probe"))
+                .expect("probe")
+                .count(),
+            0,
+            "the probe's files are removed"
+        );
+        let runs = || {
+            std::fs::read_to_string(&log)
+                .expect("ran")
+                .matches("drwx")
+                .count()
+        };
+        assert_eq!(resolve(), Some(real.clone()));
+        assert_eq!(runs(), 1, "kept");
+        std::fs::write(project.join(".prototools"), "dart = \"3.13.7\"\n").expect("write");
+        assert_eq!(resolve(), Some(real.clone()));
+        assert_eq!(runs(), 2, "a file named after the manager appeared");
+        std::fs::create_dir_all(scratch.0.join("home/.proto/tools/dart/3.14.0")).expect("dir");
+        assert_eq!(resolve(), Some(real.clone()));
+        assert_eq!(runs(), 3, "a version was installed");
+        assert_eq!(resolve(), Some(real));
+        assert_eq!(runs(), 3);
     }
 
     /// The manager is asked once per stamp: the kept answer stands until a
@@ -938,7 +1170,13 @@ mod tests {
         let asked = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
         let ask = || {
             assert_eq!(
-                which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT),
+                which(
+                    &Shim::Which(manager.clone()),
+                    &dart,
+                    &project,
+                    Some(&cache),
+                    ASK_TIMEOUT
+                ),
                 Some(real.clone())
             );
             asked()
@@ -1002,7 +1240,13 @@ mod tests {
         std::fs::remove_file(project.join("mise.toml")).expect("rm");
         assert_eq!(ask(), expected, "kept again");
         std::fs::remove_file(&real).expect("rm");
-        let _ = which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT);
+        let _ = which(
+            &Shim::Which(manager.clone()),
+            &dart,
+            &project,
+            Some(&cache),
+            ASK_TIMEOUT,
+        );
         assert_eq!(
             asked(),
             expected + 1,
@@ -1108,7 +1352,13 @@ mod tests {
         };
         let other = old("0123456789abcdef");
         let own = old(&entry_name(&dart, &project));
-        let answer = which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT);
+        let answer = which(
+            &Shim::Which(manager.clone()),
+            &dart,
+            &project,
+            Some(&cache),
+            ASK_TIMEOUT,
+        );
         assert_eq!(answer, Some(real.clone()));
         assert_eq!(
             std::fs::read_to_string(&log)
@@ -1138,7 +1388,13 @@ mod tests {
             "no write is left behind"
         );
         assert_eq!(
-            which(&manager, &dart, &project, Some(&cache), ASK_TIMEOUT),
+            which(
+                &Shim::Which(manager.clone()),
+                &dart,
+                &project,
+                Some(&cache),
+                ASK_TIMEOUT
+            ),
             Some(real.clone())
         );
         assert_eq!(
@@ -1152,7 +1408,7 @@ mod tests {
         // The environment reaches the file only through the digest.
         let stamp = format!(
             "{}\nMISE_GITHUB_TOKEN=a-secret-token\n",
-            stamp(&manager, &dart, &project).expect("stamp")
+            manager_stamp(&manager, &dart, &project).expect("stamp")
         );
         let entry = Entry::new(&manager, &dart, &project, &stamp).expect("entry");
         remember(&own, &entry, &real);
@@ -1224,7 +1480,7 @@ mod tests {
         let dart = scratch.0.join("shims/dart");
         let start = std::time::Instant::now();
         let answer = which(
-            &manager,
+            &Shim::Which(manager.clone()),
             &dart,
             &scratch.0,
             None,
@@ -1243,7 +1499,13 @@ mod tests {
         assert!(why.contains(&manager.display().to_string()), "{why}");
         let again = std::time::Instant::now();
         assert_eq!(
-            which(&manager, &dart, &scratch.0, None, Duration::from_secs(3)),
+            which(
+                &Shim::Which(manager.clone()),
+                &dart,
+                &scratch.0,
+                None,
+                Duration::from_secs(3)
+            ),
             None
         );
         assert!(again.elapsed() < Duration::from_millis(100));

@@ -286,7 +286,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the global and system configs, which configs mise trusts, and the
   plugins and versions installed. A mise config with a template, or one
   that renames the config files, keeps no answer, nor does a plugin whose
-  version files cannot be read off its declaration. A kept answer holds
+  version files cannot be read off its declaration. Another manager's
+  `dart` in a `shims` folder (proto's, scoop's, a pyenv-style script) is
+  run once, as 0.1.38 did for every shim, with a one-line script that
+  prints the VM's executable — now written as a new `0600` file in a
+  `0700` folder of dartq's cache rather than the shared temporary folder,
+  run with an empty package config so the directory's `pubspec.yaml`,
+  packages and build hooks are never read, and removed after (`gc`
+  removes one a killed run left behind). Its answer is kept until the
+  shim, the variables named after the manager's home folder
+  (`PROTO_*` for `~/.proto/shims`), `HOME`, `PATH`, that home folder's
+  configs and installed versions, or a file named after the manager
+  (`.prototools`) or a version file in the folder or above it changes;
+  it may take 20 s. A kept answer holds
   the executable, the shim, the manager, the folder and a blake3 digest
   of the rest, never the environment's values (a `MISE_GITHUB_TOKEN`
   among them); an existing cache folder is narrowed to `0700`, one
