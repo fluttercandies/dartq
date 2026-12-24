@@ -98,6 +98,9 @@ fn which(
     {
         return Some(path);
     }
+    if unanswered_why(dart, cwd).is_some() {
+        return None;
+    }
     let path = ask(manager, dart, cwd, timeout)?;
     if let Some((file, entry)) = &kept {
         remember(file, entry, &path);
@@ -149,12 +152,15 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
     };
     let Some(status) = status else {
         if !matches!(answer, Ok(Err(_))) {
-            eprintln!(
-                "dartq: `{} which {}` gave no answer within {} s; the SDK behind {} stays unknown (DART_SDK names one)",
-                manager.display(),
-                tool.to_string_lossy(),
-                timeout.as_secs_f32(),
-                dart.display()
+            unanswered(
+                dart,
+                cwd,
+                format!(
+                    "`{} which {}` gave no answer within {} s",
+                    manager.display(),
+                    tool.to_string_lossy(),
+                    timeout.as_secs_f32()
+                ),
             );
         }
         return None;
@@ -167,6 +173,33 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
     }
     let path = PathBuf::from(String::from_utf8(out).ok()?.trim());
     path.is_absolute().then_some(path)
+}
+
+/// The managers that gave no answer in this process, by shim and folder:
+/// a later lookup of the same shim does not wait again.
+static UNANSWERED: std::sync::Mutex<Vec<(PathBuf, PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn unanswered(dart: &Path, cwd: &Path, why: String) {
+    if let Ok(mut unanswered) = UNANSWERED.lock() {
+        unanswered.push((dart.to_path_buf(), cwd.to_path_buf(), why));
+    }
+}
+
+fn unanswered_why(dart: &Path, cwd: &Path) -> Option<String> {
+    UNANSWERED
+        .lock()
+        .ok()?
+        .iter()
+        .find_map(|(shim, dir, why)| (shim == dart && dir == cwd).then(|| why.clone()))
+}
+
+/// Why the SDK behind the shim `dart` stayed unknown in this process'
+/// working folder: its version manager gave no answer in time. The
+/// caller says which SDK it settled on instead, and how to name one.
+#[must_use]
+pub fn shim_unanswered(dart: &Path) -> Option<String> {
+    unanswered_why(dart, &std::env::current_dir().ok()?)
 }
 
 /// What a manager's answer depends on, spelled out, as mise's and asdf's
@@ -1188,10 +1221,11 @@ mod tests {
     fn a_hanging_manager_times_out() {
         let scratch = Scratch::new("hang");
         let manager = script(&scratch, "bin/asdf", "#!/bin/sh\nexec sleep 30\n");
+        let dart = scratch.0.join("shims/dart");
         let start = std::time::Instant::now();
         let answer = which(
             &manager,
-            &scratch.0.join("shims/dart"),
+            &dart,
             &scratch.0,
             None,
             Duration::from_millis(200),
@@ -1202,5 +1236,17 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+        // The caller learns why, to say which SDK it takes instead; a
+        // second lookup in the process does not wait again.
+        let why = unanswered_why(&dart, &scratch.0).expect("recorded");
+        assert!(why.contains("gave no answer within 0.2 s"), "{why}");
+        assert!(why.contains(&manager.display().to_string()), "{why}");
+        let again = std::time::Instant::now();
+        assert_eq!(
+            which(&manager, &dart, &scratch.0, None, Duration::from_secs(3)),
+            None
+        );
+        assert!(again.elapsed() < Duration::from_millis(100));
+        assert_eq!(unanswered_why(&dart, &scratch.0.join("elsewhere")), None);
     }
 }

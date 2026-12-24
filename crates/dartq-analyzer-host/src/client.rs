@@ -153,6 +153,12 @@ pub enum Outcome {
 #[must_use]
 pub fn analyze(request: &Request) -> Outcome {
     let Some(sdk) = Sdk::of_dart(&request.dart) else {
+        if let Some(why) = dartq_toolchain::shim_unanswered(&request.dart) {
+            eprintln!(
+                "dartq: {why}; `dart analyze` runs per run through {} on the SDK it picks (its path and version unknown to dartq); set DARTQ_DART to a dart executable to name the SDK",
+                request.dart.display()
+            );
+        }
         // A pre-release SDK runs per run, and the IDE route with it: say
         // so where the route would have answered.
         #[cfg(unix)]

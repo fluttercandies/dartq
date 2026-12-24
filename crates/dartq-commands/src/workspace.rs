@@ -354,15 +354,30 @@ pub fn resolve_sdk_root(dir: &Path, explicit: Option<&Path>) -> Result<PathBuf, 
     if let Some(root) = fvmrc_sdk_root(dir, env::home_dir().as_deref()) {
         return Ok(root);
     }
-    if let Some(dart) = dartq_toolchain::find_dart(None)
-        && let Some(root) = dartq_sdk::dart_sdk_root_of_dart(&dart)
-    {
+    let dart = dartq_toolchain::find_dart(None);
+    if let Some(root) = dart.as_deref().and_then(dartq_sdk::dart_sdk_root_of_dart) {
         return Ok(root);
     }
+    // A shim whose manager gave no answer in time: say which SDK the run
+    // takes instead, and how to name one.
+    let unanswered = dart.as_deref().and_then(dartq_toolchain::shim_unanswered);
     if let Some(default) = dartq_toolchain::fvm_default_root(env::home_dir().as_deref())
         && let Some(root) = dartq_sdk::dart_sdk_root(&default)
     {
+        if let Some(why) = unanswered {
+            let version = fs::read_to_string(root.join("version")).unwrap_or_default();
+            eprintln!(
+                "dartq: {why}; using the fvm default SDK at {} (Dart {}) instead; set DART_SDK or pass --sdk to name the SDK",
+                root.display(),
+                version.trim()
+            );
+        }
         return Ok(root);
+    }
+    if let Some(why) = unanswered {
+        eprintln!(
+            "dartq: {why}, and the discovery chain found no other SDK; set DART_SDK or pass --sdk to name one"
+        );
     }
     Err(ResolveSdkError::NotFound)
 }
