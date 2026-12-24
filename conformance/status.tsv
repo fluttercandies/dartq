@@ -220,7 +220,7 @@ diagnostic	dot_shorthand_missing_context	83	33	50	0	74	red
 diagnostic	dot_shorthand_undefined_member	107	47	60	0	96	red
 diagnostic	duplicate_constructor	108	83	25	0	104	red
 diagnostic	duplicate_deferred	2	2	0	0	2	green
-diagnostic	duplicate_definition	833	791	42	0	748	red
+diagnostic	duplicate_definition	832	791	41	0	747	red
 diagnostic	duplicate_export	11	9	2	0	10	red
 diagnostic	duplicate_field_formal_parameter	30	30	0	0	29	green
 diagnostic	duplicate_field_name	20	6	14	0	14	red
@@ -261,7 +261,7 @@ diagnostic	equal_keys_in_map_pattern	21	18	3	0	11	red
 diagnostic	equality_cannot_be_equality_operand	26	26	0	0	26	green
 diagnostic	expected_body	537	532	5	0	537	red
 diagnostic	expected_case_or_default	1	1	0	0	1	green
-diagnostic	expected_class_member	45	39	6	0	45	red
+diagnostic	expected_class_member	45	40	5	0	45	red
 diagnostic	expected_else_or_comma	4	2	2	0	4	red
 diagnostic	expected_executable	197	188	9	0	197	red
 diagnostic	expected_identifier_but_got_keyword	193	191	2	0	193	red
@@ -492,7 +492,7 @@ diagnostic	invalid_modifier_on_constructor	14	2	12	0	12	red
 diagnostic	invalid_modifier_on_setter	11	11	0	0	9	green
 diagnostic	invalid_non_virtual_annotation	8	5	3	0	4	red
 diagnostic	invalid_null_aware_operator	246	197	49	0	236	red
-diagnostic	invalid_operator	22	4	18	0	22	red
+diagnostic	invalid_operator	21	4	17	0	21	red
 diagnostic	invalid_operator_questionmark_period_for_super	11	11	0	0	11	green
 diagnostic	invalid_option	353	353	0	0	196	green
 diagnostic	invalid_override	369	334	35	0	323	red
@@ -574,15 +574,15 @@ diagnostic	missing_exception_value	6	6	0	0	4	green
 diagnostic	missing_expression_in_initializer	1	1	0	0	1	green
 diagnostic	missing_expression_in_throw	2	2	0	0	1	green
 diagnostic	missing_field_type_in_struct	6	6	0	0	3	green
-diagnostic	missing_function_body	592	578	14	0	589	red
+diagnostic	missing_function_body	592	579	13	0	589	red
 diagnostic	missing_function_keyword	1	1	0	0	1	green
 diagnostic	missing_function_parameters	132	126	6	0	132	red
 diagnostic	missing_get	1	1	0	0	1	green
 diagnostic	missing_hex_digit	4	4	0	0	4	green
 diagnostic	missing_identifier	1691	1658	33	0	1691	red
 diagnostic	missing_initializer	35	29	6	0	35	red
-diagnostic	missing_keyword_operator	13	10	3	0	13	red
-diagnostic	missing_method_parameters	41	39	2	0	41	red
+diagnostic	missing_keyword_operator	12	10	2	0	12	red
+diagnostic	missing_method_parameters	41	40	1	0	41	red
 diagnostic	missing_name	6	6	0	0	5	green
 diagnostic	missing_name_for_named_parameter	1	1	0	0	0	green
 diagnostic	missing_name_in_library_directive	1	1	0	0	0	green
