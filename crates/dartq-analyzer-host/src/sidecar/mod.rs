@@ -435,6 +435,19 @@ impl Sidecar {
         self.serving.is_some()
     }
 
+    /// Whether the plugin rows of the served mode are what its tag pins
+    /// ([`Sidecar::served_tag`]): no host serves, or the live host of the
+    /// serving key was built with every plugin input recorded (its
+    /// result cache verdict is `on` — no clock, environment, process or
+    /// network read in plugin code).
+    pub(crate) fn replayable(&self) -> bool {
+        match (&self.serving, &self.live) {
+            (None, _) => true,
+            (Some(serving), Some(live)) => live.key == serving.key && live.verdict == "on",
+            (Some(_), None) => false,
+        }
+    }
+
     /// The record tag of the mode the current main server serves: the
     /// artifact the rows came from, resolution included, and the inputs
     /// its plugin code read as it read them.

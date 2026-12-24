@@ -99,9 +99,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host settle; they still settle, and the library entries are written
   from the settled server as before. It answers early only when the
   server takes the edit in place: never on a restart of the server, a
-  server that runs analyzer plugins itself, a plugin host that rebuilds,
-  or an ask that runs the idle verification walk. The events log names
-  each early answer and whether the settled answer matched it.
+  server that runs analyzer plugins itself, a plugin host that rebuilds
+  or whose plugin code reads what the host cannot record (the clock, the
+  environment, processes, the network, randomness), or an ask that runs
+  the idle verification walk. The events log names each early answer and
+  whether the settled answer matched it.
 - A live resident daemon's ask re-stats the pinned inputs (the pub-cache
   packages and the SDK's `lib/`) without listing their folders again:
   a folder whose mtime, ctime and inode still hold has the entries it

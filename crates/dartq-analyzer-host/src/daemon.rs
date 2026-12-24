@@ -1460,9 +1460,11 @@ impl Host {
                     let loaded = load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
                     (loaded, pack.join().ok().flatten())
                 });
-                if let Ok(workspace) = &loaded {
-                    gate.answer(workspace, pack, filed.as_ref());
-                }
+                gate.answer(
+                    loaded.as_ref().map_err(|why| why.0.as_str()),
+                    pack,
+                    filed.as_ref(),
+                );
                 (loaded, facts)
             });
         if let Ok(handle) = spawned {
@@ -1513,6 +1515,9 @@ impl Host {
             Some(Ahead::Missed(why)) => self.files.event(&format!(
                 "dartq analyze: library cache miss ahead of the settle ({why})"
             )),
+            Some(Ahead::Late) => self
+                .files
+                .event("dartq analyze: the settle returned before the library cache lookup"),
             None => {}
         }
     }
@@ -1888,12 +1893,14 @@ impl Host {
             // and the links it read — and settles to the tree the check's
             // capture keys: it runs no plugins itself (their inputs are no
             // key's), the plugin host rebuilds nothing (its rows would
-            // change mode), and no idle verification walk may still find
-            // a change the check missed.
+            // change mode) and records every input its plugins read, and
+            // no idle verification walk may still find a change the check
+            // missed.
             if let Some(ask) = ask
                 && edit
                 && !runs_plugins
                 && !stale
+                && self.sidecar.replayable()
                 && !self.freshness.verifying()
             {
                 self.open_early(client, ask);
@@ -1930,7 +1937,12 @@ impl Host {
             Some(server) => server.wait_idle(|| sample(disk, brake)),
             None => Err(Fault::Server("no server yet".into())),
         };
-        self.close_early();
+        // A settle that failed restarts or answers a fault: the early
+        // answer closes before either can write. A settled server closes
+        // it once the plugin host settled too ([`Host::settle_sidecar`]).
+        if outcome.is_err() {
+            self.close_early();
+        }
         // The warm settle is this ask's analysis pass; the no-server arm
         // measured ~0 and the start arm below overwrites with the fresh
         // server's own legs.
@@ -2143,6 +2155,9 @@ impl Host {
         let server = self.server.as_ref().expect("a live server");
         let waiting = Instant::now();
         let settled = self.sidecar.settle(server, full);
+        // The early answer's window ends with the host's: what follows
+        // may write to the client (a failed host restarts the server).
+        self.close_early();
         let waited = u64::try_from(waiting.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.ask_legs.first_pass_ms = self.ask_legs.first_pass_ms.saturating_add(waited);
         match settled {
@@ -3185,10 +3200,10 @@ impl Drop for Capturing {
 /// The early answer of an edit: the capture thread, once its load is in,
 /// looks the tree up in the library cache and answers the client on a
 /// hit, ahead of the settle. The ask opens the gate when its settle is
-/// the server absorbing the edit in place and closes
-/// it when that settle returns; the thread writes to the client only
-/// while the gate is open, under the gate's lock, so the client gets one
-/// answer: the thread's, or the ask's own.
+/// the server absorbing the edit in place, and closes it once the server
+/// and the plugin host settled (or the settle failed); the thread writes
+/// to the client only while the gate is open, under the gate's lock, so
+/// the client gets one answer: the thread's, or the ask's own.
 #[derive(Default)]
 struct Early {
     gate: parking_lot::Mutex<Gate>,
@@ -3225,6 +3240,8 @@ enum Ahead {
     /// The client got this wire, the given milliseconds after its ask.
     Answered(crate::server::Wire, u64),
     Missed(String),
+    /// The settle returned before the thread had looked the tree up.
+    Late,
 }
 
 impl Early {
@@ -3252,16 +3269,18 @@ impl Early {
         self.moved.notify_all();
         match was {
             Gate::Done(ahead) => Some(ahead),
-            _ => None,
+            Gate::Open(_) | Gate::Probing => Some(Ahead::Late),
+            Gate::Pending | Gate::Closed => None,
         }
     }
 
-    /// The thread's half over its loaded `workspace`: probe `pack` (the
-    /// pack `filed` names, read beside the load) or the store, render a
-    /// hit, and answer the client if the gate is still open.
+    /// The thread's half over its loaded `workspace` (or why the tree
+    /// does not load): probe `pack` (the pack `filed` names, read beside
+    /// the load) or the store, render a hit, and answer the client if the
+    /// gate is still open.
     fn answer(
         &self,
-        workspace: &crate::libcache::workspace::Workspace,
+        workspace: Result<&crate::libcache::workspace::Workspace, &str>,
         pack: Option<crate::libcache::Pack>,
         filed: Option<&(PathBuf, crate::libcache::Hash)>,
     ) {
@@ -3277,17 +3296,18 @@ impl Early {
                 }
             }
         };
-        let found = match (pack, filed) {
+        let found = workspace.map(|workspace| match (pack, filed) {
             (Some(pack), Some((base, shape)))
                 if *base == workspace.base && *shape == workspace.shape =>
             {
                 crate::libcache::probe_pack(Some(pack), workspace, &ticket.mode)
             }
             _ => crate::libcache::probe(&crate::libcache::root(), workspace, &ticket.mode),
-        };
+        });
         let outcome = match found {
-            crate::libcache::Probe::Miss(why) => Err(why),
-            crate::libcache::Probe::Hit(files) => crate::server::render_cached(
+            Err(why) => Err(format!("the tree does not load: {why}")),
+            Ok(crate::libcache::Probe::Miss(why)) => Err(why),
+            Ok(crate::libcache::Probe::Hit(files)) => crate::server::render_cached(
                 files,
                 &ticket.aims,
                 ticket.face.as_ref(),
@@ -5160,7 +5180,7 @@ mod tests {
         let filed = (workspace.base.clone(), workspace.shape);
         let pack = crate::libcache::Pack::read_shape(store, &filed.0, &filed.1);
         assert!(pack.is_some(), "the store files the tree's pack");
-        early.answer(workspace, pack, Some(&filed));
+        early.answer(Ok(workspace), pack, Some(&filed));
     }
 
     fn read_all(client: &UnixStream) -> Vec<u8> {
@@ -5228,11 +5248,19 @@ mod tests {
         assert!(matches!(early.close(), Some(Ahead::Missed(_))));
         assert!(read_all(&client).is_empty());
 
+        // A tree that does not load.
+        let early = Early::default();
+        let (client, ticket) = early_ticket(b"mode", false);
+        early.open(ticket);
+        early.answer(Err("a reason"), None, None);
+        assert!(matches!(early.close(), Some(Ahead::Missed(why)) if why.contains("a reason")));
+        assert!(read_all(&client).is_empty());
+
         // The settle returned first.
         let early = Early::default();
         let (client, ticket) = early_ticket(b"mode", false);
         early.open(ticket);
-        assert!(early.close().is_none());
+        assert!(matches!(early.close(), Some(Ahead::Late)));
         early_answer(&early, &workspace, store.path());
         assert!(early.close().is_none());
         assert!(read_all(&client).is_empty());

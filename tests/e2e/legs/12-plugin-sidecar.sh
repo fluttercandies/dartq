@@ -92,6 +92,41 @@ sidecar_same() {
   fi
 }
 
+# sidecar_switch PREFIX STATE_A STATE_B — with the library cache on, a
+# live daemon over lib/a.dart switched to STATE_B and back to STATE_A
+# twice after a seed run: every run reports dart analyze's set. Prints
+# nothing; the events of the switches back are left in the log.
+sidecar_switch() {
+  local prefix="$1" state_a="$2" state_b="$3" round
+  sidecar_stop_daemons
+  wf "$ws/lib/a.dart" "$state_a"
+  history_clear
+  dq "$prefix-seed" "${env_lib[@]}"
+  early_settled || true
+  wf "$ws/lib/a.dart" "$state_b"
+  history_clear
+  dq "$prefix-b0" "${env_lib[@]}"
+  early_settled || true
+  : >"$EVIDENCE/$prefix-events.log"
+  for round in 1 2; do
+    wf "$ws/lib/a.dart" "$state_a"
+    history_clear
+    oracle "$prefix-oracle-a$round"
+    dq "$prefix-a$round" "${env_lib[@]}"
+    sidecar_same "$prefix-oracle-a$round" "$prefix-a$round" "$prefix: back to the first state ($round): the same set"
+    early_settled || true
+    history_events >>"$EVIDENCE/$prefix-events.log"
+    wf "$ws/lib/a.dart" "$state_b"
+    history_clear
+    oracle "$prefix-oracle-b$round"
+    dq "$prefix-b$round" "${env_lib[@]}"
+    sidecar_same "$prefix-oracle-b$round" "$prefix-b$round" "$prefix: back to the edited state ($round): the same set"
+    early_settled || true
+    history_events >>"$EVIDENCE/$prefix-events.log"
+  done
+  wf "$ws/lib/a.dart" "$state_a"
+}
+
 legs_12_run() {
   leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, member plugins refused, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
@@ -447,6 +482,24 @@ var foo3 = 3;
   assert_contains "$(cat "$EVIDENCE/sc-plugin.out")" "Never name a variable foo" \
     "the rebuilt host reports the edited rule"
 
+  # The library cache on, a live daemon: a file switched between two
+  # states it analyzed is answered ahead of the settle, the plugin's rows
+  # (present in one state, absent in the other) included.
+  local -a env_lib=(env "DARTQ_DART=$dart" DARTQ_LIBRARY_CACHE=1)
+  local switch_a switch_b='var plainSwitched = 1;
+'
+  switch_a="$(cat "$ws/lib/a.dart")
+"
+  sidecar_switch sc-early "$switch_a" "$switch_b"
+  assert_contains "$(cat "$EVIDENCE/sc-early-oracle-a1.out")" "no_foo" "the first state has the plugin's row"
+  if [ "$(grep -c 'ahead of the settle (.*the settled answer matched)' "$EVIDENCE/sc-early-events.log")" = 4 ] &&
+    ! grep -q 'the settled answer differed\|the settle did not answer' "$EVIDENCE/sc-early-events.log"; then
+    ok "each switch back was answered ahead of the settle, as it settled"
+  else
+    bad "each switch back was answered ahead of the settle, as it settled" \
+      "$(grep 'settle' "$EVIDENCE/sc-early-events.log" | tail -4)"
+  fi
+
   # Plugin code that reads the clock: the rebuilt host runs without the
   # result cache, and still answers the oracle's set.
   printf '// DateTime.now() would make the rules time-dependent.\n' >>"$ws/tools/probe_lints/lib/main.dart"
@@ -460,6 +513,17 @@ var foo3 = 3;
   else
     bad "a plugin reading the clock runs without the result cache" "$(err_of sc-clock | tail -3)"
   fi
+
+  # A host whose plugin code reads the clock records no input that pins
+  # its rows: a live daemon never answers ahead of its settle.
+  sidecar_switch sc-clock-early "$switch_a" "$switch_b"
+  if grep -q 'ahead of the settle' "$EVIDENCE/sc-clock-early-events.log"; then
+    bad "a host reading the clock is never answered ahead of the settle" \
+      "$(grep 'ahead of the settle' "$EVIDENCE/sc-clock-early-events.log" | tail -2)"
+  else
+    ok "a host reading the clock is never answered ahead of the settle"
+  fi
+  sidecar_stop_daemons
 
   # The hosts are a cache face of their own.
   "$DARTQ" cache stats >"$EVIDENCE/sc-cache.out" 2>&1
