@@ -2,7 +2,8 @@
 # rss-watch-test.sh — checks scripts/lib/rss-watch.sh on this machine: a
 # process the watched command detaches (its own process group, reparented
 # to PID 1) is counted, killed at the cap, and stopped when the command
-# ends. Exit 0 when every check holds.
+# ends; a process given the leader's pid again is not taken for it. Exit 0
+# when every check holds.
 set -u -o pipefail
 cd "$(dirname "$0")/../.." || exit 2
 . scripts/lib/rss-watch.sh
@@ -57,5 +58,23 @@ check "a tree over the cap is killed (137)" '[ "$status" = 137 ]'
 check "the log records the kill" 'grep -q "^WATCHDOG_KILL cap_kib=102400$" "$work/cap.log"'
 sleep 0.5
 check "the detached child is killed with it" '! alive "$work/cap.pid"'
+
+# Another process under the leader's pid (a pid handed out again once the
+# leader exited) is not taken for it: neither it, nor what descends from
+# it, nor the session it leads counts, while the leader itself does.
+bash -c 'sleep 30 & wait' &
+stranger=$!
+python3 -c 'import os, time; os.setsid(); time.sleep(30)' &
+leader=$!
+sleep 0.5
+tree() { set -- $(rss_tree "$@"); shift; echo "$#"; }
+check "the leader and its child count" '[ "$(tree "$stranger" "$(rss_ident "$stranger")")" = 2 ]'
+check "another process under its pid counts for nothing" '[ "$(tree "$stranger" "1 Thu Jan  1 00:00:00 1970")" = 0 ]'
+check "a session another process leads under its pid counts for nothing" \
+    '[ "$(tree "$leader" "1 Thu Jan  1 00:00:00 1970")" = 0 ]'
+check "the session its leader leads counts" '[ "$(tree "$leader" "$(rss_ident "$leader")")" = 1 ]'
+pkill -P "$stranger" 2>/dev/null
+kill "$stranger" "$leader" 2>/dev/null
+wait 2>/dev/null
 
 [ "$fails" = 0 ]
