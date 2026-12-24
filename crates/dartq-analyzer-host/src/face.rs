@@ -114,6 +114,15 @@ pub struct Legs {
     /// `off (<reason>)`; `None` when the workspace configures no plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar: Option<String>,
+    /// How many early answers of the daemon's life the settle that
+    /// followed contradicted — each a library cache bug, its entries
+    /// dropped (the events log has the details).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub early_differed: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 /// The counts the client needs to finish the run beside the rendered

@@ -391,6 +391,37 @@ pub(crate) fn persist(
     Ok(written)
 }
 
+/// Drops the entries `workspace` is looked up by under `mode` from its
+/// pack: entries an answer was found to contradict the server with must
+/// not answer again. Returns how many there were.
+pub(crate) fn forget(
+    root: &Path,
+    workspace: &Workspace,
+    mode: &[u8],
+) -> Result<usize, Uncacheable> {
+    let _lock = lock(&root.join("packs")).map_err(|_| Uncacheable::new("the pack lock"))?;
+    let Some(mut pack) = Pack::read(root, workspace) else {
+        return Ok(0);
+    };
+    let dropped = std::iter::once(keyed(&workspace.inputs_key, mode, "i"))
+        .chain(
+            workspace
+                .libraries
+                .iter()
+                .map(|library| keyed(&library.key, mode, "l")),
+        )
+        .filter(|key| pack.entries.remove(key).is_some())
+        .count();
+    if dropped > 0 {
+        let mut value = serde_json::to_value(&pack).expect("a pack serializes");
+        unbase(&mut value, &workspace.base.display().to_string())?;
+        let text = serde_json::to_string(&value).expect("a pack serializes");
+        write(&Pack::path(root, &workspace.shape), text.as_bytes())
+            .map_err(|_| Uncacheable::new("the pack write"))?;
+    }
+    Ok(dropped)
+}
+
 /// The placeholder as a decoded string.
 const PLACEHOLDER_TEXT: &str = "\u{0}dartq-base\u{0}/";
 

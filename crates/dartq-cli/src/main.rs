@@ -4553,12 +4553,21 @@ fn parse_file_selector(text: &str) -> Result<dartq_commands::explain::FileSelect
     })
 }
 
-/// The `--stats` line of the official path's plugin sidecar — `on` with
-/// its host, or `off` with the reason the main server runs the plugins;
-/// nothing when the workspace configures none.
+/// The `--stats` lines the daemon's legs carry: the official path's
+/// plugin sidecar — `on` with its host, or `off` with the reason the main
+/// server runs the plugins; nothing when the workspace configures none —
+/// and the early answers its settle contradicted, when there were any.
 fn print_sidecar(legs: Option<&dartq_analyzer_host::Legs>) {
-    if let Some(sidecar) = legs.and_then(|legs| legs.sidecar.as_deref()) {
+    let Some(legs) = legs else { return };
+    if let Some(sidecar) = legs.sidecar.as_deref() {
         eprintln!("dartq analyze: plugin sidecar {sidecar}");
+    }
+    if legs.early_differed > 0 {
+        eprintln!(
+            "dartq analyze: warning: {} early answers of this daemon differed from their settle \
+             (a library cache bug: the entries were dropped; the events log has the details)",
+            legs.early_differed
+        );
     }
 }
 
@@ -6088,6 +6097,7 @@ mod tests {
             diagnostics: 5,
             max_rss_bytes: 1 << 20,
             sidecar: None,
+            early_differed: 0,
         };
         write_official_metrics(
             &path,

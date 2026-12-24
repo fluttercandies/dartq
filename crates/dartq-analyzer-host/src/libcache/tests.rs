@@ -794,3 +794,47 @@ fn concurrent_persists_lose_no_entry() {
         );
     }
 }
+
+/// An entry found to contradict the server is dropped with the rest of
+/// its tree's under that mode: the next probe misses (an inconsistent
+/// entry, injected here, never answers again), other modes' entries
+/// stay, and a later persist writes the tree afresh.
+#[test]
+fn a_forgotten_tree_misses_until_written_again() {
+    let mut fixture = Fixture::new();
+    let store = tempfile::tempdir().expect("store");
+    let workspace = fixture.load().expect("cacheable");
+    let a = workspace.base.join("pkg/lib/a.dart");
+    let map = |message: &str| {
+        vec![CachedFile {
+            path: a.display().to_string().into(),
+            rows: vec![row(&a, message, None)],
+            served: true,
+        }]
+    };
+    super::persist(store.path(), &workspace, b"mode", map("injected")).expect("persist");
+    super::persist(store.path(), &workspace, b"other", map("right")).expect("persist");
+    assert!(matches!(
+        super::probe(store.path(), &workspace, b"mode"),
+        Probe::Hit(_)
+    ));
+    let dropped = super::forget(store.path(), &workspace, b"mode").expect("forget");
+    assert_eq!(dropped, workspace.libraries.len() + 1);
+    assert!(matches!(
+        super::probe(store.path(), &workspace, b"mode"),
+        Probe::Miss(_)
+    ));
+    assert!(matches!(
+        super::probe(store.path(), &workspace, b"other"),
+        Probe::Hit(_)
+    ));
+    assert_eq!(
+        super::forget(store.path(), &workspace, b"mode").expect("forget"),
+        0
+    );
+    super::persist(store.path(), &workspace, b"mode", map("right")).expect("persist");
+    let Probe::Hit(hit) = super::probe(store.path(), &workspace, b"mode") else {
+        panic!("written afresh");
+    };
+    assert_eq!(sorted(hit), sorted(map("right")));
+}

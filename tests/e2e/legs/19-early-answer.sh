@@ -5,6 +5,8 @@
 # with the rows `dart analyze` reports, the events log names the early
 # answer, and the settled answer the daemon renders after it matched it.
 # Two clients asking at once after a switch both get the oracle's rows.
+# An entry injected into the library cache that answers early is
+# contradicted by the settle: reported as a bug, dropped, never again.
 #
 # Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
 # SKIP.
@@ -128,6 +130,49 @@ int b() => a() + 1;
 "
   early_check h-bad-again "the hard-linked file written outside the tree again"
   history_events >>"$EVIDENCE/r19-events.log"
+
+  # An inconsistent entry, injected into the pack: the early answer it
+  # gives is contradicted by the settle, which the events log reports as
+  # a bug, the entries of that tree are dropped, and the next switch to
+  # that state answers dart analyze's rows again — never the injected one.
+  wf "$EARLY_APP/lib/a.dart" "$state_a"
+  early_check inj-a "the first state before the injection"
+  local pack injected=0
+  for pack in "$XDG_CACHE_HOME"/dartq/analyzer/libraries/packs/*.json; do
+    [ -f "$pack" ] || continue
+    grep -q "can't be returned" "$pack" || continue
+    perl -pi -e "s/can't be returned/is an injected row/g" "$pack"
+    injected=1
+  done
+  assert_eq "$injected" 1 "the edited state's entry is in a pack to inject into"
+  wf "$EARLY_APP/lib/a.dart" "$state_b"
+  history_clear
+  run_dartq_in r19-inj-b "$EARLY_APP" analyze --format json . >/dev/null
+  early_settled
+  history_events >"$EVIDENCE/r19-inj-events.log"
+  assert_contains "$(cat "$EVIDENCE/r19-inj-b.out")" "is an injected row" \
+    "the injected entry answered ahead of the settle"
+  if grep -q 'BUG: the early answer differed from the settled one (.*is an injected row' "$EVIDENCE/r19-inj-events.log" &&
+    grep -q 'library cache dropped [1-9][0-9]* entries of the contradicted tree' "$EVIDENCE/r19-inj-events.log"; then
+    ok "the contradicted early answer is reported as a bug and its entries dropped"
+  else
+    bad "the contradicted early answer is reported as a bug and its entries dropped" \
+      "$(grep -E 'BUG|dropped|ahead of the settle' "$EVIDENCE/r19-inj-events.log" | tail -3)"
+  fi
+  wf "$EARLY_APP/lib/a.dart" "$state_a"
+  early_check inj-a2 "the first state after the injection"
+  wf "$EARLY_APP/lib/a.dart" "$state_b"
+  early_check inj-b2 "the edited state after the injection"
+  early_answered "the edited state after the injection"
+  if grep -q "is an injected row" "$EVIDENCE/r19-inj-b2.out"; then
+    bad "the injected row never answers again" "$(head -c 300 "$EVIDENCE/r19-inj-b2.out")"
+  else
+    ok "the injected row never answers again"
+  fi
+  history_clear
+  run_dartq_in r19-inj-stats "$EARLY_APP" analyze --stats --format json . >/dev/null
+  assert_contains "$(err_of r19-inj-stats)" "1 early answers of this daemon differed from their settle" \
+    "--stats reports the contradicted early answer"
 
   # Two clients at once after a switch.
   wf "$EARLY_APP/lib/a.dart" "$state_a"

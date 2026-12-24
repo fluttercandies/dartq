@@ -596,9 +596,14 @@ struct Host {
     /// The in-flight ask's start, and whether it carried `metrics`.
     asked: (Instant, bool),
     /// What the capture thread already answered the in-flight ask with
-    /// ([`Early`]), and how long after the ask's start: the ask sends
-    /// nothing more.
-    early: Option<(crate::server::Wire, u64)>,
+    /// ([`Early`]): the ask sends nothing more.
+    early: Option<Box<Answered>>,
+    /// The mode of library cache entries an early answer contradicted the
+    /// settle with: the capture's tree drops them ([`Host::live_persist`]).
+    contradicted: Option<Vec<u8>>,
+    /// How many early answers of this daemon's life the settle
+    /// contradicted — each a library cache bug — for `--stats`.
+    early_differed: u64,
     /// The [`crate::snapshot::tree_digest`] of the roots as the live
     /// server last read them, while that server runs analyzer plugins
     /// itself; `None` otherwise.
@@ -719,6 +724,8 @@ impl Host {
             capturing: None,
             asked: (Instant::now(), false),
             early: None,
+            contradicted: None,
+            early_differed: 0,
             plugin_tree: None,
             record_saved: None,
             pending_record: None,
@@ -1137,15 +1144,23 @@ impl Host {
                 self.ask_legs.total_ms =
                     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 self.ask_legs.sidecar = self.sidecar.status();
+                self.ask_legs.early_differed = self.early_differed;
                 reply
             }
             Err(error) => Reply::Answer(Answer::Fault(format!("unreadable request: {error}"))),
         };
         match self.early.take() {
-            Some((wire, ms)) => self.files.event(&format!(
-                "dartq analyze: answered from the library cache ahead of the settle ({ms} ms; {})",
-                settled_verdict(&wire, &reply)
-            )),
+            Some(early) => {
+                let settled = Settled::of(&early.wire, &reply);
+                self.files.event(&format!(
+                    "dartq analyze: answered from the library cache ahead of the settle ({} ms; {})",
+                    early.ms,
+                    settled.text()
+                ));
+                if let (Settled::Differed, Reply::Wire(wire)) = (settled, &reply) {
+                    self.contradict(&early, wire);
+                }
+            }
             None => {
                 if metrics {
                     send_reply(
@@ -1517,6 +1532,31 @@ impl Host {
         });
     }
 
+    /// An early answer the settle contradicted: the library cache entries
+    /// that answered it hold rows the server does not report, a bug. The
+    /// events log names it with how the two answers differ; the entries
+    /// are dropped once the capture is joined (and written afresh from
+    /// the settle when the tree held still), the answered-turn record of
+    /// the same key now, which a hit of those entries may have written.
+    fn contradict(&mut self, early: &Answered, settled: &crate::server::Wire) {
+        self.early_differed += 1;
+        self.files.event(&format!(
+            "dartq analyze: BUG: the early answer differed from the settled one ({}); \
+             its library cache entries and answer record are dropped",
+            answer_diff(early.wire.pieces(), settled.pieces())
+        ));
+        let key = record_key(
+            &self.spec,
+            &self.roots(),
+            &early.aims,
+            early.face.as_ref(),
+            &early.mode,
+        );
+        let _ = std::fs::remove_file(record_path(&self.spec.cache_dir(), &key));
+        self.record_saved = None;
+        self.contradicted = Some(early.mode.clone());
+    }
+
     /// Closes the capture's early answer once the settle is over: from
     /// here on only the ask writes to the client, unless the capture
     /// thread answered it already.
@@ -1525,7 +1565,7 @@ impl Host {
             return;
         };
         match capturing.early.close() {
-            Some(Ahead::Answered(wire, ms)) => self.early = Some((wire, ms)),
+            Some(Ahead::Answered(answered)) => self.early = Some(answered),
             Some(Ahead::Missed(why)) => self.files.event(&format!(
                 "dartq analyze: library cache miss ahead of the settle ({why})"
             )),
@@ -1551,6 +1591,21 @@ impl Host {
             self.facts = facts;
             (digest, loaded)
         });
+        if let Some(mode) = self.contradicted.take()
+            && let Some((_, Ok(workspace))) = &captured
+        {
+            let dropped = crate::libcache::forget(&crate::libcache::root(), workspace, &mode);
+            self.live_saved = None;
+            self.files.event(&match dropped {
+                Ok(dropped) => format!(
+                    "dartq analyze: library cache dropped {dropped} entries of the contradicted tree"
+                ),
+                Err(why) => format!(
+                    "dartq analyze: library cache could not drop the contradicted tree ({})",
+                    why.0
+                ),
+            });
+        }
         // A cold arm's server (no baseline yet) wrote through its capture.
         if !self.libraries || !due || !self.freshness.primed() {
             return;
@@ -3262,11 +3317,21 @@ struct Ticket {
 
 /// The early answer's outcome, for the ask's events log.
 enum Ahead {
-    /// The client got this wire, the given milliseconds after its ask.
-    Answered(crate::server::Wire, u64),
+    Answered(Box<Answered>),
     Missed(String),
     /// The settle returned before the thread had looked the tree up.
     Late,
+}
+
+/// An early answer the client got: the wire, how many milliseconds
+/// after its ask, and the mode, aims and face it was looked up and
+/// rendered under.
+struct Answered {
+    wire: crate::server::Wire,
+    ms: u64,
+    mode: Vec<u8>,
+    aims: Vec<crate::Aim>,
+    face: Option<Face>,
 }
 
 impl Early {
@@ -3357,7 +3422,13 @@ impl Early {
                 // The ask's own later frames (notes of a restart, the
                 // settled answer) can no longer reach the client.
                 let _ = ticket.client.shutdown(std::net::Shutdown::Write);
-                Ahead::Answered(wire, ms)
+                Ahead::Answered(Box::new(Answered {
+                    wire,
+                    ms,
+                    mode: ticket.mode,
+                    aims: ticket.aims,
+                    face: ticket.face,
+                }))
             }
             Err(why) => Ahead::Missed(why),
         });
@@ -3365,12 +3436,53 @@ impl Early {
 }
 
 /// How the settled answer compares with the early one the client got.
-fn settled_verdict(early: &crate::server::Wire, settled: &Reply) -> &'static str {
-    match settled {
-        Reply::Wire(wire) if wire.pieces() == early.pieces() => "the settled answer matched",
-        Reply::Wire(_) => "the settled answer differed",
-        Reply::Answer(_) => "the settle did not answer",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    Matched,
+    Differed,
+    NoAnswer,
+}
+
+impl Settled {
+    fn of(early: &crate::server::Wire, settled: &Reply) -> Self {
+        match settled {
+            Reply::Wire(wire) if wire.pieces() == early.pieces() => Self::Matched,
+            Reply::Wire(_) => Self::Differed,
+            Reply::Answer(_) => Self::NoAnswer,
+        }
     }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Matched => "the settled answer matched",
+            Self::Differed => "the settled answer differed",
+            Self::NoAnswer => "the settle did not answer",
+        }
+    }
+}
+
+/// How two answers' bytes differ, for the events log: their sizes and
+/// the first difference, in the rendered bytes unless only the header
+/// differs, with some context on each side (escaped: one log line).
+fn answer_diff(early: (&[u8], &[u8]), settled: (&[u8], &[u8])) -> String {
+    let (part, a, b) = if early.1 == settled.1 {
+        ("header", early.0, settled.0)
+    } else {
+        ("answer", early.1, settled.1)
+    };
+    let at = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let from = at.saturating_sub(60);
+    let window = |bytes: &[u8]| {
+        let to = bytes.len().min(at + 240);
+        String::from_utf8_lossy(&bytes[from.min(to)..to]).into_owned()
+    };
+    format!(
+        "{} bytes early, {} settled; the {part} first differs at byte {at}: early {:?}, settled {:?}",
+        early.0.len() + early.1.len(),
+        settled.0.len() + settled.1.len(),
+        window(a),
+        window(b),
+    )
 }
 
 /// The event of a probe skipped for a plugin host whose rows its tag
@@ -5238,9 +5350,10 @@ mod tests {
         early.open(ticket);
         assert!(early.opened());
         early_answer(&early, &workspace, store.path());
-        let Some(Ahead::Answered(wire, _)) = early.close() else {
+        let Some(Ahead::Answered(answered)) = early.close() else {
             panic!("an answered hit");
         };
+        let wire = answered.wire;
         assert!(early.close().is_none(), "the outcome is handed over once");
         // The ask's own frames after the answer: a fault, a note.
         send_reply(
@@ -5346,18 +5459,25 @@ mod tests {
     fn the_settled_answer_is_held_to_the_early_one() {
         let line = |text: &str| crate::server::Wire::Line(Arc::from(text.as_bytes()));
         let early = line("{\"Report\":1}\n");
-        let verdict = |reply: Reply| settled_verdict(&early, &reply);
+        let verdict = |reply: Reply| Settled::of(&early, &reply);
         assert_eq!(
             verdict(Reply::Wire(line("{\"Report\":1}\n"))),
-            "the settled answer matched"
+            Settled::Matched
         );
         assert_eq!(
             verdict(Reply::Wire(line("{\"Report\":2}\n"))),
-            "the settled answer differed"
+            Settled::Differed
+        );
+        assert_eq!(verdict(Reply::Answer(Answer::Yield)), Settled::NoAnswer);
+        assert_eq!(
+            answer_diff((b"{1}\n", b"[a, b]\n"), (b"{2}\n", b"[a, c, d]\n")),
+            "11 bytes early, 14 settled; the answer first differs at byte 4: \
+             early \"[a, b]\\n\", settled \"[a, c, d]\\n\""
         );
         assert_eq!(
-            verdict(Reply::Answer(Answer::Yield)),
-            "the settle did not answer"
+            answer_diff((b"{1}\n", b"[]\n"), (b"{2}\n", b"[]\n")),
+            "7 bytes early, 7 settled; the header first differs at byte 1: \
+             early \"{1}\\n\", settled \"{2}\\n\""
         );
     }
 }

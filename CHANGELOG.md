@@ -104,6 +104,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment, processes, the network, randomness), or an ask that runs
   the idle verification walk. The events log names each early answer and
   whether the settled answer matched it.
+  A settled answer that differs from the early one is reported as a bug:
+  the events log says how the two differ, the library cache entries of
+  that tree are dropped (and written afresh from the settle) along with
+  the answered-turn record of the same key, so they never answer again,
+  and `--stats` warns with the count over the daemon's life.
 - A live resident daemon's ask re-stats the pinned inputs (the pub-cache
   packages and the SDK's `lib/`) without listing their folders again:
   a folder whose mtime, ctime and inode still hold has the entries it
