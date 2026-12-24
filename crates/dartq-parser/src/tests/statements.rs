@@ -1084,3 +1084,149 @@ fn assert_expression_in_constant_pattern_keeps_the_reference() {
     );
     assert_eq!(p.listener.sends, 0);
 }
+
+// —— unterminated prefixed declarations (dart-lang/sdk#53964) ——————————————
+
+/// The UTF-16 offset of `needle`'s first occurrence (ASCII fixtures).
+fn offset(source: &str, needle: &str) -> u32 {
+    u32::try_from(source.find(needle).expect("needle")).expect("small fixture")
+}
+
+/// How often the log carries `event`.
+fn count(c: &Collector, event: (&str, &str)) -> usize {
+    c.log.iter().filter(|got| **got == event).count()
+}
+
+/// `x.` above `await y.foo();` parses as `x.await y` plus a synthetic `;`
+/// (the one report, at `y`), and the rewrite reads it back as `x.<empty>;`
+/// followed by `await y.foo();` — no declaration survives.
+#[test]
+fn prefixed_declaration_typed_await_reads_as_two_statements() {
+    let source = "void f() async {\n  x.\n  await y.foo();\n}\n";
+    let c = parse(source);
+    let y = offset(source, "y.");
+    assert_eq!(c.errors, [("expected_token".to_owned(), y, y + 1)]);
+    assert_eq!(
+        count(&c, ("begin", "variables_declaration")),
+        0,
+        "{:?}",
+        c.log
+    );
+    assert_eq!(
+        count(&c, ("handle", "expression_statement")),
+        2,
+        "{:?}",
+        c.log
+    );
+    // `x` and `y` read as expressions; the selector is the zero-width
+    // synthetic name, and `await` itself is never a name.
+    let x = offset(source, "x.");
+    assert!(
+        c.idents
+            .iter()
+            .any(|(ctx, s, _, _)| ctx == "Expression" && *s == x)
+    );
+    assert!(
+        c.idents
+            .iter()
+            .any(|(ctx, s, _, _)| ctx == "Expression" && *s == y)
+    );
+    let await_at = offset(source, "await");
+    assert!(
+        c.idents
+            .iter()
+            .any(|(ctx, s, e, _)| ctx == "ExpressionContinuation" && *s == await_at && *e == *s)
+    );
+    assert!(
+        c.idents
+            .iter()
+            .all(|(_, s, e, _)| *s != await_at || *e == *s),
+        "{:?}",
+        c.idents
+    );
+}
+
+/// `x.foo` above `await y.bar();` parses as `x.foo await` plus a synthetic
+/// `;`: the declaration's reports stay, and the rewrite keeps `x.foo;`,
+/// drops the `await`, and resumes at `y.bar();`.
+#[test]
+fn prefixed_declaration_named_await_drops_the_name() {
+    let source = "void f() async {\n  x.foo\n  await y.bar();\n}\n";
+    let c = parse(source);
+    let await_at = offset(source, "await");
+    let mut codes = c.error_codes();
+    codes.sort();
+    assert_eq!(
+        codes,
+        ["async_keyword_used_as_identifier", "expected_token"]
+    );
+    assert!(
+        c.errors
+            .iter()
+            .all(|(_, s, e)| (*s, *e) == (await_at, await_at + 5))
+    );
+    assert_eq!(
+        count(&c, ("begin", "variables_declaration")),
+        0,
+        "{:?}",
+        c.log
+    );
+    assert_eq!(
+        count(&c, ("handle", "expression_statement")),
+        2,
+        "{:?}",
+        c.log
+    );
+    let foo = offset(source, "foo");
+    assert!(
+        c.idents
+            .iter()
+            .any(|(ctx, s, _, _)| ctx == "ExpressionContinuation" && *s == foo)
+    );
+}
+
+/// The same rewrite for a plain name (`x.foo` above `bar();`): `bar` drops,
+/// `();` parses on its own.
+#[test]
+fn prefixed_declaration_named_identifier_drops_the_name() {
+    let source = "void f() {\n  x.foo\n  bar();\n}\n";
+    let c = parse(source);
+    let bar = offset(source, "bar");
+    assert_eq!(c.errors, [("expected_token".to_owned(), bar, bar + 3)]);
+    assert_eq!(
+        count(&c, ("begin", "variables_declaration")),
+        0,
+        "{:?}",
+        c.log
+    );
+    assert_eq!(
+        count(&c, ("handle", "expression_statement")),
+        2,
+        "{:?}",
+        c.log
+    );
+    assert!(
+        c.idents.iter().all(|(_, s, _, _)| *s != bar),
+        "{:?}",
+        c.idents
+    );
+}
+
+/// Outside the rewrite's shape the declaration stands: a written `;`, two
+/// variables, or an initializer after an `await` type name.
+#[test]
+fn prefixed_declarations_outside_the_rewrite_stay_declarations() {
+    for source in [
+        "void f() { x.foo bar; }",
+        "void f() { x.foo a, b }",
+        "void f() { x.await y = 1 }",
+    ] {
+        let c = parse(source);
+        assert_eq!(
+            count(&c, ("begin", "variables_declaration")),
+            1,
+            "{source}: {:?}",
+            c.log
+        );
+    }
+}

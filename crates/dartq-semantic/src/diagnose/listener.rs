@@ -4444,6 +4444,13 @@ impl ParserListener for DiagnoseListener<'_> {
                     engine.nsm_member_name(token);
                     engine.push_member(name, token.range);
                     engine.const_capture.selector_identifier(name, token.range);
+                } else if let Some(name) = engine.synthetic_name(token) {
+                    // A recovered `x.` keeps its receiver: the access
+                    // merges over the synthetic name (the analyzer's
+                    // `PrefixedIdentifier` with an `<empty>` identifier
+                    // still resolves `x`), and the nameless member itself
+                    // reports nothing.
+                    engine.push_member(name, token.range);
                 }
             }
             C::TypeReference | C::TypeReferenceContinuation => {

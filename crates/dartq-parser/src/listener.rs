@@ -1530,16 +1530,18 @@ pub struct NullListener;
 
 impl ParserListener for NullListener {}
 
-/// Error-counting listener for speculative parses (the `hasErrors` half of
-/// the official `canParseAsConditional`'s swapped-in `NullListener`): all
-/// events are dropped, recovery reports are counted.
+/// Error-collecting listener for speculative parses (the `hasErrors` half
+/// of the official `canParseAsConditional`'s swapped-in `NullListener`):
+/// all events are dropped, recovery reports are kept — a speculation whose
+/// diagnostics the real parse adopts replays them.
+#[derive(Default)]
 pub(crate) struct SpeculationListener {
-    /// Recovery reports seen so far.
-    pub(crate) errors: u32,
+    /// Recovery reports seen so far, in report order.
+    pub(crate) errors: Vec<(Message, Token, Token)>,
 }
 
 impl ParserListener for SpeculationListener {
-    fn handle_recoverable_error(&mut self, _: Message, _: Token, _: Token) {
-        self.errors += 1;
+    fn handle_recoverable_error(&mut self, message: Message, start: Token, end: Token) {
+        self.errors.push((message, start, end));
     }
 }

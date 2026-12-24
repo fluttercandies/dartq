@@ -23,7 +23,7 @@
 #![allow(clippy::semicolon_if_nothing_returned)]
 use dartq_scanner::{Keyword, KeywordStyle, TokenKind};
 
-use crate::cursor::TokenCursor;
+use crate::cursor::{CursorMark, TokenCursor};
 use crate::listener::{
     AssertKind, BlockKind, IdentifierContext, LoopState, ParserListener, PatternContext,
 };
@@ -784,7 +784,7 @@ impl<'s, L: ParserListener> Parser<'s, '_, '_, L> {
                 // `:` makes this a conditional expression, so `int? y = null;`
                 // keeps the declaration.
                 let lands_on_colon = {
-                    let mut spec_listener = crate::listener::SpeculationListener { errors: 0 };
+                    let mut spec_listener = crate::listener::SpeculationListener::default();
                     let mut spec = self.fork_for_speculation(&mut spec_listener);
                     spec.cursor.advance(); // `=`
                     let _ = spec.parse_expression_without_cascade();
@@ -863,6 +863,16 @@ impl<'s, L: ParserListener> Parser<'s, '_, '_, L> {
             }
         }
 
+        if !metadata_done
+            && no_modifiers
+            && late_kw.is_none()
+            && var_final_or_const.is_none()
+            && !for_parts
+            && matches!(type_info, TypeInfo::Prefixed)
+            && self.rewrite_unterminated_prefixed_declaration(before_type)
+        {
+            return ExprStmtOrDecl::Parsed;
+        }
         if !metadata_done {
             self.parse_metadata_star();
         }
@@ -915,6 +925,103 @@ impl<'s, L: ParserListener> Parser<'s, '_, '_, L> {
         }
         self.parse_variables_declaration_rest(true);
         ExprStmtOrDecl::Parsed
+    }
+
+    /// The analyzer's rewrite of a `p.t v` declaration whose `;` the parse
+    /// had to synthesize (`AstBuilder.endVariablesDeclaration`,
+    /// dart-lang/sdk#53964): a property access the user left unfinished on
+    /// the line above an `await` or a name reads as that declaration, and
+    /// the AST builder turns it back into the statements meant.
+    ///
+    /// - `x.` + `await y.foo();` parses as `x.await y;` — the type's name is
+    ///   the `await`: the statement becomes `x.<synthetic>;`, and the parse
+    ///   resumes at the `await`, so `await y.foo();` reads as written.
+    /// - `x.foo` + `await y.bar();` (or `bar();`) parses as `x.foo await;` —
+    ///   the variable is the `await` or a plain name: the statement becomes
+    ///   `x.foo;`, the variable (and any initializer) drops, and the parse
+    ///   resumes after the declaration.
+    ///
+    /// The parse diagnostics are the declaration's own (the analyzer
+    /// rewrites the AST, never the parser's reports): a speculative parse
+    /// of the declaration collects them and the real parse replays them.
+    /// Covers the plain shape the rewrite keys on: an identifier prefix, no
+    /// metadata or modifiers, one variable, and no initializer when the
+    /// parse resumes at the `await` (the analyzer re-inserts only the
+    /// `await` and the name there). Returns whether it rewrote; otherwise
+    /// nothing moved.
+    fn rewrite_unterminated_prefixed_declaration(&mut self, before_type: CursorMark) -> bool {
+        let prefix = TokenCursor::mark_pos(before_type);
+        let name = prefix + 3;
+        if self.cursor.peek_id() as usize != name
+            || self.kind_at(prefix) != TokenKind::Identifier
+            || self.kind_at(prefix + 1) != TokenKind::Period
+        {
+            return false;
+        }
+        let await_type = self.kind_at(prefix + 2) == TokenKind::Keyword(Keyword::Await);
+        let named = self.kind_at(prefix + 2) == TokenKind::Identifier
+            && matches!(
+                self.kind_at(name),
+                TokenKind::Identifier | TokenKind::Keyword(Keyword::Await)
+            );
+        if !await_type && !named {
+            return false;
+        }
+        let mut speculation = crate::listener::SpeculationListener::default();
+        let resume = {
+            let mut spec = self.fork_for_speculation(&mut speculation);
+            spec.cursor.reset(before_type);
+            let _ = TypeInfo::Prefixed.parse_type(&mut spec);
+            let initialized = spec.cursor.look_kind(1) == TokenKind::Eq;
+            spec.parse_optionally_initialized_identifier();
+            if matches!(spec.peek_kind(), TokenKind::Comma | TokenKind::Semicolon)
+                || (await_type && initialized)
+            {
+                return false;
+            }
+            let _ = spec.ensure_semicolon();
+            let resume = spec.cursor.peek_id();
+            if spec.is_bailed() || resume as usize >= spec.table.len() {
+                return false;
+            }
+            resume
+        };
+        for (message, start, end) in speculation.errors {
+            if start == end {
+                self.report(message, start);
+            } else {
+                self.report_with_end(message, start, end);
+            }
+        }
+
+        // `x.foo;` / `x.<synthetic>;` — the expression statement's events,
+        // as the expression parse emits them for a name selector.
+        self.cursor.reset(before_type);
+        let begin = self.peek_span();
+        let _ = self.parse_primary(IdentifierContext::Expression);
+        let dot = self.peek_span();
+        self.cursor.advance();
+        if await_type {
+            let at = self.peek_span().range.offset;
+            let _ = self.cursor.insert_synthetic(TokenKind::Identifier, at);
+        }
+        let left = self.parse_primary(IdentifierContext::ExpressionContinuation);
+        self.listener.handle_dot_access(dot, left, false);
+        let at = self.peek_span().range.offset;
+        let semicolon = self.cursor.insert_synthetic(TokenKind::Semicolon, at);
+        self.cursor.advance();
+        let semicolon = self.span_of(semicolon);
+        self.listener.handle_expression_statement(begin, semicolon);
+        if !await_type {
+            // Past the declaration, its last token consumed — where the
+            // official parse continues from the declaration's `;`.
+            let last = resume - 1;
+            if last as usize > self.cursor.real_pos() {
+                self.cursor.jump_to(last);
+            }
+            self.cursor.advance();
+        }
+        true
     }
 
     /// Official `parseVariablesDeclarationRest`.

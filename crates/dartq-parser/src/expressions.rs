@@ -188,14 +188,14 @@ impl<L: ParserListener> Parser<'_, '_, '_, L> {
     /// forked parser (events dropped, stream untouched), so the caller can
     /// re-parse the winning reading for real.
     pub(crate) fn can_parse_as_conditional(&mut self) -> bool {
-        let mut spec_listener = crate::listener::SpeculationListener { errors: 0 };
+        let mut spec_listener = crate::listener::SpeculationListener::default();
         let mut spec = self.fork_for_speculation(&mut spec_listener);
         spec.cursor.advance(); // the `?` itself
         let _ = spec.parse_expression_without_cascade();
-        if spec.listener.errors == 0 && spec.peek_kind() == TokenKind::Colon {
+        if spec.listener.errors.is_empty() && spec.peek_kind() == TokenKind::Colon {
             spec.cursor.advance();
             let _ = spec.parse_expression_without_cascade();
-            if spec.listener.errors == 0 {
+            if spec.listener.errors.is_empty() {
                 return true;
             }
         }
@@ -1057,7 +1057,7 @@ impl<L: ParserListener> Parser<'_, '_, '_, L> {
             // progress without errors and stopped at a clean follower
             // (:6943-6966).
             let accepted = {
-                let mut spec_listener = crate::listener::SpeculationListener { errors: 0 };
+                let mut spec_listener = crate::listener::SpeculationListener::default();
                 let mut spec = self.fork_for_speculation(&mut spec_listener);
                 spec.currently_recovering = true;
                 spec.cursor.advance();
@@ -1077,7 +1077,7 @@ impl<L: ParserListener> Parser<'_, '_, '_, L> {
                         | TokenKind::Eof
                 ) || (is_identifier(spec.peek_kind())
                     && written_out_candidates(spec.cursor.lexeme(spec.peek_id())).is_some());
-                progressed && spec.listener.errors == 0 && follower_ok
+                progressed && spec.listener.errors.is_empty() && follower_ok
             };
             if accepted {
                 self.report(

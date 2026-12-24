@@ -419,6 +419,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`() => Box(child: pick(x) ? make(x) : x)`) folded the wrong operands:
   `non_const_call_to_literal_constructor` was reported for a creation
   whose arguments are not constant, or the run panicked (exit 4).
+- The in-process engine (`--engine`) reads a property access left
+  unfinished above an `await` or a name as `dart analyze` does. `x.` above
+  `await y.foo();` (and `x.foo` above `await y.bar();` or `bar();`) parses
+  as a declaration of a variable whose `;` is missing, which the analyzer
+  turns back into the statements meant: the access, then the `await`
+  expression or the rest of the line. The engine kept the declaration, so
+  it reported `undefined_identifier_await`, `undefined_class` and
+  `unused_local_variable` where `dart analyze` reports `x` and `y`
+  undefined.
 
 ## [0.1.38] - 2026-12-22
 
