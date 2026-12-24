@@ -493,6 +493,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   across the switch. Absence and any other failure now fingerprint apart,
   on the host's side and dartq's alike; an inputs file of the earlier
   format pins nothing.
+- The in-process engine (`--engine`) parses a class member like
+  `var get b, c;` as `dart analyze` does: a getter `b`, an
+  `expected_class_member` at the `,` and a field `c`, where it recovered
+  an operator member named `,` and reported `invalid_operator`,
+  `missing_keyword_operator` and `missing_method_parameters` instead.
 
 ## [0.1.38] - 2026-12-22
 
