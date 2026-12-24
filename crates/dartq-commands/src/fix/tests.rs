@@ -2396,7 +2396,7 @@ fn bom_files_patch_past_the_bom() {
             "{file}: {outcomes:?}"
         );
         assert_eq!(patched, expected, "{file}");
-        // The run offers one line ignore per line and code: the first file's.
+        // Each file gets its own line-1 ignore row.
         if let Some(ignore) = set.fixes.iter().find(|fix| {
             fix.role == FixRole::IgnoreLine
                 && fix.edit.replacement == "// ignore: unnecessary_new\n"
@@ -2410,7 +2410,55 @@ fn bom_files_patch_past_the_bom() {
             );
         }
     }
-    assert_eq!(ignored, 1, "one line-1 ignore row");
+    assert_eq!(ignored, 2, "a line-1 ignore row per file");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The ignore offers dedup per file: two files reporting the same code
+/// on the same line each get their own line and file rows, while a line
+/// reporting the code twice still gets one of each. Applying a file's
+/// ignore rows writes that file's comments only.
+#[test]
+fn ignore_offers_dedup_per_file() {
+    let root = std::env::temp_dir().join(format!("dq_fix_ignore_dedup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    std::fs::write(
+        root.join("analysis_options.yaml"),
+        "linter:\n  rules:\n    - unnecessary_new\n",
+    )
+    .expect("options file");
+    let single = "class B {}\nvar a = new B();\n";
+    let twice = "class B {}\nvar a = new B(), b = new B();\n";
+    std::fs::write(root.join("a.dart"), single).expect("write a");
+    std::fs::write(root.join("b.dart"), twice).expect("write b");
+
+    let mut hosts = PluginHosts::empty();
+    let sets = collect_set(std::slice::from_ref(&root), &mut hosts, None).expect("collect");
+    for (file, source, lints) in [("a.dart", single, 1), ("b.dart", twice, 2)] {
+        let set = sets
+            .iter()
+            .find(|set| set.path.ends_with(file))
+            .unwrap_or_else(|| panic!("{file} carries rows: {sets:?}"));
+        let count = |role| set.fixes.iter().filter(|fix| fix.role == role).count();
+        assert_eq!(count(FixRole::Primary), lints, "{file}");
+        assert_eq!(count(FixRole::IgnoreLine), 1, "{file}");
+        assert_eq!(count(FixRole::IgnoreFile), 1, "{file}");
+        let edits: Vec<Edit> = set
+            .fixes
+            .iter()
+            .filter(|fix| fix.role == FixRole::IgnoreLine)
+            .map(|fix| fix.edit.clone())
+            .collect();
+        let (patched, outcomes) = apply_file_text(source, &edits);
+        assert_eq!(outcomes, [EditOutcome::Applied], "{file}");
+        let (head, tail) = source.split_once('\n').expect("two lines");
+        assert_eq!(
+            patched,
+            format!("{head}\n// ignore: unnecessary_new\n{tail}"),
+            "{file}"
+        );
+    }
     std::fs::remove_dir_all(&root).ok();
 }
 

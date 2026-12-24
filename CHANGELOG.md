@@ -323,6 +323,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `flutter.assets` file no longer restarts the resident daemon's
   analysis server or refuses the IDE session: only a folder holding a
   file of the asset's name can change what the validator finds.
+- `dartq fix` offers the `// ignore:` and `// ignore_for_file:` comments
+  for every file. The offers were deduplicated across the whole run, by
+  line and code for the line comment and by code for the file comment, so
+  a file reporting a code on a line another file had already reported it
+  on got no line comment, and every file after the first reporting a code
+  got no file comment — in the proposals, the `--role ignore_line` and
+  `--role ignore_file` applies, and the daemon and MCP fix faces alike.
+  A line reporting the same code more than once still gets one comment.
 
 ## [0.1.38] - 2026-12-22
 

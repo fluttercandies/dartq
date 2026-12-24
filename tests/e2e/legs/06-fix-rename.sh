@@ -7,6 +7,14 @@
 # fix takes no --sdk flag (its engine comes from $DART_SDK), so this leg
 # exports the stub SDK for its duration.
 
+# unnecessary_new_rows DIR ID — the UNNECESSARY_NEW row count `dart
+# analyze` (the real SDK, DARTQ_DART_SDK) reports over DIR.
+unnecessary_new_rows() {
+  ( cd "$1" && "$DARTQ_DART_SDK/bin/dart" analyze --format=machine . ) \
+    >"$EVIDENCE/$2.out" 2>&1
+  grep -c 'UNNECESSARY_NEW' "$EVIDENCE/$2.out"
+}
+
 legs_06_run() {
   local base="$E2E_WORK/write"
   mkdir -p "$base"
@@ -72,6 +80,74 @@ int main() => 2;
     "only the line ignore comment was written"
   assert_not_contains "$(cat "$base/fx/lib/main.dart")" "ignore_for_file" \
     "the file-level candidate stayed a proposal"
+
+  # --- fix: the ignore offers dedup per file -----------------------------
+  # Two files reporting the same code on the same line each get their own
+  # line and file ignore rows; a line reporting the code twice still gets
+  # one of each. Each role's apply writes the comments into both files,
+  # and `dart analyze` then reports the code nowhere.
+  leg_begin fix-ignore-per-file "fix offers and applies ignore comments per file"
+  make_pkg "$base/ig" "ig"
+  wf "$base/ig/analysis_options.yaml" 'linter:
+  rules:
+    - unnecessary_new
+'
+  local ig_a="class A {}
+var a = new A();
+" ig_b="class B {}
+var b = new B(), c = new B();
+"
+  wf "$base/ig/lib/a.dart" "$ig_a"
+  wf "$base/ig/lib/b.dart" "$ig_b"
+  run_dartq_in fix-ig-dry "$base/ig" fix --dry-run lib
+  assert_eq "$DQ_RC" 0 "the dry run proposes without writing"
+  local ig_file
+  for ig_file in a.dart b.dart; do
+    assert_eq "$(grep "$ig_file" "$(out_file fix-ig-dry)" | grep -o 'role:ignore_line' | wc -l | tr -d ' ')" 1 \
+      "$ig_file gets exactly one line ignore row"
+    assert_eq "$(grep "$ig_file" "$(out_file fix-ig-dry)" | grep -o 'role:ignore_file' | wc -l | tr -d ' ')" 1 \
+      "$ig_file gets exactly one file ignore row"
+  done
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(unnecessary_new_rows "$base/ig" fix-ig-oracle-before)" 3 \
+      "dart analyze reports the three rows first"
+  fi
+  run_dartq_in fix-ig-line "$base/ig" fix --role ignore_line lib
+  assert_eq "$DQ_RC" 0 "the ignore_line apply exits clean"
+  assert_eq "$(grep -c 'summary:{applied:1 stale:0}' "$(out_file fix-ig-line)")" 2 \
+    "the ignore_line apply writes one row into each file"
+  assert_eq "$(cat "$base/ig/lib/a.dart")" "class A {}
+// ignore: unnecessary_new
+var a = new A();" "a.dart carries its line ignore comment"
+  assert_eq "$(cat "$base/ig/lib/b.dart")" "class B {}
+// ignore: unnecessary_new
+var b = new B(), c = new B();" "b.dart carries one line ignore comment for its two reports"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(unnecessary_new_rows "$base/ig" fix-ig-oracle-line)" 0 \
+      "dart analyze reports no unnecessary_new after the line ignores"
+  else
+    skip "no Dart SDK at $DARTQ_DART_SDK (the oracle recheck)"
+  fi
+  wf "$base/ig/lib/a.dart" "$ig_a"
+  wf "$base/ig/lib/b.dart" "$ig_b"
+  run_dartq_in fix-ig-file "$base/ig" fix --role ignore_file lib
+  assert_eq "$DQ_RC" 0 "the ignore_file apply exits clean"
+  assert_eq "$(grep -c 'summary:{applied:1 stale:0}' "$(out_file fix-ig-file)")" 2 \
+    "the ignore_file apply writes one row into each file"
+  assert_eq "$(cat "$base/ig/lib/a.dart")" "// ignore_for_file: unnecessary_new
+
+class A {}
+var a = new A();" "a.dart carries its file ignore comment"
+  assert_eq "$(cat "$base/ig/lib/b.dart")" "// ignore_for_file: unnecessary_new
+
+class B {}
+var b = new B(), c = new B();" "b.dart carries its file ignore comment"
+  if [ -x "$DARTQ_DART_SDK/bin/dart" ]; then
+    assert_eq "$(unnecessary_new_rows "$base/ig" fix-ig-oracle-file)" 0 \
+      "dart analyze reports no unnecessary_new after the file ignores"
+  else
+    skip "no Dart SDK at $DARTQ_DART_SDK (the oracle recheck)"
+  fi
 
   # --- fix: changed-under-us is refused, not clobbered -------------------
   # The snapshot contract: every row of a file's set is computed from one

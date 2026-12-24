@@ -118,11 +118,8 @@ pub fn collect_set_with_evidence(
     // the same pass.
     let (semantic, evidence, import_contexts, mut analyzed) =
         semantic_fix_diagnostics(&files, sdk, &fuse);
-    // The ignore-diagnostic face's dedup sets (one line row per line and
-    // code, one file row per code) and the per-options-file codes the
-    // third producer groups into its own file sets after the walk.
-    let mut offered_line: FxHashSet<(u32, &'static str)> = FxHashSet::default();
-    let mut offered_file: FxHashSet<&'static str> = FxHashSet::default();
+    // The per-options-file codes the ignore-diagnostic face's third
+    // producer groups into its own file sets after the walk.
     let mut options_codes: FxHashMap<PathBuf, Vec<&'static str>> = FxHashMap::default();
     // The per-directory enable sets and cannot-ignore sets (governance is
     // by ancestry, so one directory always maps to one entry) and the
@@ -245,8 +242,12 @@ pub fn collect_set_with_evidence(
             break 'files;
         }
         // The ignore-diagnostic face: every diagnostic gets the line and
-        // file offers (deduped; a `cannot-ignore` code gets none), and
-        // its code groups into the governing options file's set.
+        // file offers (a `cannot-ignore` code gets none), and its code
+        // groups into the governing options file's set. The offers dedup
+        // within this file only — one line row per line and code, one
+        // file row per code — since each comment lands in its own file.
+        let mut offered_line: FxHashSet<(u32, &'static str)> = FxHashSet::default();
+        let mut offered_file: FxHashSet<&'static str> = FxHashSet::default();
         let mut offers: Vec<(&'static str, core::ops::Range<u32>)> = hits
             .iter()
             .map(|hit| (RULES[hit.rule.0 as usize].name, hit.range.clone()))
