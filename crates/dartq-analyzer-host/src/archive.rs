@@ -223,29 +223,13 @@ fn replayed(
     if archive.since > fsevents::current_event_id() {
         return Err("the archive is ahead of the event history".into());
     }
-    let next = mark_streams(current).ok_or("the canary cannot be written")?;
-    let dirs: Vec<PathBuf> = next.streams.iter().map(|s| s.dir.clone()).collect();
-    let marks: Vec<(PathBuf, String)> = next
-        .streams
-        .iter()
-        .flat_map(|stream| {
-            [
-                (stream.dir.clone(), archive.canary.clone()),
-                (stream.dir.clone(), next.canary.clone()),
-            ]
-        })
-        .collect();
     // The re-stat of every recorded file runs while the replay waits for
     // its canaries.
-    let (paths, unseen) = std::thread::scope(|scope| {
-        let unseen = scope.spawn(|| crate::snapshot::unseen_moves(&snapshot));
-        let paths = fsevents::replay(&dirs, archive.since, marks, REPLAY_TIMEOUT);
-        (
-            paths,
-            unseen.join().expect("the re-stat of the recorded files"),
-        )
+    let (replayed, unseen) = replay_from(archive.since, &archive.canary, current, || {
+        crate::snapshot::unseen_moves(&snapshot)
     });
-    let mut dirty: Vec<PathBuf> = paths?
+    let (next, paths) = replayed?;
+    let mut dirty: Vec<PathBuf> = paths
         .iter()
         .filter(|path| !is_canary(path))
         .map(|path| spelled(&next.streams, path))
@@ -379,6 +363,38 @@ fn mark_streams(_streams: Vec<Stream>) -> Option<Mark> {
     None
 }
 
+/// Replays the history of `streams` since the mark `since` and `canary`
+/// a snapshot holds from, while `during` runs: the next mark, which the
+/// replay writes ([`crate::watch::fsevents::replay`]) and saw too, and
+/// the paths the history named.
+#[cfg(target_os = "macos")]
+fn replay_from<T: Send>(
+    since: u64,
+    canary: &str,
+    streams: Vec<Stream>,
+    during: impl FnOnce() -> T + Send,
+) -> (Result<(Mark, Vec<PathBuf>), String>, T) {
+    let dirs: Vec<PathBuf> = streams.iter().map(|stream| stream.dir.clone()).collect();
+    let held = dirs
+        .iter()
+        .map(|dir| (dir.clone(), canary.to_owned()))
+        .collect();
+    let mark = || {
+        let next = mark_streams(streams)?;
+        let marks = next
+            .streams
+            .iter()
+            .map(|stream| (stream.dir.clone(), next.canary.clone()))
+            .collect();
+        Some((next, marks))
+    };
+    std::thread::scope(|scope| {
+        let during = scope.spawn(during);
+        let replayed = crate::watch::fsevents::replay(&dirs, since, held, mark, REPLAY_TIMEOUT);
+        (replayed, during.join().expect("the work beside the replay"))
+    })
+}
+
 /// The mark of a sync barrier the live watcher just held: `since` read
 /// before cookies named `cookie` were written to its streams.
 pub(crate) fn mark_of(plan: &WalkPlan, since: u64, cookie: String) -> Option<Mark> {
@@ -397,30 +413,14 @@ pub(crate) fn mark_of(plan: &WalkPlan, since: u64, cookie: String) -> Option<Mar
 pub(crate) fn quiet_since(mark: &Mark, plan: &WalkPlan, snapshot: &Snapshot) -> Option<Mark> {
     #[cfg(target_os = "macos")]
     {
-        let next = mark_streams(streams(plan).filter(|streams| *streams == mark.streams)?)?;
-        let dirs: Vec<PathBuf> = next.streams.iter().map(|s| s.dir.clone()).collect();
-        let marks = next
-            .streams
-            .iter()
-            .flat_map(|stream| {
-                [
-                    (stream.dir.clone(), mark.canary.clone()),
-                    (stream.dir.clone(), next.canary.clone()),
-                ]
-            })
-            .collect();
+        let streams = streams(plan).filter(|streams| *streams == mark.streams)?;
         // Any recorded file, through a hard link made before the walk or
         // since, can have moved with no event: every one is re-stat'ed
         // while the replay waits for its canaries.
-        let (paths, linked) = std::thread::scope(|scope| {
-            let linked = scope.spawn(|| crate::snapshot::unseen_moves(snapshot).is_empty());
-            let paths = crate::watch::fsevents::replay(&dirs, mark.since, marks, REPLAY_TIMEOUT);
-            (
-                paths,
-                linked.join().expect("the re-stat of the recorded files"),
-            )
+        let (replayed, linked) = replay_from(mark.since, &mark.canary, streams, || {
+            crate::snapshot::unseen_moves(snapshot).is_empty()
         });
-        let paths = paths.ok()?;
+        let (next, paths) = replayed.ok()?;
         let moved = paths
             .iter()
             .filter(|path| !is_canary(path))

@@ -2417,6 +2417,7 @@ pub(crate) mod fsevents {
     const UNTRUSTED: u32 = LOST | 0x08 | 0x20 | 0x40 | 0x80;
 
     /// What a history replay collects.
+    #[derive(Default)]
     struct Replay {
         /// Every path an event named (canonical, as the system reports).
         paths: Vec<PathBuf>,
@@ -2428,86 +2429,76 @@ pub(crate) mod fsevents {
 
     /// Replays every event under `dirs` since event `since`, until the
     /// history is done and every `(dir, name)` mark was seen under its
-    /// dir. The marks prove the history reaches back to them: a purged or
-    /// truncated database, a volume that logs nothing, a stream that
-    /// misses a dir — each loses a mark. Any flag of [`UNTRUSTED`] or the
+    /// dir: the marks of `held` and the ones `mark` writes, which also
+    /// returns a value of the caller's. The marks prove the history
+    /// reaches back to them: a purged or truncated database, a volume
+    /// that logs nothing, a stream that misses a dir — each loses a mark.
+    /// Any flag of [`UNTRUSTED`], a `mark` that writes none, or the
     /// deadline is an error.
-    pub(crate) fn replay(
+    ///
+    /// A history stream receives an event the event daemon had not
+    /// logged yet when the stream started only after its history, as a
+    /// live event, and that delivery has been seen to lag hundreds of
+    /// milliseconds behind the history's end, while a live stream
+    /// receives the event within milliseconds. So `mark` writes under a
+    /// live stream too, and once that one saw the marks a second replay
+    /// starts, which finds them in its history: whichever replay is done
+    /// first answers — each holds the whole proof on its own.
+    pub(crate) fn replay<T: Send>(
         dirs: &[PathBuf],
         since: u64,
-        marks: Vec<(PathBuf, String)>,
+        held: Vec<(PathBuf, String)>,
+        mark: impl FnOnce() -> Option<(T, Vec<(PathBuf, String)>)> + Send,
         timeout: Duration,
-    ) -> Result<Vec<PathBuf>, String> {
-        let dirs = dirs.to_vec();
-        thread::Builder::new()
-            .name("dartq-analyzer-replay".into())
-            .spawn(move || replay_here(&dirs, since, marks, timeout))
-            .map_err(|error| format!("no replay thread: {error}"))?
-            .join()
-            .map_err(|_| "the replay thread panicked".to_owned())?
+    ) -> Result<(T, Vec<PathBuf>), String> {
+        thread::scope(|scope| {
+            thread::Builder::new()
+                .name("dartq-analyzer-replay".into())
+                .spawn_scoped(scope, || replay_here(dirs, since, held, mark, timeout))
+                .map_err(|error| format!("no replay thread: {error}"))?
+                .join()
+                .map_err(|_| "the replay thread panicked".to_owned())?
+        })
     }
 
-    fn replay_here(
+    fn replay_here<T>(
         dirs: &[PathBuf],
         since: u64,
-        marks: Vec<(PathBuf, String)>,
+        mut held: Vec<(PathBuf, String)>,
+        mark: impl FnOnce() -> Option<(T, Vec<(PathBuf, String)>)>,
         timeout: Duration,
-    ) -> Result<Vec<PathBuf>, String> {
-        let state = Mutex::new(Replay {
-            paths: Vec::new(),
-            pending: marks,
-            history_done: false,
-            lost: None,
-        });
-        let paths = path_array(dirs)?;
-        let context = Context {
-            version: 0,
-            info: ptr::from_ref(&state).cast_mut().cast(),
-            retain: ptr::null(),
-            release: ptr::null(),
-            copy_description: ptr::null(),
-        };
-        // SAFETY: as in `Live::start`; `state` outlives the stream, which
-        // is released below before this frame returns.
-        let stream = unsafe {
-            FSEventStreamCreate(
-                ptr::null(),
-                replay_callback,
-                &raw const context,
-                paths.0,
-                since,
-                0.0,
-                CREATE_FLAGS | WATCH_ROOT,
-            )
-        };
-        if stream.is_null() {
-            return Err("FSEventStreamCreate failed".into());
-        }
-        // SAFETY: this thread's own loop; the stream is fresh.
-        let run_loop = unsafe { CFRunLoopGetCurrent() };
-        unsafe { FSEventStreamScheduleWithRunLoop(stream, run_loop, kCFRunLoopDefaultMode) };
-        // SAFETY: scheduled above; a failed start is only invalidated.
-        if unsafe { FSEventStreamStart(stream) } == 0 {
-            unsafe {
-                FSEventStreamInvalidate(stream);
-                FSEventStreamRelease(stream);
-            }
-            return Err("FSEventStreamStart failed".into());
-        }
+    ) -> Result<(T, Vec<PathBuf>), String> {
         let deadline = Instant::now() + timeout;
-        let outcome = loop {
-            {
-                let state = state.lock();
+        let live = Mutex::new(Replay::default());
+        let first = Mutex::new(Replay::default());
+        let second = Mutex::new(Replay::default());
+        // Events queue on a stream's port until this thread's loop runs,
+        // so the marks are pending before any callback.
+        let live_stream = Scheduled::start(dirs, SINCE_NOW, &live).ok();
+        let _first = Scheduled::start(dirs, since, &first)?;
+        let (value, marks) = mark().ok_or("the canary cannot be written")?;
+        live.lock().pending.clone_from(&marks);
+        held.extend(marks);
+        first.lock().pending.clone_from(&held);
+        second.lock().pending = held;
+        let mut second_stream = None;
+        loop {
+            // A replay not started yet gets no callback.
+            for state in [&first, &second] {
+                let state = &mut *state.lock();
                 if let Some(flags) = state.lost {
-                    break Err(format!("the history flags {flags:#x}"));
+                    return Err(format!("the history flags {flags:#x}"));
                 }
                 if state.history_done && state.pending.is_empty() {
-                    break Ok(());
+                    return Ok((value, std::mem::take(&mut state.paths)));
                 }
+            }
+            if second_stream.is_none() && live_stream.is_some() && live.lock().pending.is_empty() {
+                second_stream = Some(Scheduled::start(dirs, since, &second)?);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break Err("the replay timed out".into());
+                return Err("the replay timed out".into());
             }
             // SAFETY: runs this thread's loop for one bounded slice.
             unsafe {
@@ -2517,14 +2508,63 @@ pub(crate) mod fsevents {
                     1,
                 )
             };
-        };
-        // SAFETY: the started stream, torn down on its own thread.
-        unsafe {
-            FSEventStreamStop(stream);
-            FSEventStreamInvalidate(stream);
-            FSEventStreamRelease(stream);
         }
-        outcome.map(|()| state.into_inner().paths)
+    }
+
+    /// A stream of the replay callback over `state`, scheduled on this
+    /// thread's loop. Dropping it stops, invalidates and releases it.
+    struct Scheduled(StreamRef);
+
+    impl Scheduled {
+        fn start(dirs: &[PathBuf], since: u64, state: &Mutex<Replay>) -> Result<Self, String> {
+            let paths = path_array(dirs)?;
+            let context = Context {
+                version: 0,
+                info: ptr::from_ref(state).cast_mut().cast(),
+                retain: ptr::null(),
+                release: ptr::null(),
+                copy_description: ptr::null(),
+            };
+            // SAFETY: as in `Live::start`; the caller keeps `state` alive
+            // past the returned value, which releases the stream.
+            let stream = unsafe {
+                FSEventStreamCreate(
+                    ptr::null(),
+                    replay_callback,
+                    &raw const context,
+                    paths.0,
+                    since,
+                    0.0,
+                    CREATE_FLAGS | WATCH_ROOT,
+                )
+            };
+            if stream.is_null() {
+                return Err("FSEventStreamCreate failed".into());
+            }
+            // SAFETY: this thread's own loop; the stream is fresh.
+            let run_loop = unsafe { CFRunLoopGetCurrent() };
+            unsafe { FSEventStreamScheduleWithRunLoop(stream, run_loop, kCFRunLoopDefaultMode) };
+            // SAFETY: scheduled above; a failed start is only invalidated.
+            if unsafe { FSEventStreamStart(stream) } == 0 {
+                unsafe {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                }
+                return Err("FSEventStreamStart failed".into());
+            }
+            Ok(Self(stream))
+        }
+    }
+
+    impl Drop for Scheduled {
+        fn drop(&mut self) {
+            // SAFETY: the started stream, torn down on its own thread.
+            unsafe {
+                FSEventStreamStop(self.0);
+                FSEventStreamInvalidate(self.0);
+                FSEventStreamRelease(self.0);
+            }
+        }
     }
 
     /// The replay stream's callback: folds paths, marks and flags into
@@ -3152,6 +3192,44 @@ mod tests {
         assert_live_delivery(&freshness, &tree.app.join("lib/deep/live_two.dart"));
         drop(freshness);
         fs::remove_dir_all(&tree.base).ok();
+    }
+
+    /// A history replay answers only once it saw the held mark and the
+    /// one its `mark` writes, and names every path in between — a write
+    /// made just before the replay included; a `mark` that writes none
+    /// is an error.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_replay_holds_until_it_saw_its_marks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path().canonicalize().expect("canonical");
+        let since = fsevents::current_event_id();
+        fs::write(dir.join("held"), "").expect("held mark");
+        fs::write(dir.join("edit.dart"), "var a = 1;\n").expect("edit");
+        let held = vec![(dir.clone(), "held".to_owned())];
+        let (value, paths) = fsevents::replay(
+            std::slice::from_ref(&dir),
+            since,
+            held.clone(),
+            || {
+                fs::write(dir.join("next"), "").ok()?;
+                Some((7, vec![(dir.clone(), "next".to_owned())]))
+            },
+            Duration::from_secs(10),
+        )
+        .expect("a replay");
+        assert_eq!(value, 7);
+        for name in ["held", "edit.dart", "next"] {
+            assert!(paths.contains(&dir.join(name)), "{name} in {paths:?}");
+        }
+        let unwritten = fsevents::replay(
+            std::slice::from_ref(&dir),
+            since,
+            held,
+            || None::<((), Vec<(PathBuf, String)>)>,
+            Duration::from_secs(10),
+        );
+        assert!(unwritten.is_err());
     }
 
     /// A cool-off's re-arm streams again: the abandon clears the lost

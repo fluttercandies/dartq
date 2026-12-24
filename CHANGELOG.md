@@ -107,6 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rounds of 20 asks), though it now also re-stats the 12k pinned files
   (16 ms of it), which 0.1.38 never checked. The items below are where
   the time went.
+- The daemon-less restore no longer waits now and then on a late
+  delivery of its own canary. A history stream receives an event the
+  system logged after the stream started only behind its history, at
+  times hundreds of milliseconds late, while a live stream receives it
+  at once: the canary is now written under a live stream too, and once
+  that one saw it a second replay starts, which finds the canary in its
+  history. Whichever replay holds the whole proof first answers. The
+  check that a resident daemon's restored tree stayed quiet replays the
+  same way.
 - A daemon-less answer lists only the pinned folders whose stamp moved
   since the last one: the folder listings are kept beside the freshness
   archive (`trees/*.pinned` in the library cache), under the same rules
