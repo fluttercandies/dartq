@@ -100,10 +100,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds). The daemon-less restore re-stats the recorded
   files while it waits for the event history instead of after it.
 - A daemon-less `dartq analyze` over a 23k-file workspace with 12k pinned
-  files answers from the library cache in 80 ms instead of 0.1.38's
-  171 ms, and from an answered-turn record in 51 ms instead of 105 ms
-  (medians of 20 alternating runs each); a resident daemon's ask over an
-  unchanged tree takes 55 ms instead of 78 ms. The items below are where
+  files answers from the library cache in 66 ms instead of 0.1.38's
+  157 ms, and from an answered-turn record in 41 ms instead of 100 ms
+  (medians of 20 alternating runs each). A resident daemon's ask over an
+  unchanged tree takes 29 ms, as 0.1.38's 31 ms (the median of five
+  rounds of 20 asks), though it now also re-stats the 12k pinned files
+  (16 ms of it), which 0.1.38 never checked. The items below are where
   the time went.
 - A daemon-less answer lists only the pinned folders whose stamp moved
   since the last one: the folder listings are kept beside the freshness
