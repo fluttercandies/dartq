@@ -33,11 +33,26 @@ pub(crate) mod empty_statements {
 
     fn check(c: &mut Check<'_>) {
         let node = c.node();
-        if defines_semantics(c, node) {
+        if defines_semantics(c, node) || is_for_condition(c, node) {
             return;
         }
         let range = c.utf16_span(node);
         c.report(range, &[]);
+    }
+
+    /// The `;` of a for loop's absent condition (`for (;;)`, statement or
+    /// collection element): the parser reads it as an empty statement,
+    /// the child right before the loop's [`NodeKind::ForParts`], where the
+    /// official AST holds no statement (`ForPartsImpl.condition` is null).
+    fn is_for_condition(c: &Check<'_>, node: u32) -> bool {
+        let Some(parent) = c.ancestor(1) else {
+            return false;
+        };
+        let kids = c.direct_children(parent);
+        kids.iter()
+            .position(|&kid| kid == node)
+            .and_then(|at| kids.get(at + 1))
+            .is_some_and(|&next| c.kind(next) == NodeKind::ForParts)
     }
 
     /// `definesSemantics` (empty_statements.dart:34-46): parent is a switch
@@ -208,6 +223,24 @@ pub(crate) mod avoid_empty_else {
 mod tests {
     use crate::testsupport::{Fixture, NONE, identifier, one_rule, tok, unit_of, utf16_at};
     use dartq_ast::NodeKind;
+
+    /// A for loop's absent condition is no statement, in a statement or
+    /// a collection element; an empty body is.
+    #[test]
+    fn empty_statements_skips_a_for_loops_absent_condition() {
+        let source = "void f() {\n  for (;;) {\n    break;\n  }\n  var l = [for (;;) 1];\n  for (; true;) ;\n}\n";
+        let f = crate::testsupport::Fixture::parse(source);
+        let lints = f.run(&one_rule("empty_statements"));
+        let body = u32::try_from(source.rfind(';').expect("the body")).expect("small");
+        assert_eq!(
+            lints
+                .iter()
+                .map(|lint| (lint.range.start, lint.range.end))
+                .collect::<Vec<_>>(),
+            [(body, body + 1)],
+            "only the empty body"
+        );
+    }
 
     /// Official cases: `test/rules/avoid_empty_else_test.dart`
     /// (`test_emptyIf_followedByStatement`, `test_blockBodies`).
