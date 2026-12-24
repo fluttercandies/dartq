@@ -246,16 +246,14 @@ mod tests {
         // (no read path exists to regress) is enforced by review.
     }
 
-    /// Timing evidence for the report: stamping a release-size binary
-    /// (the installed dartq, ~33 MB) versus reading it. The assertion is
-    /// deliberately generous — the point is orders of magnitude, not a
-    /// wall-clock gate; CI variance cannot flake a 1000x margin.
+    /// Timing evidence: stamping a release-size (64 MiB) executable versus
+    /// reading it. The file is the test's own, so every host runs the
+    /// comparison; the margin is orders of magnitude, not a wall-clock gate.
     #[test]
     fn stamping_a_release_size_binary_is_stat_cost_not_read_cost() {
-        let dartq = Path::new("/opt/homebrew/bin/dartq");
-        if !dartq.is_file() {
-            return; // not this host's install — the unit pins stand
-        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dartq = &dir.path().join("dartq");
+        std::fs::write(dartq, vec![0x5a; 64 << 20]).expect("write");
         let start = std::time::Instant::now();
         let stamp = stamp(dartq).expect("stat");
         let stamp_cost = start.elapsed();
@@ -272,7 +270,7 @@ mod tests {
         assert!(stamp.len > 0);
         assert!(
             stamp_cost < read_cost,
-            "a stat is always cheaper than a 33 MB read"
+            "a stat is always cheaper than a 64 MiB read"
         );
     }
 }

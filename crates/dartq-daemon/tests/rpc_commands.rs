@@ -1786,15 +1786,22 @@ fn dartq_assists_mounts_the_session_sdk_for_resolved_rows() {
 #[test]
 #[ignore = "serial phase: spawns a real dart plugin process"]
 fn live_plugin_fixes_and_assists_dispatch_end_to_end() {
-    let dart_ok = std::process::Command::new("dart")
-        .arg("--version")
-        .output()
-        .is_ok();
-    assert!(dart_ok, "dart is not on PATH");
+    // A plugin runs under its session's SDK's own `dart`: the fixture SDK
+    // borrows the VM of the SDK behind the `dart` on PATH.
+    let dart = dartq_toolchain::find_dart(None)
+        .and_then(|dart| dartq_sdk::dart_sdk_root_of_dart(&dart))
+        .map(|sdk| dartq_sdk::dart_of_sdk_root(&sdk))
+        .expect("a Dart SDK behind the `dart` on PATH");
 
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../dartq-plugin-host/bin/fix_plugin.dart");
     let workspace = Workspace::new(CLEAN_MAIN);
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(workspace.root.join("sdk/bin")).expect("fixture sdk bin");
+        std::os::unix::fs::symlink(&dart, workspace.root.join("sdk/bin/dart"))
+            .expect("the fixture SDK's dart");
+    }
     let target = workspace.root.join("a.dart");
     fs::write(&target, "void f() { var a = new B(); }\n").expect("write target");
     let plugin_dir = workspace.root.join("plugins").join("fixer");
@@ -1855,8 +1862,9 @@ fn live_plugin_fixes_and_assists_dispatch_end_to_end() {
     let files = result["files"].as_array().expect("files array");
     assert_eq!(
         files.len(),
-        2,
-        "the hit file plus its governing options file (the cross-file set): {result}"
+        1,
+        "the default `primary` role answers the hit file alone (the options \
+         file's suppression rides the `suppress` role): {result}"
     );
     let edits = files[0]["edits"].as_array().expect("edits array");
     let sources: Vec<&str> = edits

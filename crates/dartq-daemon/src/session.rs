@@ -6922,70 +6922,66 @@ mod tests {
     /// stalls far past the dispatch budget still cannot wedge the session —
     /// the budget answers while the worker runs, reads keep serving, the
     /// abandoned worker's late mail drops without a second answer, the host
-    /// set comes home, and the next fix dispatches normally. Runs only with
-    /// a `dart` on PATH (the live fixture needs one, like the plugin crate's
-    /// `callback_timeout` suite).
+    /// set comes home, and the next fix dispatches normally.
+    ///
+    /// The plugin is an `exe` entrypoint shell script: it handshakes in
+    /// milliseconds and stalls only inside `request/fixes`, so the budget
+    /// fires on the stall itself — never on how long a VM takes to start.
+    #[cfg(unix)]
     #[test]
     #[expect(clippy::too_many_lines)] // the live slow-plugin scenario drives the full fix-budget lifecycle
     fn fix_budget_answers_a_slow_plugin_and_the_session_survives() {
-        let dart = std::process::Command::new("dart")
-            .arg("--version")
-            .output()
-            .is_ok();
-        if !dart {
-            println!("skipping: no `dart` on PATH, the live fixture cannot run");
-            return;
-        }
-        let host = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dartq-plugin-host");
-        let (workspace, mut session) = fixture("fix-budget-unit");
-        session.set_fix_budget(Duration::from_millis(300));
-        // A plugin runs under its session's SDK's own `dart`: the
-        // fixture's SDK borrows the `dart` on PATH.
-        #[cfg(unix)]
-        {
-            let dart = dartq_toolchain::find_dart(None).expect("the `dart` on PATH");
-            fs::create_dir_all(session.sdk_root.join("bin")).expect("fixture sdk bin");
-            std::os::unix::fs::symlink(dart, dartq_sdk::dart_of_sdk_root(&session.sdk_root))
-                .expect("the fixture SDK's dart");
-        }
+        use std::os::unix::fs::PermissionsExt;
 
-        // plugins/slow: the shared slow_plugin.dart fixture (a normal
-        // handshake, then a 30 s stall per `request/fixes`). The manifest's
-        // own request budget (2 s, no retries) is what ends the abandoned
-        // worker; the session budget (300 ms) is what answers the client.
+        let (workspace, mut session) = fixture("fix-budget-unit");
+        session.set_fix_budget(Duration::from_secs(2));
+
+        // The session budget (2 s) answers the client; the manifest's
+        // callback budget (4 s, no retries) ends the abandoned worker. The
+        // budget sits well above the worker's plugin-free cost (engine run
+        // plus host spawn, ~0.6 s in a debug build) so only the stall can
+        // trip it — the frame log pins that the stall was in flight.
         let plugin = workspace.root.join("plugins/slow");
+        let frames = plugin.join("frames.log");
         fs::create_dir_all(plugin.join("bin")).expect("plugin bin");
         fs::write(
             plugin.join("dartq_plugin.json"),
-            r#"{"name": "slow", "version": "0.1.0", "entrypoint": "bin/slow_plugin.dart",
-                "capabilities": ["lint", "fix"],
-                "timeouts": {"callback_ms": 500, "request_ms": 2000, "request_retries": 0}}"#,
+            r#"{"name": "slow", "version": "0.1.0", "entrypoint": "bin/slow",
+                "entrypoint_kind": "exe", "capabilities": ["fix"],
+                "timeouts": {"callback_ms": 4000, "request_ms": 4000, "request_retries": 0}}"#,
         )
         .expect("manifest");
+        let script = plugin.join("bin/slow");
+        // The handshake reply, then: an analyze cycle answers one
+        // diagnostic (the analyze face waits for a plugin's output), and
+        // `request/fixes` stalls — the stall detaches from every inherited
+        // stream, so an orphaned sleep holds no pipe the core reads.
+        let body = r#"#!/bin/sh
+read line
+printf '%s\n' '{"schema_version":1,"id":1,"method":"initialize","params":{"protocol_version":1,"capabilities":["fix"]}}'
+while read line; do
+  case "$line" in
+    *'"notification/engine_diagnostics"'*)
+      printf '%s\n' '{"schema_version":1,"id":null,"method":"notification/diagnostic","params":{"file":"MAIN","severity":"info","code":"seen","message":"seen","offset":0,"length":0}}';;
+    *'"request/fixes"'*)
+      printf '%s\n' "$line" >> 'FRAMES'
+      sleep 30 </dev/null >/dev/null 2>&1;;
+  esac
+done
+"#
+        .replace("MAIN", &workspace.path("lib/main.dart").display().to_string())
+        .replace("FRAMES", &frames.display().to_string());
+        fs::write(&script, body).expect("plugin script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        // One lint hit on the face's target is what schedules the
+        // `request/fixes` round trip the plugin stalls in: with no
+        // `analysis_options.yaml` no lint runs, and with zero lint hits the
+        // worker never contacts the plugin at all.
         fs::write(
-            plugin.join("bin/slow_plugin.dart"),
-            include_str!("../../dartq-plugin-host/bin/slow_plugin.dart"),
+            workspace.path("analysis_options.yaml"),
+            "linter:\n  rules:\n    - camel_case_types\n",
         )
-        .expect("fixture script");
-        // The plugin's `dart` process resolves packages by walking up to
-        // the workspace root's config — extend it with the host package.
-        let host_uri = fs::canonicalize(&host).expect("host package exists");
-        fs::write(
-            workspace.root.join(".dart_tool/package_config.json"),
-            format!(
-                r#"{{"configVersion": 2, "packages": [
-                    {{"name": "fixture", "rootUri": "../", "packageUri": "lib/", "languageVersion": "3.5"}},
-                    {{"name": "dartq_plugin_host", "rootUri": "file://{}", "packageUri": "lib/", "languageVersion": "3.10"}}]}}"#,
-                host_uri.display()
-            ),
-        )
-        .expect("package config");
-        // One lint hit on the face's target (`camel_case_types`, in the
-        // default package:lints core set) is what schedules the
-        // `request/fixes` round trip the plugin stalls in — the seeded
-        // BROKEN_MAIN carries only an engine diagnostic, and with zero
-        // lint hits the worker finishes at process-startup speed, answering
-        // before the budget ever fires.
+        .expect("options");
         fs::write(
             workspace.path("lib/main.dart"),
             "class a {}\nvoid main() {}\n",
@@ -7028,6 +7024,11 @@ mod tests {
         assert!(
             budget_answered,
             "the budget expiry answers an internal error naming the budget"
+        );
+        let stalled = fs::read_to_string(&frames).unwrap_or_default();
+        assert!(
+            stalled.contains("request/fixes"),
+            "the budget fired while the plugin stalled in `request/fixes`: {stalled:?}"
         );
 
         // The loop keeps serving reads while the dispatch lingers.
