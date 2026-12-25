@@ -115,7 +115,13 @@ pub(crate) fn run(args: &ImpactArgs, out: &mut impl Write) -> u8 {
     // assembly's canonical package directory ([`crate::face_target`]) —
     // the resolution the daemon's route takes too. The core canonicalizes
     // either way.
-    let target = crate::face_target(&args.path, &dir);
+    let target = match crate::face_target(&args.path, &dir) {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return exit::USAGE;
+        }
+    };
     let report = match query_impact(&mut engine, &target, &args.symbols) {
         Ok(report) => report,
         // Target problems, plus the environments axis' unusable inputs (a

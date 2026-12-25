@@ -702,10 +702,19 @@ pub fn run_entry(args: &DebugArgs) -> u8 {
         && request.method == "dartq/debug/launch"
         && let Some(path) = script.as_str().map(Path::new)
         && path.is_relative()
-        && let Ok(target) = crate::face_target(path, &root).canonicalize()
-        && root.join(path).canonicalize().ok() != Some(target.clone())
     {
-        *script = json!(target.display().to_string());
+        let target = match crate::face_target(path, &root) {
+            Ok(target) => target.canonicalize(),
+            Err(message) => {
+                eprintln!("error: {message}");
+                return exit::USAGE;
+            }
+        };
+        if let Ok(target) = target
+            && root.join(path).canonicalize().ok() != Some(target.clone())
+        {
+            *script = json!(target.display().to_string());
+        }
     }
     let format = request.format;
     let face_is_status = request.method == "dartq/debug/status";

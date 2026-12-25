@@ -502,7 +502,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names no file there, against their package (or worktree) directory:
   `impact` resolved it against the directory argument only, so
   `dartq impact a.dart ..` from `lib/` was refused, and `compat` and
-  `rename` against the working directory only.
+  `rename` against the working directory only. A relative file that
+  names one file from the working directory and another from the
+  directory argument is refused at the usage tier (exit 64), the message
+  naming both, instead of taking the working directory's — for
+  `dartq impact` that changed which file 0.1.38 answered for.
+  `dartq fix` takes no directory argument: its files resolve against the
+  working directory alone.
 - An answered-turn record or library cache entry no longer answers for a
   plugin host whose plugin code reads what the host cannot record (the
   clock, the environment, processes, the network, randomness): with no

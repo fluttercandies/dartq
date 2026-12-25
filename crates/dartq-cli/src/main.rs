@@ -2551,19 +2551,35 @@ pub(crate) fn engine_slot(target: &Path) -> Result<Option<JobSlot>, String> {
 /// [`engine_slot`] for a CLI face: a timed-out wait is reported on stderr
 /// and answers the internal tier, as in [`analyze_targets`].
 /// The file argument of a face that also takes a package directory
-/// `dir` (`impact`, `compat`, `rename`): an absolute path as given; a
-/// relative one against the working directory, every face's rule, or —
-/// naming nothing there — against `dir`, a path spelled from the package
-/// it names. Nothing found either way keeps the spelling for the error.
-pub(crate) fn face_target(path: &Path, dir: &Path) -> PathBuf {
-    if path.is_absolute() || path.exists() {
-        return path.to_path_buf();
+/// `dir` (`impact`, `compat`, `rename`, `debug launch`): an absolute path
+/// as given; a relative one against the working directory, every face's
+/// rule, or — naming nothing there — against `dir`, a path spelled from
+/// the package it names. Nothing found either way keeps the spelling for
+/// the error. A relative path naming one file from the working directory
+/// and another from `dir` is the usage error naming both.
+pub(crate) fn face_target(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
     }
     let joined = dir.join(path);
-    if joined.exists() {
-        joined
-    } else {
-        path.to_path_buf()
+    match (path.exists(), joined.exists()) {
+        (true, true) if path.canonicalize().ok() != joined.canonicalize().ok() => {
+            let spell = |path: &Path| {
+                std::path::absolute(path)
+                    .unwrap_or_else(|_| path.to_path_buf())
+                    .display()
+                    .to_string()
+            };
+            Err(format!(
+                "{} names two files: {} from the working directory and {} from {}; spell it absolute",
+                path.display(),
+                spell(path),
+                spell(&joined),
+                dir.display()
+            ))
+        }
+        (false, true) => Ok(joined),
+        _ => Ok(path.to_path_buf()),
     }
 }
 

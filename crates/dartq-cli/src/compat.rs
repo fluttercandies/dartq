@@ -104,7 +104,13 @@ fn run(args: &CompatArgs, out: &mut impl Write) -> u8 {
         Ok(slot) => slot,
         Err(code) => return code,
     };
-    let target = crate::face_target(&args.path, &args.dir);
+    let target = match crate::face_target(&args.path, &args.dir) {
+        Ok(target) => target,
+        Err(message) => {
+            eprintln!("error: {message}");
+            return exit::USAGE;
+        }
+    };
     let (report, notices) = match query_compat(&args.dir, &target, &roots) {
         Ok(faces) => faces,
         Err(CompatError::Usage(message)) => {

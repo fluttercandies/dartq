@@ -213,3 +213,55 @@ fn file_and_package_faces_answer_one_report_for_every_spelling() {
         }
     }
 }
+
+/// A relative file that names one file from the working directory and
+/// another from the package directory argument is refused at the usage
+/// tier, the message naming both — never silently the working
+/// directory's. `impact` and `compat` need an SDK to get that far.
+#[test]
+fn a_file_named_from_both_directories_is_ambiguous() {
+    let (_dir, root) = package();
+    let base = root.parent().expect("base").to_path_buf();
+    write(&base.join("lib/a.dart"), "void stray() {}\n");
+    let sdk = std::env::var("DART_SDK").ok();
+    let mut faces: Vec<Vec<String>> = vec![vec![
+        "rename".into(),
+        "lib/a.dart:2:6".into(),
+        "--new-name".into(),
+        "h".into(),
+        "p".into(),
+    ]];
+    if let Some(sdk) = &sdk {
+        faces.push(vec![
+            "impact".into(),
+            "lib/a.dart".into(),
+            "p".into(),
+            "--sdk".into(),
+            sdk.clone(),
+        ]);
+        faces.push(vec![
+            "compat".into(),
+            "lib/a.dart".into(),
+            "p".into(),
+            "--sdk-root".into(),
+            sdk.clone(),
+        ]);
+    }
+    for args in faces {
+        let out = Command::new(env!("CARGO_BIN_EXE_dartq"))
+            .args(&args)
+            .current_dir(&base)
+            .env("DARTQ_IDE", "0")
+            .output()
+            .expect("dartq");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(64), "{args:?}: {err}");
+        for candidate in [base.join("lib/a.dart"), root.join("lib/a.dart")] {
+            assert!(
+                err.contains(&candidate.display().to_string()),
+                "{args:?} names {}: {err}",
+                candidate.display()
+            );
+        }
+    }
+}

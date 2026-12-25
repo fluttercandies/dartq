@@ -1029,8 +1029,13 @@ pub(crate) fn route_impact(args: &crate::impact::ImpactArgs, out: &mut impl Writ
     // The cold face's resolution ([`crate::face_target`]); the daemon
     // canonicalizes either way, against its own cwd, so a relative
     // spelling goes absolute.
-    let target = std::path::absolute(crate::face_target(&args.path, &dir))
-        .unwrap_or_else(|_| args.path.clone());
+    let target = match crate::face_target(&args.path, &dir) {
+        Ok(target) => std::path::absolute(&target).unwrap_or(target),
+        Err(message) => {
+            eprintln!("error: {message}");
+            return Some(crate::exit::USAGE);
+        }
+    };
     let params = json!({
         "path": target.display().to_string(),
         "symbols": args.symbols,

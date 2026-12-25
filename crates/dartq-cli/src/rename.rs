@@ -118,11 +118,16 @@ pub(crate) fn run(args: &RenameArgs, out: &mut impl Write) -> u8 {
             return exit::USAGE;
         }
     };
-    let path = if let Ok(path) = crate::face_target(&path, &args.dir).canonicalize() {
-        path
-    } else {
-        eprintln!("error: Directory or file doesn't exist: {}", args.target);
-        return exit::USAGE;
+    let path = match crate::face_target(&path, &args.dir).map(|path| path.canonicalize()) {
+        Ok(Ok(path)) => path,
+        Ok(Err(_)) => {
+            eprintln!("error: Directory or file doesn't exist: {}", args.target);
+            return exit::USAGE;
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            return exit::USAGE;
+        }
     };
     // The resident consult (#2629), the dry run only: the daemon answers
     // the edit-set document over the analyzed view; `--write` routes never
