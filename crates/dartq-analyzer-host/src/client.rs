@@ -1291,7 +1291,6 @@ fn read_answer(reader: &mut impl std::io::BufRead) -> Result<Answered, String> {
 /// on the lock, then finds the socket live) and connects.
 #[cfg(unix)]
 fn start(spec: &Spec, dir: &Path, files: &Files) -> Result<std::os::unix::net::UnixStream, String> {
-    use std::os::unix::io::AsRawFd as _;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
 
@@ -1302,11 +1301,8 @@ fn start(spec: &Spec, dir: &Path, files: &Files) -> Result<std::os::unix::net::U
         .append(true)
         .open(&files.elect)
         .map_err(|error| format!("cannot open {}: {error}", files.elect.display()))?;
-    // SAFETY: a blocking exclusive flock on an owned fd; released when
-    // `lock` drops.
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("the start lock failed".into());
-    }
+    let _lock = dartq_toolchain::flock::Flock::lock(lock)
+        .map_err(|_| "the start lock failed".to_owned())?;
     if let Ok(stream) = UnixStream::connect(&files.socket) {
         return Ok(stream);
     }

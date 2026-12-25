@@ -167,13 +167,16 @@ fn budget(root: &Path, own: &Path, pass: Pass, probe: Probe) {
     else {
         return;
     };
-    let deadline = Instant::now() + START_WAIT;
-    while lock.try_lock().is_err() {
-        if pass != Pass::Start || Instant::now() >= deadline {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let deadline = if pass == Pass::Start {
+        Instant::now() + START_WAIT
+    } else {
+        Instant::now()
+    };
+    let Ok(Some(_lock)) =
+        dartq_toolchain::flock::Flock::wait(lock, deadline, Duration::from_millis(100))
+    else {
+        return;
+    };
     let stamp = caches.join(".budget.stamp");
     let since = std::fs::metadata(&stamp)
         .and_then(|meta| meta.modified())
@@ -223,7 +226,8 @@ fn live_caches(root: &Path) -> Vec<PathBuf> {
 }
 
 fn starting(dir: &Path) -> bool {
-    std::fs::File::open(Files::of(dir).elect).is_ok_and(|lock| lock.try_lock().is_err())
+    std::fs::File::open(Files::of(dir).elect)
+        .is_ok_and(|lock| !dartq_toolchain::flock::is_free(&lock).unwrap_or(true))
 }
 
 /// One pass's figures.

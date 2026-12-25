@@ -26,6 +26,8 @@ dartq-sdk = { workspace = true }
 bincode-next = { workspace = true }
 dartq-snapshot = { workspace = true }
 dartq-source = { workspace = true }
+# The content store's books lock.
+dartq-toolchain = { workspace = true }
 libc = { workspace = true }
 memchr = { workspace = true }
 rayon = { workspace = true }
@@ -60,7 +62,6 @@ name = "rss_decomposition"
 harness = false
 
 [dev-dependencies]
-dartq-toolchain = { workspace = true }
 filetime = { workspace = true }
 
 [lints]

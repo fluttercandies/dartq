@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use dartq_toolchain::flock::Flock;
 use rayon::prelude::*;
 
 use super::admit::{Plan, Source};
@@ -650,7 +651,7 @@ pub(crate) fn ensure(root: &Path, plan: &Plan, sdk: &Sdk, key: &str) -> Result<A
     std::fs::create_dir_all(root)
         .map_err(|error| transient(format!("{}: {error}", root.display())))?;
     let lock = File::create(root.join(format!("{key}.lock")))
-        .and_then(|lock| lock.lock().map(|()| lock))
+        .and_then(Flock::lock)
         .map_err(|error| transient(format!("the host build lock: {error}")))?;
     if let Some(found) = known(root, key)? {
         return Ok(found);
@@ -798,9 +799,9 @@ pub(crate) fn verified_sdk(version: &str) -> bool {
 /// Takes `artifact`'s in-use lock (shared) for a host's life and marks
 /// it used: [`gc`] never deletes an artifact a host holds. `Err` when a
 /// collection took the artifact first.
-pub(crate) fn hold(root: &Path, artifact: &Artifact) -> Result<File, Failure> {
+pub(crate) fn hold(root: &Path, artifact: &Artifact) -> Result<Flock, Failure> {
     let lock = File::create(root.join(format!("{}.lock", artifact.id)))
-        .and_then(|lock| lock.lock_shared().map(|()| lock))
+        .and_then(Flock::lock_shared)
         .map_err(|error| transient(format!("the host use lock: {error}")))?;
     if !artifact.exe.is_file() {
         return Err(transient("the host build was collected"));
@@ -926,13 +927,13 @@ fn artifacts(root: &Path) -> Vec<String> {
 }
 
 /// The lock at `path`, taken exclusively without waiting.
-fn try_lock(path: &Path) -> Option<File> {
+fn try_lock(path: &Path) -> Option<Flock> {
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .ok()?;
-    lock.try_lock().ok().map(|()| lock)
+    Flock::try_lock(lock).ok()?
 }
 
 /// The bytes of the files under `dir`; symlinks are not followed.

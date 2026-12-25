@@ -11,6 +11,8 @@ keywords = ["dart", "session"]
 categories = ["development-tools"]
 
 [dependencies]
+# The election lock.
+dartq-toolchain = { workspace = true }
 blake3 = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true }

@@ -118,6 +118,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dartq_source::{ContentId, content_hash};
+use dartq_toolchain::flock::Flock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -1119,25 +1120,14 @@ impl ContentStore {
     /// (read-only cache dir, a filesystem without advisory locks). `None`
     /// is the documented degradation, never an error — the caller proceeds
     /// unlocked and the races degrade exactly like crashes (the module's
-    /// concurrency posture). The lock releases when the returned file
+    /// concurrency posture). The lock releases when the returned guard
     /// drops; the sidecar itself is never unlinked, since an unlinked
     /// lock file is the classic lost-lock race.
-    fn lock_books(&self) -> Option<fs::File> {
+    fn lock_books(&self) -> Option<Flock> {
         let file = fs::File::create(self.dir.join(LOCK_NAME)).ok()?;
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(file),
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(LOCK_TICK);
-                }
-                // Contention past the wait, or the lock primitive itself
-                // failed — both leave the books unlocked, not failed.
-                Err(fs::TryLockError::WouldBlock | fs::TryLockError::Error(_)) => {
-                    return None;
-                }
-            }
-        }
+        // Contention past the wait, or the lock primitive itself failed —
+        // both leave the books unlocked, not failed.
+        Flock::wait(file, Instant::now() + LOCK_WAIT, LOCK_TICK).ok()?
     }
 
     /// The blob's path: `dir/<first two hex chars>/<full hex>`.
@@ -2118,8 +2108,10 @@ mod tests {
         );
         drop(store);
 
-        let holder = fs::File::create(store_dir.join("manifest.lock")).expect("lock file");
-        holder.try_lock().expect("foreign hold");
+        let holder =
+            Flock::try_lock(fs::File::create(store_dir.join("manifest.lock")).expect("lock file"))
+                .expect("lock")
+                .expect("foreign hold");
         drop(holder);
 
         let reopened = ContentStore::open(&scratch.config(u64::MAX)).expect("reopen");
@@ -2154,8 +2146,10 @@ mod tests {
         let manifest_bytes = fs::read(store_dir.join("manifest.json")).expect("manifest");
         drop(store);
 
-        let holder = fs::File::create(store_dir.join("manifest.lock")).expect("lock file");
-        holder.try_lock().expect("foreign hold");
+        let holder =
+            Flock::try_lock(fs::File::create(store_dir.join("manifest.lock")).expect("lock file"))
+                .expect("lock")
+                .expect("foreign hold");
 
         let reopened = ContentStore::open(&scratch.config(u64::MAX)).expect("open degraded");
         assert!(
@@ -2185,8 +2179,10 @@ mod tests {
         store.flush();
         let store_dir = scratch.0.join("store");
 
-        let holder = fs::File::create(store_dir.join("manifest.lock")).expect("lock file");
-        holder.try_lock().expect("foreign hold");
+        let holder =
+            Flock::try_lock(fs::File::create(store_dir.join("manifest.lock")).expect("lock file"))
+                .expect("lock")
+                .expect("foreign hold");
 
         let b = store.put(b"beta");
         store.flush(); // contends, outlives the wait, appends unlocked

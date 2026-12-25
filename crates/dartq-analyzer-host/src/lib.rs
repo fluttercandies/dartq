@@ -450,7 +450,7 @@ pub(crate) fn sweep(root: &Path, own: &Path) {
             let _ = std::fs::remove_dir_all(&dir);
             continue;
         };
-        if lock.try_lock().is_ok() {
+        if let Ok(Some(_held)) = dartq_toolchain::flock::Flock::try_lock(lock) {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

@@ -141,6 +141,8 @@ pedantic = { level = "warn", priority = -1 }
 # Hot-path hashing policy (see clippy.toml for the ban list): std hash
 # collections are banned workspace-wide; use rustc-hash's FxHashMap/FxHashSet.
 disallowed_types = "deny"
+# Raw flock calls are banned (see clippy.toml): dartq_toolchain::flock.
+disallowed_methods = "deny"
 
 # The release posture (#4220): the resident daemon's RSS floor includes
 # the binary's resident code pages — thin LTO + one codegen unit let

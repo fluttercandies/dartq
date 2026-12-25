@@ -36,6 +36,9 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Advisory file locks that unlock before their file closes.
+pub mod flock;
+
 // Unix-only: off unix there is no `flock`, and callers run unqueued.
 #[cfg(unix)]
 pub mod run_queue;

@@ -260,8 +260,9 @@ fn store(version: &str, codes: &Codes) -> std::io::Result<()> {
     let path = codes_path(version);
     let dir = path.parent().expect("a file has a parent");
     super::private_dir(dir)?;
-    let lock = std::fs::File::create(dir.join(format!("{version}.lock")))?;
-    lock.lock()?;
+    let _lock = dartq_toolchain::flock::Flock::lock(std::fs::File::create(
+        dir.join(format!("{version}.lock")),
+    )?)?;
     let mut merged = load(version);
     if !merge(&mut merged, codes) {
         return Ok(());

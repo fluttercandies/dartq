@@ -39,8 +39,9 @@
 //! unqueued — the queue is best-effort there.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
+use crate::flock::{Flock, is_free};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -88,7 +89,7 @@ pub enum Event {
 #[must_use = "dropping the guard leaves the queue at once"]
 pub struct RunGuard {
     ticket: PathBuf,
-    _lock: File,
+    _lock: Flock,
     waited: Duration,
 }
 
@@ -105,8 +106,7 @@ impl Drop for RunGuard {
         // Unlink while the lock is still held: a released file left in
         // place would read as a fresh unlocked ticket — a pending barrier
         // — for a minute. A failed unlink leaves residue the queue
-        // collects once it is dead. The descriptor closes after this
-        // body, releasing the lock.
+        // collects once it is dead. The lock releases after this body.
         let _ = fs::remove_file(&self.ticket);
     }
 }
@@ -172,12 +172,10 @@ fn wait(
     // Another contender's probe may hold the ticket for an instant: a
     // refused lock waits one poll and tries again.
     let lock = loop {
-        let file = File::open(path)?;
-        match file.try_lock() {
-            Ok(()) => break file,
-            Err(TryLockError::WouldBlock) => thread::sleep(POLL),
-            Err(TryLockError::Error(error)) => return Err(error),
+        if let Some(lock) = Flock::try_lock(File::open(path)?)? {
+            break lock;
         }
+        thread::sleep(POLL);
     };
     let mut queued = false;
     let mut notice = joined + clock.notice;
@@ -265,17 +263,15 @@ fn scan(dir: &Path, stale: Duration) -> io::Result<Vec<Found>> {
 }
 
 /// One ticket's state from a probe: a fresh descriptor, one non-blocking
-/// lock attempt, closed on return. `None` when the ticket is gone.
+/// lock attempt let go at once. `None` when the ticket is gone.
 fn classify(path: &Path, stale: Duration) -> io::Result<Option<State>> {
     let probe = match File::open(path) {
         Ok(probe) => probe,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    match probe.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(Some(State::Active)),
-        Err(TryLockError::Error(error)) => return Err(error),
+    if !is_free(&probe)? {
+        return Ok(Some(State::Active));
     }
     let created = probe.metadata()?.modified()?;
     Ok(Some(if created.elapsed().unwrap_or_default() >= stale {
@@ -657,9 +653,10 @@ mod tests {
         let dir = tickets(root.path());
         fs::create_dir_all(&dir).expect("tickets dir");
         let crashed = dir.join("t-1-1.lock");
-        let holder = File::create(&crashed).expect("the holder's ticket");
-        holder.lock().expect("the holder runs");
+        let holder = Flock::lock(File::create(&crashed).expect("the holder's ticket"))
+            .expect("the holder runs");
         let created = holder
+            .file()
             .metadata()
             .and_then(|meta| meta.modified())
             .expect("mtime");

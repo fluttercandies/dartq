@@ -723,6 +723,7 @@ name = "dartq-session"
 version = "0.1.39"
 dependencies = [
  "blake3",
+ "dartq-toolchain",
  "hex",
  "libc",
  "serde",

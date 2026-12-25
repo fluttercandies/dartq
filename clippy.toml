@@ -7,3 +7,15 @@ disallowed-types = [
     "std::collections::HashMap",
     "std::collections::HashSet",
 ]
+
+# Every advisory file lock goes through dartq_toolchain::flock: a flock
+# left to its file's close stays held while any thread spawns a child
+# (the child's descriptor copy keeps it until exec).
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "use dartq_toolchain::flock::Flock" },
+    { path = "std::fs::File::lock_shared", reason = "use dartq_toolchain::flock::Flock" },
+    { path = "std::fs::File::try_lock", reason = "use dartq_toolchain::flock::Flock" },
+    { path = "std::fs::File::try_lock_shared", reason = "use dartq_toolchain::flock::Flock" },
+    { path = "std::fs::File::unlock", reason = "use dartq_toolchain::flock::Flock" },
+    { path = "libc::flock", reason = "use dartq_toolchain::flock::Flock" },
+]

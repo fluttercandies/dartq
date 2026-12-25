@@ -446,7 +446,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         .create(true)
         .append(true)
         .open(&files.elect)
-        .and_then(|lock| lock.lock().map(|()| lock))
+        .and_then(dartq_toolchain::flock::Flock::lock)
     {
         if Inode::of(&files.socket) == Some(socket) {
             let _ = std::fs::remove_file(&files.socket);
@@ -1165,7 +1165,7 @@ impl Host {
             .create(true)
             .append(true)
             .open(&self.files.busy);
-        let _busy = busy.and_then(|file| file.lock().map(|()| file));
+        let _busy = busy.and_then(dartq_toolchain::flock::Flock::lock);
         // One `statvfs`: a cache volume under the disk floor kicks an
         // urgent budget pass on the background thread.
         self.disk.check();

@@ -599,15 +599,9 @@ fn rebased(text: &str, base: &str) -> Option<String> {
 }
 
 /// An exclusive lock on the directory `dir`, held until the file drops.
-fn lock(dir: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::fd::AsRawFd as _;
+fn lock(dir: &Path) -> std::io::Result<dartq_toolchain::flock::Flock> {
     std::fs::create_dir_all(dir)?;
-    let file = std::fs::File::open(dir)?;
-    // SAFETY: a valid descriptor, open for the call's duration.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(file)
+    dartq_toolchain::flock::Flock::lock(std::fs::File::open(dir)?)
 }
 
 /// An atomic write: a unique sibling temp renamed over the destination.

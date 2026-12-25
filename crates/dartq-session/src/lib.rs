@@ -834,34 +834,15 @@ enum ElectError {
 
 /// An exclusive non-blocking `flock`; the guard releases on drop.
 #[cfg(unix)]
-fn flock_exclusive(path: &Path) -> Result<FlockGuard, ElectError> {
-    use std::os::unix::io::AsRawFd;
+fn flock_exclusive(path: &Path) -> Result<dartq_toolchain::flock::Flock, ElectError> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(ElectError::Io)?;
-    // SAFETY: `flock` on an owned fd; LOCK_EX | LOCK_NB never blocks.
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
-    if locked {
-        Ok(FlockGuard { file: Some(file) })
-    } else {
-        Err(ElectError::Contended)
-    }
-}
-
-/// Releases the flock on drop.
-#[cfg(unix)]
-struct FlockGuard {
-    file: Option<std::fs::File>,
-}
-
-#[cfg(unix)]
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        // The fd's close releases the flock (flock(2)).
-        self.file = None;
-    }
+    dartq_toolchain::flock::Flock::try_lock(file)
+        .map_err(ElectError::Io)?
+        .ok_or(ElectError::Contended)
 }
 
 // ---------------------------------------------------------------------------

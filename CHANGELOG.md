@@ -643,6 +643,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wait on the gate for a few milliseconds more. The gate unlocks its
   locks, and the probe locks it takes on other holders' files, before it
   closes them.
+- Every other file lock dartq takes is now unlocked before its file closes
+  too, so none reads as held after its owner let go while another thread
+  spawns a child: the analyzer daemon's busy and start locks, the session
+  daemon's busy and election locks, the library-pack, budget-pass,
+  plugin-host build and use, IDE rows and `dartq ide enable` locks, the
+  build cache's pin and tree locks, the content store's books lock and the
+  run queue's tickets. A daemon could be read as busy and kept, a cache
+  pass skipped, or `dartq ide enable` refused with "another `dartq ide
+  enable` is running" when none was.
 - `dartq test` no longer hands the pipe its interrupt handler wakes on to
   every test runner it spawns after the first, nor to their children: the
   pipe was opened without close-on-exec.

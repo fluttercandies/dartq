@@ -141,6 +141,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BcacheError, Result};
 use crate::fsutil::{VolumeSpace, clone_file_hashed, mtime_ns, stamp_of, touch, volume_space};
 use crate::types::{BlobId, EntryManifest, FileStamp, StoreStats, blob_id_hex, is_hex_digest};
+use dartq_toolchain::flock::Flock;
 
 const BLOBS: &str = "blobs";
 const ENTRIES: &str = "entries";
@@ -206,40 +207,12 @@ pub struct CasStore {
 /// A shared hold on the store's pin lock (see [`CasStore::pin`]): while
 /// any pin is live, no [`CasStore::reclaim_detached`] pass runs.
 /// Dropping it releases the hold, even while a forked child still holds
-/// a duplicate of the descriptor (see [`Unlock`]).
+/// a duplicate of the descriptor ([`Flock`]).
 #[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Pin {
-    _lock: Unlock,
+    _lock: Flock,
 }
-
-/// A `flock(2)` hold that [`Drop`] releases explicitly. A flock belongs
-/// to the open file description, not the descriptor: closing the file
-/// releases it only once every duplicate is closed, and a child forked
-/// by another thread keeps its inherited duplicate until it execs.
-/// `LOCK_UN` releases the description's lock for every holder at once,
-/// so a guard's lifetime is the hold's lifetime whatever else forks.
-#[cfg(unix)]
-#[derive(Debug)]
-struct Unlock(File);
-
-#[cfg(unix)]
-impl Drop for Unlock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: flock(2) operates on the descriptor `self.0` keeps open
-        // for the whole call. A failure leaves the close below to release
-        // the hold, as before.
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
-
-/// Off unix no flock is ever taken: [`CasStore::lock_exclusive`] yields
-/// none and [`CasStore::pin`] holds trivially, so no value of this type
-/// exists. The type only names the `Option` both paths return.
-#[cfg(not(unix))]
-#[derive(Debug)]
-enum Unlock {}
 
 /// Off unix nothing is ever marked detached, so no reclaim can run and
 /// every pin holds trivially.
@@ -699,18 +672,8 @@ impl CasStore {
         #[cfg(unix)]
         {
             let lock = self.pin_lock().ok()?;
-            let deadline = Instant::now() + PIN_WAIT;
-            loop {
-                match try_flock(&lock, libc::LOCK_SH) {
-                    Ok(true) => {
-                        return Some(Pin {
-                            _lock: Unlock(lock),
-                        });
-                    }
-                    Ok(false) if Instant::now() < deadline => std::thread::sleep(PIN_POLL),
-                    _ => return None,
-                }
-            }
+            let lock = Flock::wait_shared(lock, Instant::now() + PIN_WAIT, PIN_POLL).ok()??;
+            Some(Pin { _lock: lock })
         }
         #[cfg(not(unix))]
         Some(Pin)
@@ -924,12 +887,11 @@ impl CasStore {
     /// The pin lock taken exclusively, without waiting: `None` while any
     /// pin is live — and always off unix, where nothing is marked.
     #[cfg_attr(not(unix), allow(clippy::unused_self))]
-    fn lock_exclusive(&self) -> Result<Option<Unlock>> {
+    fn lock_exclusive(&self) -> Result<Option<Flock>> {
         #[cfg(unix)]
         {
             let lock = self.pin_lock()?;
-            let taken = try_flock(&lock, libc::LOCK_EX).map_err(io_at(&self.pin_lock_path()))?;
-            Ok(taken.then_some(Unlock(lock)))
+            Flock::try_lock(lock).map_err(io_at(&self.pin_lock_path()))
         }
         #[cfg(not(unix))]
         Ok(None)
@@ -1513,24 +1475,6 @@ fn manifest_blobs(manifest: &EntryManifest) -> impl Iterator<Item = BlobId> + '_
         .iter()
         .flat_map(|dir| &dir.files)
         .map(|file| file.blob)
-}
-
-/// One non-blocking `flock(2)` attempt with `op` (`LOCK_SH` or
-/// `LOCK_EX`): `Ok(false)` while a conflicting hold exists, or when a
-/// signal interrupted the call (the caller's retry policy decides).
-#[cfg(unix)]
-fn try_flock(file: &File, op: libc::c_int) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: flock(2) operates on the descriptor `file` keeps open for
-    // the whole call; LOCK_NB makes it return instead of sleeping.
-    if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    match err.raw_os_error() {
-        Some(libc::EWOULDBLOCK | libc::EINTR) => Ok(false),
-        _ => Err(err),
-    }
 }
 
 fn to_json(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -2125,7 +2069,7 @@ mod tests {
         put(&f, 1, &[v2], 200);
 
         let pin = f.store.pin().expect("pin");
-        let child_copy = pin._lock.0.try_clone().unwrap();
+        let child_copy = pin._lock.file().try_clone().unwrap();
         drop(pin);
         assert_eq!(
             f.store.reclaim_detached().unwrap(),
@@ -2134,7 +2078,7 @@ mod tests {
         );
 
         let exclusive = f.store.lock_exclusive().unwrap().expect("no pin is live");
-        let child_copy_of_exclusive = exclusive.0.try_clone().unwrap();
+        let child_copy_of_exclusive = exclusive.file().try_clone().unwrap();
         drop(exclusive);
         assert!(
             f.store.pin().is_some(),

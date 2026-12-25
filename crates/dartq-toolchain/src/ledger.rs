@@ -84,6 +84,7 @@
 //! elsewhere callers run ungated.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
+use crate::flock::{Flock, is_free};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
@@ -877,8 +878,7 @@ fn env_token(dir: &Path) -> Option<String> {
     })?;
     let mut file = File::open(dir.join(&token)).ok()?;
     // A held lock is a live holder; a free one is a dead holder's.
-    if try_lock(&file).unwrap_or(true) {
-        let _ = file.unlock();
+    if is_free(&file).unwrap_or(true) {
         return None;
     }
     // The holder rewrites its record in place (truncate, then write), so
@@ -910,45 +910,9 @@ pub fn detach(command: &mut std::process::Command) {
     command.env_remove(TOKEN_ENV);
 }
 
-/// One flock attempt: `Ok(true)` taken, `Ok(false)` held elsewhere.
-fn try_lock(file: &File) -> io::Result<bool> {
-    match file.try_lock() {
-        Ok(()) => Ok(true),
-        Err(fs::TryLockError::WouldBlock) => Ok(false),
-        Err(fs::TryLockError::Error(error)) => Err(error),
-    }
-}
-
-/// A held flock, unlocked before its file closes. A lock left to the
-/// close outlives it while another thread spawns a child: the spawn
-/// copies this process's descriptors, close-on-exec ones too, and the
-/// lock stays held until the child's exec closes the copy — so a peer
-/// would read a released lock as held.
-struct Locked(File);
-
-impl Locked {
-    fn lock(file: File) -> io::Result<Self> {
-        file.lock()?;
-        Ok(Self(file))
-    }
-}
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
-/// Whether no one holds `path`'s lock; a probe that takes it lets it go
-/// at once ([`Locked`]).
+/// Whether no one holds `path`'s lock.
 fn free(path: &Path) -> bool {
-    File::open(path).is_ok_and(|file| {
-        let taken = try_lock(&file).unwrap_or(false);
-        if taken {
-            let _ = file.unlock();
-        }
-        taken
-    })
+    File::open(path).is_ok_and(|file| is_free(&file).unwrap_or(false))
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -975,8 +939,8 @@ fn scan(dir: &Path) -> Vec<(PathBuf, Holder)> {
         let Ok(mut file) = File::open(&path) else {
             continue;
         };
-        let live = match try_lock(&file) {
-            Ok(taken) => !taken,
+        let live = match is_free(&file) {
+            Ok(free) => !free,
             Err(_) => continue,
         };
         let mut text = String::new();
@@ -985,7 +949,8 @@ fn scan(dir: &Path) -> Vec<(PathBuf, Holder)> {
             .ok()
             .and_then(|_| serde_json::from_str::<Record>(&text).ok());
         if !live {
-            // The owner is gone; the lock is ours for the removal.
+            // The owner is gone, and a free holder file never turns
+            // live again (holders lock before the rename into place).
             let _ = fs::remove_file(&path);
             if let (Some(record), Ok(mut dead)) = (record, DEAD.lock()) {
                 let since = UNIX_EPOCH + Duration::from_secs(record.since);
@@ -1038,7 +1003,7 @@ fn scan(dir: &Path) -> Vec<(PathBuf, Holder)> {
 #[must_use = "dropping the lease frees it at once"]
 pub struct Lease {
     path: PathBuf,
-    file: File,
+    file: Flock,
     record: Record,
     dir: PathBuf,
 }
@@ -1080,7 +1045,7 @@ impl Lease {
         }
         // Rewritten under the gate lock: an admission scan never reads
         // the record between its truncation and its write.
-        let gate = open_gate(&self.dir).and_then(Locked::lock);
+        let gate = open_gate(&self.dir).and_then(Flock::lock);
         self.record.sized = true;
         self.record.bytes = self.record.bytes.max(peak);
         self.write();
@@ -1092,7 +1057,7 @@ impl Lease {
         // Rewritten under the gate lock, as in `record_peak_with_source`:
         // a scan that read the record truncated would skip the holder and
         // admit past its slot.
-        let gate = open_gate(&self.dir).and_then(Locked::lock);
+        let gate = open_gate(&self.dir).and_then(Flock::lock);
         self.record.pid = Some(pid);
         self.write();
         drop(gate);
@@ -1100,7 +1065,7 @@ impl Lease {
 
     /// Marks the holder used now: release order is least recently used.
     pub fn touch(&self) {
-        let _ = self.file.set_modified(SystemTime::now());
+        let _ = self.file.file().set_modified(SystemTime::now());
     }
 
     /// Gives the slot up while keeping the memory booked: a resident that
@@ -1110,7 +1075,7 @@ impl Lease {
             return;
         }
         // Rewritten under the gate lock, as in `record_peak_with_source`.
-        let gate = open_gate(&self.dir).and_then(Locked::lock);
+        let gate = open_gate(&self.dir).and_then(Flock::lock);
         self.record.slot = false;
         self.write();
         drop(gate);
@@ -1195,9 +1160,9 @@ impl Lease {
     fn write(&mut self) {
         use std::os::unix::fs::FileExt as _;
         let bytes = serde_json::to_vec(&self.record).expect("a record serializes");
-        let _ = self.file.set_len(0);
-        let _ = self.file.write_all_at(&bytes, 0);
-        let _ = self.file.set_modified(SystemTime::now());
+        let _ = self.file.file().set_len(0);
+        let _ = self.file.file().write_all_at(&bytes, 0);
+        let _ = self.file.file().set_modified(SystemTime::now());
     }
 }
 
@@ -1394,7 +1359,7 @@ pub fn book_resident(request: Request) -> Option<Lease> {
 fn book_in(dir: &Path, mut request: Request) -> Option<Lease> {
     fs::create_dir_all(dir).ok()?;
     request.slot = false;
-    let _gate = open_gate(dir).and_then(Locked::lock).ok()?;
+    let _gate = open_gate(dir).and_then(Flock::lock).ok()?;
     hold(dir, &request, request.bytes).ok()
 }
 
@@ -1452,8 +1417,6 @@ fn admit_in<T>(
     mut book: impl FnMut(&Request, u64) -> io::Result<T>,
 ) -> Result<T, Error> {
     fs::create_dir_all(dir)?;
-    // Unlocked on every way out ([`Locked`]).
-    let gate = Locked(open_gate(dir)?);
     let started = Instant::now();
     let mut waiting: Option<Shortfall> = None;
     let mut noted = started;
@@ -1462,7 +1425,7 @@ fn admit_in<T>(
     let mut released: Vec<(PathBuf, Instant)> = Vec::new();
     let mut ticket: Option<Ticket> = None;
     loop {
-        gate.0.lock()?;
+        let gate = Flock::lock(open_gate(dir)?)?;
         if request.slot && ticket.is_none() {
             ticket = Some(Ticket::join(dir)?);
         }
@@ -1612,7 +1575,7 @@ fn admit_in<T>(
                 }));
             }
         }
-        drop(gate.0.unlock());
+        drop(gate);
         if stop() {
             return Err(Error::Stopped);
         }
@@ -1635,7 +1598,7 @@ struct Ticket {
     path: PathBuf,
     seq: u64,
     rand: u64,
-    _file: File,
+    _lock: Flock,
 }
 
 impl Ticket {
@@ -1653,12 +1616,11 @@ impl Ticket {
             .create_new(true)
             .write(true)
             .open(&path)?;
-        file.lock()?;
         Ok(Self {
             path,
             seq,
             rand,
-            _file: file,
+            _lock: Flock::lock(file)?,
         })
     }
 
@@ -1685,7 +1647,7 @@ impl Ticket {
             .into_iter()
             .filter(|(seq, rand, _)| (*seq, *rand) < (self.seq, self.rand))
             .filter(|(_, _, path)| {
-                let live = File::open(path).is_ok_and(|file| !try_lock(&file).unwrap_or(true));
+                let live = File::open(path).is_ok_and(|file| !is_free(&file).unwrap_or(true));
                 if !live {
                     let _ = fs::remove_file(path);
                 }
@@ -1716,10 +1678,9 @@ fn hold(dir: &Path, request: &Request, bytes: u64) -> io::Result<Lease> {
         .read(true)
         .write(true)
         .open(&temp)?;
-    file.lock()?;
     let mut lease = Lease {
         path: temp,
-        file,
+        file: Flock::lock(file)?,
         record: Record {
             face: request.face,
             label: request.label.clone(),
@@ -1758,8 +1719,7 @@ fn release_holder(path: &Path) -> bool {
     };
     let Some(_busy) = File::open(&release.busy)
         .ok()
-        .filter(|busy| try_lock(busy).unwrap_or(false))
-        .map(Locked)
+        .and_then(|busy| Flock::try_lock(busy).ok().flatten())
     else {
         return false;
     };
@@ -2616,16 +2576,14 @@ mod tests {
         face: Face,
         label: &str,
         idle: bool,
-    ) -> (Lease, std::process::Child, File) {
+    ) -> (Lease, std::process::Child, Option<Flock>) {
         let child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
             .expect("sleep");
         let busy = dir.join(format!("{label}.busy"));
-        let lock = File::create(&busy).expect("busy lock");
-        if !idle {
-            lock.lock().expect("hold the busy lock");
-        }
+        let file = File::create(&busy).expect("busy lock");
+        let lock = (!idle).then(|| Flock::lock(file).expect("hold the busy lock"));
         let lease = held(
             dir,
             Request {
@@ -3066,7 +3024,7 @@ mod tests {
         let (mut resident, mut child, busy) = idle_resident(dir.path(), "wt1", 1 << 20);
         assert!(!resident.holds_slot());
         // Turning busy: the busy lock is held before the slot is asked for.
-        busy.lock().expect("hold the busy lock");
+        let _busy = Flock::lock(busy).expect("hold the busy lock");
         let run = held(dir.path(), slot(Face::Test, "wt2", 1, true));
         let (sender, receiver) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -3548,13 +3506,11 @@ mod tests {
         since: u64,
         idle: bool,
         used: SystemTime,
-    ) -> File {
+    ) -> Flock {
         use std::os::unix::fs::FileExt as _;
         let busy = dir.join(format!("{name}.busy"));
         let busy_file = File::create(&busy).expect("busy lock");
-        if !idle {
-            busy_file.lock().expect("hold busy");
-        }
+        let busy_file = (!idle).then(|| Flock::lock(busy_file).expect("hold busy"));
         let path = dir.join(format!("h-{owner}-{name}.json"));
         let record = Record {
             face: Face::AnalysisServer,
@@ -3575,10 +3531,11 @@ mod tests {
             .read(true)
             .open(&path)
             .expect("holder file");
-        file.lock().expect("live holder lock");
-        file.write_all_at(serde_json::to_vec(&record).expect("json").as_slice(), 0)
+        let file = Flock::lock(file).expect("live holder lock");
+        file.file()
+            .write_all_at(serde_json::to_vec(&record).expect("json").as_slice(), 0)
             .expect("record");
-        file.set_modified(used).expect("mtime");
+        file.file().set_modified(used).expect("mtime");
         // The busy_file must outlive the scan: return both.
         std::mem::forget(busy_file);
         file
@@ -3702,7 +3659,7 @@ mod tests {
     }
 
     /// Two quiet idle residents of other owners, as `sleep` processes.
-    fn idle_peers(dir: &Path) -> (Vec<std::process::Child>, Vec<File>) {
+    fn idle_peers(dir: &Path) -> (Vec<std::process::Child>, Vec<Flock>) {
         let now = SystemTime::now();
         let old = now - PRESSURE_UNUSED - Duration::from_secs(20);
         let peers: Vec<_> = (0..2)
@@ -4001,8 +3958,8 @@ mod tests {
     fn tracking_a_tree_waits_for_the_gate() {
         let dir = tempfile::tempdir().expect("ledger dir");
         let mut lease = held(dir.path(), slot(Face::AnalysisServer, "a", 1, true));
-        let gate = open_gate(dir.path()).expect("gate");
-        gate.lock().expect("an admission holds the gate");
+        let gate =
+            Flock::lock(open_gate(dir.path()).expect("gate")).expect("an admission holds the gate");
         let (rewritten, rewrites) = mpsc::channel();
         let tracker = std::thread::spawn(move || {
             lease.track(4242);

@@ -40,7 +40,6 @@ mod inputs;
 #[cfg(all(test, unix))]
 mod live;
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -135,7 +134,7 @@ pub(crate) struct Live {
     /// The files and directories the host's plugin code read.
     external: inputs::Watch,
     /// The artifact's in-use lock, released after the host is gone.
-    _lock: File,
+    _lock: dartq_toolchain::flock::Flock,
 }
 
 impl Live {
@@ -882,6 +881,8 @@ fn tree_rss(pid: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dartq_toolchain::flock::Flock;
+    use std::fs::File;
 
     #[test]
     fn the_switch_tiers_env_over_project_over_global() {
@@ -1165,8 +1166,8 @@ mod tests {
         let plan = sidecar.serving.as_ref().expect("serving").plan.clone();
         // A peer holds the key's build lock: this start's build waits.
         std::fs::create_dir_all(&hosts).expect("mkdir");
-        let peer = File::create(hosts.join(format!("{key}.lock"))).expect("lock");
-        peer.lock().expect("lock");
+        let peer = Flock::lock(File::create(hosts.join(format!("{key}.lock"))).expect("lock"))
+            .expect("lock");
 
         let job = sidecar.fresh(&plan, &key, &sdk, roots.to_vec());
         let waiting = Instant::now();
@@ -1195,8 +1196,8 @@ mod tests {
             Decision::Host { .. }
         ));
 
-        let other = File::create(hosts.join("other.lock")).expect("lock");
-        other.lock().expect("lock");
+        let other =
+            Flock::lock(File::create(hosts.join("other.lock")).expect("lock")).expect("lock");
         sidecar.job = Some(sidecar.fresh(&plan, "other", &sdk, roots.to_vec()));
         let stopping = Instant::now();
         sidecar.stop();

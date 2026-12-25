@@ -318,12 +318,12 @@ fn unreached() -> io::Error {
 /// around a hit's materialization and a run's post-ingest, so two
 /// shims in the same tree — a terminal and an IDE — queue instead of
 /// interleaving a placement with a scan (audit A14). The lock is held
-/// by the open file description: dropping the guard closes the file
-/// and releases it, and a crashed shim's descriptor dies with the
-/// process, so a tree can never stay wedged.
+/// by the open file description: dropping the guard releases it, and a
+/// crashed shim's descriptor dies with the process, so a tree can never
+/// stay wedged.
 #[cfg(unix)]
 pub(crate) struct TreeLock {
-    _file: File,
+    _lock: dartq_toolchain::flock::Flock,
 }
 
 /// The contention poll interval: a blocking `flock` cannot be given a
@@ -347,8 +347,6 @@ impl TreeLock {
     /// then to proceed unsynchronized, which the per-process temp
     /// names keep safe from corruption).
     pub(crate) fn acquire(tree: &Path, wait: Duration) -> io::Result<Option<Self>> {
-        use std::os::unix::io::AsRawFd;
-
         let dir = tree.join(".dart_tool");
         fs::create_dir_all(&dir)?;
         let file = fs::OpenOptions::new()
@@ -356,23 +354,9 @@ impl TreeLock {
             .create(true)
             .truncate(false)
             .open(dir.join("dartq-bcache.lock"))?;
-        let deadline = Instant::now() + wait;
-        loop {
-            // SAFETY: flock(2) operates on the descriptor owned by
-            // `file` for the duration of the call; LOCK_EX|LOCK_NB
-            // returns immediately instead of sleeping in the kernel.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                return Ok(Some(TreeLock { _file: file }));
-            }
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EWOULDBLOCK) {
-                return Err(err);
-            }
-            if Instant::now() >= deadline {
-                return Ok(None);
-            }
-            std::thread::sleep(TREE_LOCK_POLL);
-        }
+        let lock =
+            dartq_toolchain::flock::Flock::wait(file, Instant::now() + wait, TREE_LOCK_POLL)?;
+        Ok(lock.map(|lock| TreeLock { _lock: lock }))
     }
 }
 

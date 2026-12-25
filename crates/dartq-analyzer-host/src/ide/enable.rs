@@ -395,12 +395,10 @@ fn write_over(path: &Path, original: Option<&str>, bytes: &[u8]) -> Result<(), S
 }
 
 /// `enable`'s and `disable`'s exclusion: held until dropped.
-struct Lock(#[allow(dead_code)] fs::File);
+struct Lock(#[allow(dead_code)] dartq_toolchain::flock::Flock);
 
-/// How long a held lock is retried before the run refuses. A process
-/// spawned by any thread holds a copy of every descriptor from its fork
-/// to its exec — the lock's too, which keeps the lock taken after its
-/// owner dropped it — so a lock found held may be free a moment later.
+/// How long a held lock is retried before the run refuses: another
+/// `enable` or `disable` holds it for its few file edits.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn lock(paths: &Paths) -> Result<Lock, String> {
@@ -412,23 +410,13 @@ fn lock(paths: &Paths) -> Result<Lock, String> {
         .write(true)
         .open(&path)
         .map_err(|error| io_error(&path, &error))?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd as _;
-        let deadline = std::time::Instant::now() + LOCK_WAIT;
-        // SAFETY: flock on an fd this function owns; no memory is passed.
-        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            if std::time::Instant::now() >= deadline {
-                return Err(
-                    "another `dartq ide enable` or `disable` is running; run this again once it \
-                     ends"
-                        .into(),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    }
-    Ok(Lock(file))
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    dartq_toolchain::flock::Flock::wait(file, deadline, std::time::Duration::from_millis(10))
+        .map_err(|error| io_error(&path, &error))?
+        .map(Lock)
+        .ok_or_else(|| {
+            "another `dartq ide enable` or `disable` is running; run this again once it ends".into()
+        })
 }
 
 /// The directory entries of `dir`, sorted; none when it cannot be read.

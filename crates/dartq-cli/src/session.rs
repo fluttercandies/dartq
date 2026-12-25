@@ -803,7 +803,7 @@ fn serve_loop(args: &ServeArgs, idle_timeout: Duration) -> u8 {
         // complements the job gate: the gate releases idle residents only
         // when an admission needs the memory; the monitor gives it back
         // before anyone has to ask.
-        if monitored && hosting(&session) == 0 && !busy.held {
+        if monitored && hosting(&session) == 0 && busy.lock.is_none() {
             for victim in pressure.tick(std::process::id(), max_percent, true) {
                 let _ = events.append(
                     "session",
@@ -871,33 +871,42 @@ fn wait_listener(listener: &UnixListener, tick: Duration) {
 /// ledger releases a resident only when it can take the lock itself).
 #[cfg(unix)]
 struct Busy {
-    file: Option<std::fs::File>,
-    held: bool,
+    path: Option<PathBuf>,
+    lock: Option<dartq_toolchain::flock::Flock>,
 }
 
 #[cfg(unix)]
 impl Busy {
     fn open(path: &Path) -> Self {
-        let file = std::fs::OpenOptions::new()
+        let created = Self::file(path).is_ok();
+        Self {
+            path: created.then(|| path.to_owned()),
+            lock: None,
+        }
+    }
+
+    fn file(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .open(path)
-            .ok();
-        Self { file, held: false }
     }
 
     fn hold(&mut self, held: bool) {
-        let Some(file) = &self.file else {
+        let Some(path) = &self.path else {
             return;
         };
-        if held == self.held {
+        if held == self.lock.is_some() {
             return;
         }
-        let changed = if held { file.lock() } else { file.unlock() };
-        if changed.is_ok() {
-            self.held = held;
-        }
+        self.lock = if held {
+            Self::file(path)
+                .and_then(dartq_toolchain::flock::Flock::lock)
+                .ok()
+        } else {
+            None
+        };
     }
 }
 
@@ -1234,10 +1243,8 @@ pub(crate) mod tests {
         let path = dir.path().join("busy.lock");
         let mut busy = Busy::open(&path);
         let free = || {
-            std::fs::File::open(&path)
-                .expect("busy lock")
-                .try_lock()
-                .is_ok()
+            dartq_toolchain::flock::is_free(&std::fs::File::open(&path).expect("busy lock"))
+                .expect("probe")
         };
         assert!(free(), "an idle daemon is releasable");
         busy.hold(true);
@@ -1637,7 +1644,7 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_secs(2));
         let busy = std::fs::File::open(layout.dir.join("busy.lock")).expect("busy lock");
         assert!(
-            matches!(busy.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            !dartq_toolchain::flock::is_free(&busy).expect("probe"),
             "a live test run keeps the daemon unreleasable"
         );
         assert!(
