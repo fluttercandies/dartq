@@ -397,6 +397,12 @@ fn write_over(path: &Path, original: Option<&str>, bytes: &[u8]) -> Result<(), S
 /// `enable`'s and `disable`'s exclusion: held until dropped.
 struct Lock(#[allow(dead_code)] fs::File);
 
+/// How long a held lock is retried before the run refuses. A process
+/// spawned by any thread holds a copy of every descriptor from its fork
+/// to its exec — the lock's too, which keeps the lock taken after its
+/// owner dropped it — so a lock found held may be free a moment later.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn lock(paths: &Paths) -> Result<Lock, String> {
     let path = paths.dir.join(".lock");
     fs::create_dir_all(&paths.dir).map_err(|error| io_error(&paths.dir, &error))?;
@@ -409,12 +415,17 @@ fn lock(paths: &Paths) -> Result<Lock, String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd as _;
+        let deadline = std::time::Instant::now() + LOCK_WAIT;
         // SAFETY: flock on an fd this function owns; no memory is passed.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(
-                "another `dartq ide enable` or `disable` is running; run this again once it ends"
-                    .into(),
-            );
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::time::Instant::now() >= deadline {
+                return Err(
+                    "another `dartq ide enable` or `disable` is running; run this again once it \
+                     ends"
+                        .into(),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
     Ok(Lock(file))

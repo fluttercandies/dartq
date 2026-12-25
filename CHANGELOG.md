@@ -187,6 +187,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dartq ide enable` and `disable` no longer refuse as "another `dartq ide
+  enable` or `disable` is running" when none is: a process spawned at the
+  same moment keeps a copy of the lock until it starts its program. A run
+  that finds the lock held now waits up to 2 s for it.
 - A resident daemon no longer loses an edit when a run adds a root to its
   pool (since 0.1.38): after an edit, a run over a nested root of the
   served package (`dartq analyze lib`, `dartq analyze lib/b.dart`) or

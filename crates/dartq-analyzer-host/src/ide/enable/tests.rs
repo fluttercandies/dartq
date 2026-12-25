@@ -650,6 +650,28 @@ fn a_second_run_refuses_while_the_first_holds_the_lock() {
     assert!(home.enable(Os::Mac, false, false).is_ok());
 }
 
+/// A process another thread spawns holds a copy of the lock's descriptor
+/// until its exec, keeping the lock taken past its drop: a run that
+/// follows waits it out instead of refusing.
+#[test]
+fn a_lock_a_spawned_child_still_holds_is_waited_out() {
+    let home = machine();
+    let paths = Paths::of(&home.path());
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawning = std::sync::Arc::clone(&stop);
+    let spawner = std::thread::spawn(move || {
+        while !spawning.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = std::process::Command::new("true")
+                .env("PATH", "/usr/bin:/bin")
+                .status();
+        }
+    });
+    let refused = (0..2000).filter(|_| lock(&paths).is_err()).count();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    spawner.join().expect("the spawner");
+    assert_eq!(refused, 0);
+}
+
 #[test]
 fn a_file_changed_after_planning_is_not_overwritten() {
     let home = machine();
