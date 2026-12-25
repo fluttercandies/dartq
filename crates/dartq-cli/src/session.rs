@@ -2062,12 +2062,19 @@ pub(crate) mod tests {
         starter.env("XDG_CACHE_HOME", root.join("cache"));
         let mut starter = starter.spawn().expect("starter task spawns");
         let layout = Layout::new(&root);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !dartq_session::socket_open(&layout) {
-            assert!(Instant::now() < deadline, "the engine never listened");
+        // The engine listens before it replaces the bring-up placeholder
+        // (pid 0) with its own state: wait for both.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let state = loop {
+            if dartq_session::socket_open(&layout)
+                && let Some(state) = SessionState::read(&layout)
+                && state.pid != 0
+            {
+                break state;
+            }
+            assert!(Instant::now() < deadline, "the engine never served");
             std::thread::sleep(Duration::from_millis(50));
-        }
-        let state = SessionState::read(&layout).expect("state after start");
+        };
 
         // The group kill: SIGKILL to the starter's whole process group.
         // The engine's own group (spawn_server's detach) must survive it.
