@@ -4,7 +4,7 @@
 //! faces share).
 
 #![allow(clippy::semicolon_if_nothing_returned)]
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 use clap::Args;
@@ -50,8 +50,7 @@ pub fn run_entry(args: &PackagesArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut out = crate::output::Document::default();
     let written = match args.format {
         OutputFormat::Lon => crate::output::write_lon(&mut out, &lon_document(&listing)),
         OutputFormat::Json => write_json(&mut out, &listing),

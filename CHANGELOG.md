@@ -205,6 +205,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   version and the binary, and a table another dartq wrote is built
   afresh, where an upgraded dartq trusted what the previous scanner and
   parser had read of an unchanged file.
+- Every face prints its document to stdout in one write at its end, and
+  `dartq daemon` and `dartq mcp` each frame in one write: past 8 KiB a
+  document went out in pieces, between which another thread's output
+  could land. No face holds the stdout lock while it computes —
+  `dartq check`, `dartq packages` and `dartq mcp` did, so an output line
+  from a thread the run waited for could hang it — and a face that fails
+  with a panic prints none of its document.
 - The in-process engine (`--engine`), `dartq daemon` and `dartq fix`
   run the analysis options' plugins under the run's own SDK — the one
   `--sdk-path`, `$DART_SDK`, `dartq.yaml`, `.fvmrc` or `PATH` resolved —

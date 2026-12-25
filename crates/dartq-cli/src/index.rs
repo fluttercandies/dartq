@@ -11,7 +11,7 @@
 //! query faces' machine grammar.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
-use std::io::{self, BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -59,7 +59,7 @@ pub(crate) struct IndexArgs {
 /// panic can leave a truncated prefix — the same trade every streaming face
 /// makes, and a consumer detects it by the missing terminal newline/counts.
 pub(crate) fn run_entry(args: &IndexArgs) -> u8 {
-    run(args, &mut BufWriter::new(io::stdout()))
+    run(args, &mut crate::output::Document::default())
 }
 
 fn run(args: &IndexArgs, out: &mut impl Write) -> u8 {

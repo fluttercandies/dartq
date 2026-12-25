@@ -23,7 +23,7 @@
 //! the same bytes.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
-use std::io::{self, BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -79,7 +79,7 @@ pub(crate) struct ImpactArgs {
 /// stdout kept empty, because [`run`] writes only after the query fully
 /// succeeded.
 pub(crate) fn run_entry(args: &ImpactArgs) -> u8 {
-    let outcome = crate::crash_tier(|| run(args, &mut BufWriter::new(io::stdout())));
+    let outcome = crate::crash_tier(|| run(args, &mut crate::output::Document::default()));
     let Ok(code) = outcome else {
         eprintln!("dartq: internal error: analysis panicked");
         return exit::INTERNAL_ERROR;

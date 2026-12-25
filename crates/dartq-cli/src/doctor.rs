@@ -97,7 +97,7 @@ pub(crate) fn run(args: &DoctorArgs) -> u8 {
     };
     let me = std::process::id();
     let mut listed = FxHashSet::default();
-    let mut out = std::io::stdout();
+    let mut out = crate::output::Document::default();
     let mut print = |row: &Row<'_>| {
         serde_json::to_writer(&mut out, &row.json()).is_ok() && writeln!(out).is_ok()
     };

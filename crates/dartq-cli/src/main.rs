@@ -159,7 +159,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -1568,8 +1568,7 @@ fn severity_tier(
 fn check(args: &CheckArgs) -> u8 {
     // Buffered like the analyze/query faces: the writers emit one writeln
     // per line, and an unbuffered lock would flush per diagnostic line.
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut out = crate::output::Document::default();
     check_run(args, &mut out)
 }
 
@@ -1962,13 +1961,12 @@ fn official_face(
         let mut roots = RootMemo::default();
         let root = analysis_root(&resolved, &mut roots);
         let dart = dartq_toolchain::find_dart(None);
-        // Stdout and stderr are locked per write, never for the run: a
-        // `println!` or `eprintln!` on a rayon worker of the analysis below
-        // (a `rayon::join` from this thread runs both halves on workers)
-        // would block on a lock this thread holds while it waits for them.
-        // No face holds the stdout lock across its run
-        // (`no_face_holds_the_stdout_lock_for_its_run`).
-        let out = &mut BufWriter::new(io::stdout());
+        // Stdout and stderr are never locked for the run: an `eprintln!`
+        // on a rayon worker of the analysis below (a `rayon::join` from
+        // this thread runs both halves on workers) would block on a lock
+        // this thread holds while it waits for them. The document goes out
+        // in one write at its end (`no_worker_thread_writes_stdout`).
+        let out = &mut crate::output::Document::default();
         let err = &mut io::stderr();
         // The resident server first: it shares one server between clients,
         // so a client never holds a queue ticket; the daemon takes one only
@@ -2632,7 +2630,7 @@ fn analyze_engine(args: &AnalyzeArgs) -> u8 {
     if args.fast {
         return check(&check_from_analyze(args));
     }
-    let outcome = crash_tier(|| analyze_run(args, &mut BufWriter::new(io::stdout())));
+    let outcome = crash_tier(|| analyze_run(args, &mut crate::output::Document::default()));
     if let Ok(code) = outcome {
         code
     } else {
@@ -3871,13 +3869,13 @@ fn daemon(args: &DaemonArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    // The reader thread owns stdin; only the main loop writes stdout, so the
-    // buffer takes the lock per write only. The `Stdin` handle (not `StdinLock`) is what is
+    // The reader thread owns stdin; only the main loop writes stdout, one
+    // whole frame per flush. The `Stdin` handle (not `StdinLock`) is what is
     // `Send`. When the input ends the reader may still be blocked on the
     // next read — process exit reaps it. With `--watch`, the server also
     // spawns its poll thread over the package directory.
     let stdin = io::BufReader::new(io::stdin());
-    let stdout = io::BufWriter::new(io::stdout());
+    let stdout = crate::output::Document::default();
     let watch = args
         .watch
         .then(|| dartq_daemon::WatchOptions::new(args.dir.clone()));
@@ -4054,7 +4052,7 @@ fn target_panel(target: ContextTarget) -> &'static str {
 /// after the query fully succeeded.
 fn query_symbol(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_symbol_run(args, &mut BufWriter::new(io::stdout()))
+        query_symbol_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4070,7 +4068,7 @@ fn query_symbol(args: &SymbolArgs) -> u8 {
 /// land. Same tiers, same runner shape.
 fn query_references(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_references_run(args, &mut BufWriter::new(io::stdout()))
+        query_references_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4107,7 +4105,7 @@ fn query_references_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query callers` — crash tier like [`query_symbol`].
 fn query_callers(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_callers_run(args, &mut BufWriter::new(io::stdout()))
+        query_callers_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4165,7 +4163,7 @@ fn query_callers_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query implementations` — crash tier like [`query_symbol`].
 fn query_implementations(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_implementations_run(args, &mut BufWriter::new(io::stdout()))
+        query_implementations_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4222,7 +4220,7 @@ fn query_implementations_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// `dartq query dependencies` — crash tier like [`query_symbol`].
 fn query_dependencies(args: &SymbolArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_dependencies_run(args, &mut BufWriter::new(io::stdout()))
+        query_dependencies_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4286,7 +4284,7 @@ fn query_dependencies_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// token-economics docs) — so each line is the single faces' own JSON.
 fn query_batch(args: &BatchArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        query_batch_run(args, &mut BufWriter::new(io::stdout()))
+        query_batch_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4436,7 +4434,7 @@ fn query_symbol_run(args: &SymbolArgs, out: &mut impl Write) -> u8 {
 /// after the report fully succeeded.
 fn explain_entry(args: &ExplainArgs) -> u8 {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        explain_run(args, &mut BufWriter::new(io::stdout()))
+        explain_run(args, &mut crate::output::Document::default())
     }));
     if let Ok(code) = outcome {
         code
@@ -4975,7 +4973,11 @@ fn bcache(args: &BcacheArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    if write_json_value(&mut io::stdout(), &value).is_err() {
+    let mut out = crate::output::Document::default();
+    if write_json_value(&mut out, &value)
+        .and_then(|()| out.flush())
+        .is_err()
+    {
         return exit::INTERNAL_ERROR;
     }
     exit::CLEAN
@@ -5005,7 +5007,7 @@ fn cache(args: &CacheArgs) -> u8 {
             return exit::INTERNAL_ERROR;
         }
     };
-    let mut out = io::stdout();
+    let mut out = crate::output::Document::default();
     let (written, failed) = match args.cmd {
         CacheFace::Stats => {
             let report = dartq_commands::cache::stats(&config);
@@ -5016,7 +5018,7 @@ fn cache(args: &CacheArgs) -> u8 {
             (report.write_lines(&mut out), report.failed)
         }
     };
-    if let Err(err) = written {
+    if let Err(err) = written.and_then(|()| out.flush()) {
         eprintln!("dartq: {err}");
         return exit::INTERNAL_ERROR;
     }
@@ -5037,45 +5039,145 @@ mod tests {
     use dartq_source::FileTable;
     use filetime::{FileTime, set_file_mtime};
 
-    /// No face holds the stdout lock across its run: a worker thread of
-    /// the run that prints (a `rayon::join` half, a plugin host's pump)
-    /// would wait for the lock while the run waits for the worker. The
-    /// faces write through `BufWriter<Stdout>`, which locks per write: a
-    /// worker's line lands while the run's buffer stands.
-    #[test]
-    fn no_face_holds_the_stdout_lock_for_its_run() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut held = Vec::new();
-        let mut dirs = vec![src];
+    /// The CLI's non-test sources under `crates/`, each with its text cut
+    /// at its `#[cfg(test)]` module.
+    fn workspace_sources() -> Vec<(PathBuf, String)> {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("the crates folder")
+            .to_path_buf();
+        let mut sources = Vec::new();
+        let mut dirs = vec![crates];
         while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(&dir).expect("src") {
+            for entry in fs::read_dir(&dir).expect("a source folder") {
                 let path = entry.expect("entry").path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
                 if path.is_dir() {
-                    dirs.push(path);
-                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    if !matches!(
+                        name,
+                        "tests" | "target" | "fixtures" | "benches" | "examples"
+                    ) {
+                        dirs.push(path);
+                    }
+                } else if path.extension().is_some_and(|extension| extension == "rs")
+                    && name != "tests.rs"
+                    && path.components().any(|part| part.as_os_str() == "src")
+                {
                     let text = fs::read_to_string(&path).expect("read");
-                    let needle = ["stdout()", ".lock()"].concat();
-                    held.extend(
-                        text.lines()
-                            .enumerate()
-                            .filter(|(_, line)| line.contains(&needle))
-                            .map(|(at, _)| format!("{}:{}", path.display(), at + 1)),
-                    );
+                    let cut = text.find("#[cfg(test)]\nmod ").unwrap_or(text.len());
+                    sources.push((path, text[..cut].to_owned()));
                 }
             }
         }
-        assert_eq!(held, Vec::<String>::new());
-        let mut out = BufWriter::new(io::stdout());
-        let _ = out.write_all(b"");
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    let _ = io::stdout().write_all(b"");
+        sources
+    }
+
+    /// The text of the call whose `(` opens at `open`, to its matching
+    /// `)`: string and character literals skipped, comments not.
+    fn call_text(text: &str, open: usize) -> &str {
+        let bytes = text.as_bytes();
+        let (mut depth, mut at) = (0usize, open);
+        while at < bytes.len() {
+            match bytes[at] {
+                b'"' => {
+                    at += 1;
+                    while at < bytes.len() && bytes[at] != b'"' {
+                        at += if bytes[at] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
+                b'\'' if bytes.get(at + 1) == Some(&b'\\') => {
+                    while at + 1 < bytes.len() && bytes[at + 1] != b'\'' {
+                        at += 1;
+                    }
+                    at += 1;
+                }
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &text[open..=at];
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        &text[open..]
+    }
+
+    /// No face holds the stdout lock across its run, and no thread but a
+    /// face's own writes stdout: a face writes its document through
+    /// [`crate::output::Document`], one `write_all` at its end, so a
+    /// worker's write never lands inside it and a worker never waits on
+    /// a lock the run holds while the run waits for the worker. The lock
+    /// scan covers the CLI's sources; the worker scan every crate's
+    /// non-test sources: the closures handed to a thread or rayon spawn,
+    /// join or scope print nothing to stdout. (A function such a closure
+    /// calls is out of its reach.)
+    #[test]
+    fn no_worker_thread_writes_stdout() {
+        // Where `needle` starts in `text` as a word of its own on the left.
+        let words = |text: &str, needle: &str| -> Vec<usize> {
+            text.match_indices(needle)
+                .map(|(at, _)| at)
+                .filter(|&at| {
+                    !text[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_alphanumeric() || before == '_')
                 })
-                .join()
-                .expect("a worker writes while the run's writer stands");
-        });
-        let _ = out.flush();
+                .collect()
+        };
+        let line = |text: &str, at: usize| text[..at].lines().count().max(1);
+        let mut found = Vec::new();
+        for (path, text) in workspace_sources() {
+            let face = path.starts_with(env!("CARGO_MANIFEST_DIR"));
+            for needle in ["stdout().lock()", "stdout.lock()"] {
+                for at in words(&text, needle).into_iter().filter(|_| face) {
+                    found.push(format!(
+                        "{}:{}: the stdout lock",
+                        path.display(),
+                        line(&text, at)
+                    ));
+                }
+            }
+            // A `thread::scope` body runs on its caller; its `spawn`s do not.
+            for opener in [
+                "thread::spawn(",
+                "rayon::spawn(",
+                "rayon::join(",
+                "rayon::scope(",
+                ".spawn(",
+                ".spawn_fifo(",
+            ] {
+                for (at, _) in text.match_indices(opener) {
+                    let open = at + opener.len() - 1;
+                    let call = call_text(&text, open);
+                    let printed = ["println!", "print!", "dbg!"]
+                        .iter()
+                        .flat_map(|needle| words(call, needle))
+                        .chain(call.match_indices("io::stdout()").map(|(at, _)| at))
+                        .min();
+                    if let Some(printed) = printed {
+                        found.push(format!(
+                            "{}:{}: stdout on a worker",
+                            path.display(),
+                            line(&text, open + printed)
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(found, Vec::<String>::new());
+        assert_eq!(
+            call_text("f(a, ')', \"(\", g(b)) + c", 1),
+            "(a, ')', \"(\", g(b))",
+            "the call's text"
+        );
     }
 
     /// Parses `args` (without the program name) into a subcommand; `None`

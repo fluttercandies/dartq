@@ -838,8 +838,11 @@ pub fn run_entry(args: &McpArgs) -> u8 {
     };
     let mcp = Mcp::attach(root, args.sdk.as_deref());
     let stdin = io::stdin();
-    let stdout = io::stdout();
-    let code = serve(BufReader::new(stdin.lock()), stdout.lock(), &mcp);
+    let code = serve(
+        BufReader::new(stdin.lock()),
+        crate::output::Document::default(),
+        &mcp,
+    );
     match code {
         Ok(code) => code,
         Err(error) => {

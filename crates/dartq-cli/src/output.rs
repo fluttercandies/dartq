@@ -54,9 +54,97 @@ pub(crate) enum OutputFormat {
     Text,
 }
 
+/// A face's stdout: what the face writes is held in memory and goes out
+/// in one `write_all` — one hold of the stdout lock — at each flush and
+/// at the drop, so every document reaches the reader whole, however long
+/// (a `BufWriter<Stdout>` writes a document past its 8 KiB buffer in
+/// pieces another thread's write may land between), and no lock is held
+/// while the face computes. A face unwinding from a panic prints nothing
+/// of its document: a partial set never poses as a result. Streams (the
+/// daemon's and MCP's frames) flush at each frame.
+#[derive(Default)]
+pub(crate) struct Document(Vec<u8>);
+
+impl std::io::Write for Document {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.0.is_empty() {
+            let mut stdout = std::io::stdout();
+            stdout.write_all(&self.0)?;
+            self.0.clear();
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::io::Write::flush(self);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+
+    /// A document far past a `BufWriter`'s 8 KiB, written in small pieces
+    /// while another thread writes stdout as fast as it can, reaches
+    /// stdout whole: the other thread's lines land before or after it,
+    /// never inside. The writes run in a self-spawned child, whose stdout
+    /// the test reads.
+    #[test]
+    fn a_document_reaches_stdout_whole() {
+        use std::io::Write as _;
+        let piece = [b'~'; 1024];
+        let document: Vec<u8> = std::iter::repeat_n(piece, 256).flatten().collect();
+        if std::env::var_os("DARTQ_DOCUMENT_SELFTEST").is_some() {
+            let done = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = std::io::stdout().write_all(b"x\n");
+                    }
+                });
+                let mut out = super::Document::default();
+                for _ in 0..256 {
+                    out.write_all(&piece).expect("held");
+                    std::thread::yield_now();
+                }
+                drop(out);
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "output::tests::a_document_reaches_stdout_whole",
+                "--nocapture",
+            ])
+            .env("DARTQ_DOCUMENT_SELFTEST", "1")
+            .output()
+            .expect("the child");
+        assert!(child.status.success(), "the child passed");
+        let printed = child.stdout;
+        assert!(
+            printed
+                .windows(document.len())
+                .any(|window| window == document.as_slice()),
+            "the document is contiguous in the child's stdout"
+        );
+        assert_eq!(
+            printed.iter().filter(|&&byte| byte == b'~').count(),
+            document.len(),
+            "and printed once"
+        );
+    }
 
     use serde_json::Value;
 
