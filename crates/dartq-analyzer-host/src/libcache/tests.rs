@@ -1130,3 +1130,36 @@ fn a_forgotten_tree_misses_until_written_again() {
     };
     assert_eq!(sorted(hit), sorted(map("right")));
 }
+
+/// The kept packs stay a small LRU: past [`super::KEPT_PACKS`] the least
+/// recently used goes, a hit moves its pack to the back, and a pack
+/// answers only under the identity its file had.
+#[test]
+fn the_kept_packs_are_a_bounded_lru() {
+    use std::sync::Arc;
+
+    let mut kept = super::Kept(Vec::new());
+    let key = |n: usize| {
+        (
+            PathBuf::from(format!("/c/packs/{n}.json")),
+            PathBuf::from("/w"),
+        )
+    };
+    for n in 0..super::KEPT_PACKS {
+        kept.insert(key(n), [n as u64; 5], Arc::new(super::Pack::default()));
+    }
+    // Pack 0 is used again: pack 1 is now the least recently used.
+    assert!(kept.get(&key(0).0, &key(0).1, [0; 5]).is_some());
+    assert!(
+        kept.get(&key(0).0, &key(0).1, [9; 5]).is_none(),
+        "another identity"
+    );
+    kept.insert(key(99), [99; 5], Arc::new(super::Pack::default()));
+    assert_eq!(kept.0.len(), super::KEPT_PACKS);
+    assert!(
+        kept.get(&key(1).0, &key(1).1, [1; 5]).is_none(),
+        "the LRU pack went"
+    );
+    assert!(kept.get(&key(0).0, &key(0).1, [0; 5]).is_some());
+    assert!(kept.get(&key(99).0, &key(99).1, [99; 5]).is_some());
+}

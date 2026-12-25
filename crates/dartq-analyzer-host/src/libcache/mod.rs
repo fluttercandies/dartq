@@ -144,10 +144,8 @@ impl Pack {
     pub(crate) fn read_shape(root: &Path, base: &Path, shape: &Hash) -> Option<Arc<Self>> {
         let path = Self::path(root, shape);
         let identity = workspace::identity(&path)?;
-        if let Some(kept) = KEPT.lock().get(&(path.clone(), base.to_path_buf()))
-            && kept.0 == identity
-        {
-            return Some(Arc::clone(&kept.1));
+        if let Some(kept) = KEPT.lock().get(&path, base, identity) {
+            return Some(kept);
         }
         let text = std::fs::read_to_string(&path).ok()?;
         let spelled = json_text(&format!("{}/", base.display()));
@@ -160,20 +158,54 @@ impl Pack {
         // under: a write between the stat and the read is never kept.
         if workspace::identity(&path) == Some(identity) {
             KEPT.lock()
-                .insert((path, base.to_path_buf()), (identity, Arc::clone(&pack)));
+                .insert((path, base.to_path_buf()), identity, Arc::clone(&pack));
         }
         Some(pack)
     }
 }
 
-/// The packs this process read or wrote, by file and base, each with
-/// the identity its file had then: every write renames a new file into
-/// place, so a file that still carries the identity holds that pack.
-static KEPT: Kept = parking_lot::Mutex::new(rustc_hash::FxHashMap::with_hasher(
-    rustc_hash::FxBuildHasher,
-));
+/// The packs this process read or wrote last ([`Kept`]).
+static KEPT: parking_lot::Mutex<Kept> = parking_lot::Mutex::new(Kept(Vec::new()));
 
-type Kept = parking_lot::Mutex<rustc_hash::FxHashMap<(PathBuf, PathBuf), ([u64; 5], Arc<Pack>)>>;
+/// How many packs [`KEPT`] holds: a daemon serves one shape at a time (a
+/// pool's join or eviction moves it), so a few cover the shapes it moves
+/// between. Each pack is bounded by [`KEEP_TREES`] trees' entries.
+const KEPT_PACKS: usize = 4;
+
+/// The packs this process read or wrote, by file and base, each with
+/// the identity its file had then — every write renames a new file into
+/// place, so a file that still carries the identity holds that pack —
+/// the most recently used last, at most [`KEPT_PACKS`].
+struct Kept(Vec<((PathBuf, PathBuf), [u64; 5], Arc<Pack>)>);
+
+impl Kept {
+    /// The pack kept for `path` under `base` while its file carries
+    /// `identity`, now the most recently used.
+    fn get(&mut self, path: &Path, base: &Path, identity: [u64; 5]) -> Option<Arc<Pack>> {
+        let at = self
+            .0
+            .iter()
+            .position(|((kept, at), id, _)| kept == path && at == base && *id == identity)?;
+        let entry = self.0.remove(at);
+        let pack = Arc::clone(&entry.2);
+        self.0.push(entry);
+        Some(pack)
+    }
+
+    /// Keeps `pack` for `key` under `identity`, dropping the least
+    /// recently used past [`KEPT_PACKS`].
+    fn insert(&mut self, key: (PathBuf, PathBuf), identity: [u64; 5], pack: Arc<Pack>) {
+        self.remove(&key);
+        if self.0.len() == KEPT_PACKS {
+            self.0.remove(0);
+        }
+        self.0.push((key, identity, pack));
+    }
+
+    fn remove(&mut self, key: &(PathBuf, PathBuf)) {
+        self.0.retain(|(kept, _, _)| kept != key);
+    }
+}
 
 /// A workspace key under the plugin mode tag of the answer, spelled as a
 /// pack key with its entry kind.
@@ -466,7 +498,7 @@ fn keep_writing(root: &Path, workspace: &Workspace, pack: Pack) -> Result<(), Un
     KEPT.lock().remove(&key);
     write(&path, text.as_bytes()).map_err(|_| Uncacheable::new("the pack write"))?;
     if let Some(identity) = workspace::identity(&path) {
-        KEPT.lock().insert(key, (identity, Arc::new(pack)));
+        KEPT.lock().insert(key, identity, Arc::new(pack));
     }
     Ok(())
 }
