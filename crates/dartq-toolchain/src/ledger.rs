@@ -878,6 +878,7 @@ fn env_token(dir: &Path) -> Option<String> {
     let mut file = File::open(dir.join(&token)).ok()?;
     // A held lock is a live holder; a free one is a dead holder's.
     if try_lock(&file).unwrap_or(true) {
+        let _ = file.unlock();
         return None;
     }
     // The holder rewrites its record in place (truncate, then write), so
@@ -916,6 +917,38 @@ fn try_lock(file: &File) -> io::Result<bool> {
         Err(fs::TryLockError::WouldBlock) => Ok(false),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }
+}
+
+/// A held flock, unlocked before its file closes. A lock left to the
+/// close outlives it while another thread spawns a child: the spawn
+/// copies this process's descriptors, close-on-exec ones too, and the
+/// lock stays held until the child's exec closes the copy — so a peer
+/// would read a released lock as held.
+struct Locked(File);
+
+impl Locked {
+    fn lock(file: File) -> io::Result<Self> {
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Whether no one holds `path`'s lock; a probe that takes it lets it go
+/// at once ([`Locked`]).
+fn free(path: &Path) -> bool {
+    File::open(path).is_ok_and(|file| {
+        let taken = try_lock(&file).unwrap_or(false);
+        if taken {
+            let _ = file.unlock();
+        }
+        taken
+    })
 }
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -980,9 +1013,7 @@ fn scan(dir: &Path) -> Vec<(PathBuf, Holder)> {
             let rss = record.pid.map_or(0, |pid| {
                 crate::proc::rss_of(&rows, &crate::proc::tree_excluding(&rows, pid, &roots))
             });
-            let idle = record.release.as_ref().map(|release| {
-                File::open(&release.busy).is_ok_and(|busy| try_lock(&busy).unwrap_or(false))
-            });
+            let idle = record.release.as_ref().map(|release| free(&release.busy));
             let holder = Holder {
                 face: record.face,
                 label: record.label,
@@ -1049,7 +1080,7 @@ impl Lease {
         }
         // Rewritten under the gate lock: an admission scan never reads
         // the record between its truncation and its write.
-        let gate = open_gate(&self.dir).and_then(|gate| gate.lock().map(|()| gate));
+        let gate = open_gate(&self.dir).and_then(Locked::lock);
         self.record.sized = true;
         self.record.bytes = self.record.bytes.max(peak);
         self.write();
@@ -1061,7 +1092,7 @@ impl Lease {
         // Rewritten under the gate lock, as in `record_peak_with_source`:
         // a scan that read the record truncated would skip the holder and
         // admit past its slot.
-        let gate = open_gate(&self.dir).and_then(|gate| gate.lock().map(|()| gate));
+        let gate = open_gate(&self.dir).and_then(Locked::lock);
         self.record.pid = Some(pid);
         self.write();
         drop(gate);
@@ -1079,7 +1110,7 @@ impl Lease {
             return;
         }
         // Rewritten under the gate lock, as in `record_peak_with_source`.
-        let gate = open_gate(&self.dir).and_then(|gate| gate.lock().map(|()| gate));
+        let gate = open_gate(&self.dir).and_then(Locked::lock);
         self.record.slot = false;
         self.write();
         drop(gate);
@@ -1363,8 +1394,7 @@ pub fn book_resident(request: Request) -> Option<Lease> {
 fn book_in(dir: &Path, mut request: Request) -> Option<Lease> {
     fs::create_dir_all(dir).ok()?;
     request.slot = false;
-    let gate = open_gate(dir).ok()?;
-    gate.lock().ok()?;
+    let _gate = open_gate(dir).and_then(Locked::lock).ok()?;
     hold(dir, &request, request.bytes).ok()
 }
 
@@ -1422,7 +1452,8 @@ fn admit_in<T>(
     mut book: impl FnMut(&Request, u64) -> io::Result<T>,
 ) -> Result<T, Error> {
     fs::create_dir_all(dir)?;
-    let gate = open_gate(dir)?;
+    // Unlocked on every way out ([`Locked`]).
+    let gate = Locked(open_gate(dir)?);
     let started = Instant::now();
     let mut waiting: Option<Shortfall> = None;
     let mut noted = started;
@@ -1431,7 +1462,7 @@ fn admit_in<T>(
     let mut released: Vec<(PathBuf, Instant)> = Vec::new();
     let mut ticket: Option<Ticket> = None;
     loop {
-        gate.lock()?;
+        gate.0.lock()?;
         if request.slot && ticket.is_none() {
             ticket = Some(Ticket::join(dir)?);
         }
@@ -1581,7 +1612,7 @@ fn admit_in<T>(
                 }));
             }
         }
-        drop(gate.unlock());
+        drop(gate.0.unlock());
         if stop() {
             return Err(Error::Stopped);
         }
@@ -1728,6 +1759,7 @@ fn release_holder(path: &Path) -> bool {
     let Some(_busy) = File::open(&release.busy)
         .ok()
         .filter(|busy| try_lock(busy).unwrap_or(false))
+        .map(Locked)
     else {
         return false;
     };

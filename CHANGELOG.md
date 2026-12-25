@@ -635,6 +635,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and a contradicted early answer was logged as inconclusive and kept its
   entries until the next write. The proof is taken after the reply, and
   now waits up to 1 s.
+- The job gate no longer reads a lock it let go as still held. A lock
+  released by closing its file stays held while another thread of the
+  process spawns a child, until that child starts its program (the spawn
+  copies every descriptor, close-on-exec ones too), so a peer could take
+  an idle resident analyzer for busy and not release it to make room, or
+  wait on the gate for a few milliseconds more. The gate unlocks its
+  locks, and the probe locks it takes on other holders' files, before it
+  closes them.
 
 ## [0.1.38] - 2026-12-22
 
