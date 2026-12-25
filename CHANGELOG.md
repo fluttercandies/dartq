@@ -184,7 +184,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   daemon-less answer and of every live check. Checking that a restored
   tree may be archived compares devices before paths (3 ms twice per
   daemon-less answer over 29k files).
-
 - A library-cache load that follows another over the same tree keys
   only what moved since: the Dart files whose identity moved are read
   and parsed again, the cycle signatures are signed again only up the
@@ -202,14 +201,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache holds, instead of after every load (4 MB over 23k libraries).
   The cache format moved: entries written by earlier versions are not
   read.
-
 - On macOS the job gate and the memory budget read the process table
   from the kernel instead of running `ps`: a resident daemon taking its
   job slot for an edit, which every early answer waits for, takes 1 ms
   instead of 28 ms, and every RSS sample of a running analysis is as
   much cheaper. A process the kernel does not let dartq read (another
   user's) is still measured through `ps`.
-
 - A resident daemon keeps the library-cache pack it last read or wrote
   and answers from it while the pack file carries the identity it had:
   an early answer no longer parses the 5 MB pack (10 ms over 23k
@@ -217,23 +214,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when every entry is already in the pack and was referenced within the
   newer half of the generations a pack keeps, instead of rewriting the
   whole pack to move the entries' generation.
-
 - The digest a resident daemon's capture is skipped by hashes the tree
-  on every core: 1 ms instead of 8 ms of every edit's early answer over
-  36k files.
-
+  on every core instead of one, ahead of every edit's early answer.
 - A daemon-less run starts the event-history replay of its tree as soon
   as it read the archive's head, and decodes the archived snapshot while
   the replay waits for its canaries, instead of decoding the whole
   archive first; the archive is written from the tree as it is held
   instead of from a copy.
-
 - A resident daemon writes a live server's library-cache entries after
   the reply on a thread of its own: the next run no longer queues behind
   the pinned inputs' re-stat, the second load and the pack write. The
   second load derives from the capture's instead of going through the
   daemon's facts table, and every file is still renamed into place
-  whole, so a daemon that dies mid-write leaves the cache as it was.
+  whole, so a daemon that dies mid-write leaves the cache as it was. A
+  run right after a reply that wrote entries over 23k libraries answers
+  in 61 ms instead of 109 ms, what a run over an unchanged tree takes.
 
 ### Fixed
 
