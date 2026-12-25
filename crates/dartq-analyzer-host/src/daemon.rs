@@ -3593,15 +3593,20 @@ const UNPINNED_PROBE: &str = "dartq analyze: answer record and library cache ski
 const UNPINNED: &str =
     "dartq analyze: library cache not saved (the plugin host reads inputs it cannot record)";
 
+/// The digest of every walked path with its identity, under `mode`: the
+/// tree and mode a live persist wrote. One update over every entry's
+/// legs, hashed on every core.
 fn live_digest(snapshot: &crate::snapshot::Snapshot, mode: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    crate::add(&mut hasher, mode);
+    let mut legs = Vec::with_capacity(snapshot.len() * 128);
+    crate::put(&mut legs, mode);
     for (path, stat) in snapshot.entries() {
-        crate::add(&mut hasher, path.as_os_str().as_encoded_bytes());
+        crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
         for leg in stat.identity() {
-            hasher.update(&leg.to_le_bytes());
+            legs.extend_from_slice(&leg.to_le_bytes());
         }
     }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_rayon(&legs);
     *hasher.finalize().as_bytes()
 }
 

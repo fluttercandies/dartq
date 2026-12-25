@@ -608,6 +608,50 @@ fn a_derived_load_is_the_full_load() {
     );
 }
 
+/// The kept memo reaches the cache after a full load, and after a
+/// derivation only once it read more files than a later process would
+/// rather read again than wait for the write.
+#[test]
+fn the_memo_is_written_once_it_drifted() {
+    let fixture = Fixture::new();
+    let store = tempfile::tempdir().expect("store");
+    let base = fixture.base();
+    let memo = || {
+        std::fs::read_dir(store.path().join("facts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "memo"))
+            .map(|entry| std::fs::read(entry.path()).expect("memo"))
+    };
+    let mut kept = super::workspace::Kept::default();
+    let load = |kept: &mut super::workspace::Kept| {
+        fixture.with_inputs(|inputs, snapshot| {
+            let loaded = kept
+                .load(store.path(), inputs, snapshot, &|bug| panic!("{bug}"))
+                .expect("cacheable");
+            kept.save(store.path(), &base);
+            loaded.derived
+        })
+    };
+    assert_eq!(load(&mut kept), None, "a full load");
+    let written = memo().expect("written after a full load");
+    for round in 0..64 {
+        fixture.write(
+            "pkg/lib/c.dart",
+            &format!("int c() {{ return {round}; }}\n"),
+        );
+        assert_eq!(load(&mut kept), Some(1));
+        assert_eq!(memo().as_ref(), Some(&written), "round {round}: not yet");
+    }
+    fixture.write("pkg/lib/c.dart", "int c() { return -1; }\n");
+    assert_eq!(load(&mut kept), Some(1));
+    assert_ne!(memo(), Some(written), "written past the drift");
+    // A later process derives from the cache's memo.
+    fixture.write("pkg/lib/a.dart", "import 'b.dart';\nint a() => b() + 1;\n");
+    assert_eq!(load(&mut super::workspace::Kept::default()), Some(1));
+}
+
 /// A remembered load is the load while the tree's paths and non-Dart
 /// files, the environment and the missing import targets hold — and
 /// nothing once any moves.

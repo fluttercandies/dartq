@@ -267,9 +267,16 @@ impl Memo {
 pub(crate) struct Kept {
     table: Option<Table>,
     memo: Option<Arc<Memo>>,
-    /// Whether `memo` is newer than the one the cache holds on disk.
-    unsaved: bool,
+    /// How many walked files `memo` read beyond the memo the cache holds:
+    /// `None` when the cache's memo is not one it derives from.
+    drift: Option<usize>,
 }
+
+/// How many walked files a kept memo may have read beyond the cache's
+/// before it is written: a later process derives from the cache's,
+/// reading each of them again, where writing the memo (4 MB over 23k
+/// libraries) would cost every answer more than that.
+const MEMO_DRIFT: usize = 64;
 
 /// The env switch that holds every derived load to a full one.
 const VERIFY_ENV: &str = "DARTQ_LIBRARY_CACHE_VERIFY";
@@ -287,10 +294,11 @@ impl Kept {
         snapshot: &Snapshot,
         bug: &dyn Fn(&str),
     ) -> Result<Workspace, Uncacheable> {
-        let memo = self
-            .memo
-            .take()
-            .or_else(|| Memo::read(root, inputs).map(Arc::new));
+        let memo = self.memo.take().or_else(|| {
+            let read = Memo::read(root, inputs).map(Arc::new);
+            self.drift = read.is_some().then_some(0);
+            read
+        });
         let derived = memo
             .as_deref()
             .and_then(|memo| Workspace::derive(memo, inputs, snapshot));
@@ -325,21 +333,25 @@ impl Kept {
                 Workspace::load(inputs, snapshot, table)?
             }
         };
-        self.unsaved |= workspace.derived != Some(0);
+        self.drift = workspace
+            .derived
+            .and_then(|read| self.drift.map(|drift| drift.saturating_add(read)));
         self.memo = Some(Arc::clone(&workspace.memo));
         Ok(workspace)
     }
 
     /// Persists the facts table when a load changed it, and the memo
-    /// when it is newer than the cache's.
+    /// when the cache holds none it derives from, or one it read more
+    /// than [`MEMO_DRIFT`] files beyond.
     pub(crate) fn save(&mut self, root: &Path, base: &Path) {
         if let Some(table) = self.table.as_mut() {
             table.save(root, base);
         }
         if let Some(memo) = self.memo.as_deref()
-            && std::mem::take(&mut self.unsaved)
+            && self.drift.is_none_or(|drift| drift > MEMO_DRIFT)
         {
             memo.write(root, base);
+            self.drift = Some(0);
         }
     }
 }

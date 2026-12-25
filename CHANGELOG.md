@@ -197,8 +197,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edited loads in full as before. The keys are the full load's, field
   for field; `DARTQ_LIBRARY_CACHE_VERIFY=1` holds every such load to a
   full one and logs a difference as a BUG in the events log. One file
-  edited over 23k libraries: 19 ms instead of 142 ms. The cache format
-  moved: entries written by earlier versions are not read.
+  edited over 23k libraries: 19 ms instead of 142 ms. The kept load
+  reaches the cache once it read more than 64 files beyond the one the
+  cache holds, instead of after every load (4 MB over 23k libraries).
+  The cache format moved: entries written by earlier versions are not
+  read.
 
 - On macOS the job gate and the memory budget read the process table
   from the kernel instead of running `ps`: a resident daemon taking its
@@ -214,6 +217,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when every entry is already in the pack and was referenced within the
   newer half of the generations a pack keeps, instead of rewriting the
   whole pack to move the entries' generation.
+
+- The digest a resident daemon's capture is skipped by hashes the tree
+  on every core: 1 ms instead of 8 ms of every edit's early answer over
+  36k files.
 
 ### Fixed
 
