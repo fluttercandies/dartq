@@ -81,8 +81,28 @@ pub(crate) struct Mark {
     streams: Vec<Stream>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Archive {
+/// An archive as it is written: the tree's shape, the mark and the
+/// snapshot, borrowed.
+#[derive(Serialize)]
+struct Archive<'a> {
+    format: u32,
+    binary: String,
+    roots: &'a [PathBuf],
+    packages: Option<&'a Path>,
+    sdk_home: &'a Path,
+    plan: &'a WalkPlan,
+    since: u64,
+    canary: &'a str,
+    streams: &'a [Stream],
+    snapshot: &'a Snapshot,
+}
+
+/// [`Archive`] up to its snapshot, as it is read: what a replay starts
+/// from, decoded ahead of the snapshot (its fields lead the archive's
+/// bytes).
+#[cfg(target_os = "macos")]
+#[derive(Deserialize)]
+struct Head {
     format: u32,
     binary: String,
     roots: Vec<PathBuf>,
@@ -92,7 +112,6 @@ struct Archive {
     since: u64,
     canary: String,
     streams: Vec<Stream>,
-    snapshot: Snapshot,
 }
 
 /// How a restore got its snapshot.
@@ -202,9 +221,9 @@ fn replayed(
     use crate::watch::fsevents;
 
     let bytes = std::fs::read(path).map_err(|_| "no archive".to_owned())?;
-    let (archive, _): (Archive, usize) =
-        bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
-            .map_err(|_| "an unreadable archive".to_owned())?;
+    let config = bincode_next::config::standard();
+    let (archive, read): (Head, usize) = bincode_next::serde::decode_from_slice(&bytes, config)
+        .map_err(|_| "an unreadable archive".to_owned())?;
     if archive.format != FORMAT || archive.binary != crate::binary_identity() {
         return Err("an archive of another dartq".into());
     }
@@ -214,7 +233,6 @@ fn replayed(
     {
         return Err("an archive of another shape".into());
     }
-    let mut snapshot = archive.snapshot;
     let mut plan = archive.plan;
     let current = streams(&plan).ok_or("the tree has no event history")?;
     if current != archive.streams {
@@ -223,11 +241,16 @@ fn replayed(
     if archive.since > fsevents::current_event_id() {
         return Err("the archive is ahead of the event history".into());
     }
-    // The re-stat of every recorded file runs while the replay waits for
-    // its canaries.
-    let (replayed, unseen) = replay_from(archive.since, &archive.canary, current, || {
-        crate::snapshot::unseen_moves(&snapshot)
+    // The snapshot is decoded, and every recorded file a move could hide
+    // from the history re-stat'ed, while the replay waits for its
+    // canaries.
+    let (replayed, decoded) = replay_from(archive.since, &archive.canary, current, || {
+        let (snapshot, _): (Snapshot, usize) =
+            bincode_next::serde::decode_from_slice(&bytes[read..], config).ok()?;
+        let unseen = crate::snapshot::unseen_moves(&snapshot);
+        Some((snapshot, unseen))
     });
+    let (mut snapshot, unseen) = decoded.ok_or("an unreadable archive")?;
     let (next, paths) = replayed?;
     let mut dirty: Vec<PathBuf> = paths
         .iter()
@@ -297,14 +320,14 @@ pub(crate) fn save(
     let archive = Archive {
         format: FORMAT,
         binary: crate::binary_identity(),
-        roots: roots.to_vec(),
-        packages: packages.map(Path::to_path_buf),
-        sdk_home: sdk_home.to_path_buf(),
-        plan: plan.clone(),
+        roots,
+        packages,
+        sdk_home,
+        plan,
         since: mark.since,
-        canary: mark.canary.clone(),
-        streams: mark.streams.clone(),
-        snapshot: snapshot.clone(),
+        canary: &mark.canary,
+        streams: &mark.streams,
+        snapshot,
     };
     let Ok(bytes) = bincode_next::serde::encode_to_vec(&archive, bincode_next::config::standard())
     else {

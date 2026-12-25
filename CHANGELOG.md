@@ -222,6 +222,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on every core: 1 ms instead of 8 ms of every edit's early answer over
   36k files.
 
+- A daemon-less run starts the event-history replay of its tree as soon
+  as it read the archive's head, and decodes the archived snapshot while
+  the replay waits for its canaries, instead of decoding the whole
+  archive first; the archive is written from the tree as it is held
+  instead of from a copy.
+
 ### Fixed
 
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide

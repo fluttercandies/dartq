@@ -203,17 +203,32 @@ fn a_replayed_restore_sees_every_change_the_walk_sees() {
     });
 }
 
+/// An archive as it is read whole, to be edited.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Stored {
+    format: u32,
+    binary: String,
+    roots: Vec<PathBuf>,
+    packages: Option<PathBuf>,
+    sdk_home: PathBuf,
+    plan: WalkPlan,
+    since: u64,
+    canary: String,
+    streams: Vec<Stream>,
+    snapshot: Snapshot,
+}
+
 #[test]
 fn a_history_that_cannot_be_proven_walks() {
     let tree = Tree::new();
     let first = tree.restore();
     tree.save(&first);
     let bytes = fs::read(&tree.archive).expect("archive");
-    let (archive, _): (Archive, usize) =
+    let (archive, _): (Stored, usize) =
         bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
             .expect("decodes");
-    let tamper = |edit: &dyn Fn(&mut Archive)| {
-        let (mut archive, _): (Archive, usize) =
+    let tamper = |edit: &dyn Fn(&mut Stored)| {
+        let (mut archive, _): (Stored, usize) =
             bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
                 .expect("decodes");
         edit(&mut archive);
