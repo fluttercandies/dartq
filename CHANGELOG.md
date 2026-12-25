@@ -384,8 +384,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it may take 20 s. A kept answer holds
   the executable, the shim, the manager, the folder and a blake3 digest
   of the rest, never the environment's values (a `MISE_GITHUB_TOKEN`
-  among them); an existing cache folder is narrowed to `0700`, one
-  another user owns is not used, and the answers an earlier build kept
+  among them); an existing cache folder is narrowed to `0700`, and one
+  another user owns, or one below a folder that another user owns or
+  others may write without the sticky bit (a shared `XDG_CACHE_HOME`), is
+  not used — mise and asdf are asked every time and another manager's
+  shim is not run; the probe script's files take random names, so one a
+  killed run left behind never fails the next probe. The answers an earlier build kept
   with the environment in clear are removed on first use. `dartq cache
   stats|gc` count the kept answers (the `shims` face) and remove those
   whose executable or folder is gone, that went a month unwritten or that

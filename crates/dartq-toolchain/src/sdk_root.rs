@@ -111,8 +111,10 @@ fn which(
     timeout: Duration,
 ) -> Option<PathBuf> {
     // A stamp that cannot pin the answer keeps nothing: the manager is
-    // asked every time. A folder another user owns is never read.
-    let cache = cache.filter(|dir| private_dir(dir));
+    // asked every time. A folder another user owns, or could replace, is
+    // never read.
+    let cache = cache.and_then(private_dir);
+    let cache = cache.as_deref();
     let kept = cache.and_then(|dir| {
         sweep_old_entries(dir);
         let stamp = stamp(shim, dart, cwd)?;
@@ -168,16 +170,10 @@ fn ask(manager: &Path, dart: &Path, cwd: &Path, timeout: Duration) -> Option<Pat
 /// config, both files new in a folder of `cache` only this user may
 /// open, and removed after.
 fn probe(dart: &Path, cwd: &Path, cache: &Path, timeout: Duration) -> Option<PathBuf> {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let dir = cache.join("probe");
-    if !private_dir(&dir) {
-        return None;
-    }
-    let stem = dir.join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    let dir = private_dir(&cache.join("probe"))?;
+    // A random name: one a crashed run left behind under a reused pid
+    // never blocks this run's exclusive create.
+    let stem = dir.join(format!("{:016x}", random()));
     let script = stem.with_extension("dart");
     let packages = stem.with_extension("json");
     let written = create_private(
@@ -830,37 +826,68 @@ fn cache_dir() -> Option<PathBuf> {
 }
 
 /// Makes `dir` (and what is missing above it) and leaves it readable by
-/// this user only: an existing folder is narrowed to `0700`. `false` —
-/// the folder is not used — when it cannot be made, is no real folder,
-/// or another user owns it.
-fn private_dir(dir: &Path) -> bool {
+/// this user only: an existing folder is narrowed to `0700`. The folder's
+/// real path, or `None` — the folder is not used — when it cannot be
+/// made, is no real folder, another user owns it, or a folder above it
+/// lets another user replace it ([`replaceable`]).
+fn private_dir(dir: &Path) -> Option<PathBuf> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    if builder.create(dir).is_err() {
-        return false;
-    }
-    let Ok(metadata) = std::fs::symlink_metadata(dir) else {
-        return false;
-    };
+    builder.create(dir).ok()?;
+    let metadata = std::fs::symlink_metadata(dir).ok()?;
     if !metadata.is_dir() {
-        return false;
+        return None;
     }
+    let real = std::fs::canonicalize(dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         // SAFETY: geteuid has no preconditions and cannot fail.
         if metadata.uid() != unsafe { libc::geteuid() } {
-            return false;
+            return None;
+        }
+        if real.ancestors().skip(1).any(replaceable) {
+            return None;
         }
         if metadata.mode() & 0o777 != 0o700
             && std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err()
         {
-            return false;
+            return None;
         }
     }
-    true
+    Some(real)
+}
+
+/// Whether another user could rename or replace what `dir` holds: it is
+/// owned by neither this user nor root, or others may write it without
+/// the sticky bit (a shared `XDG_CACHE_HOME`). A folder that cannot be
+/// read counts.
+#[cfg(unix)]
+fn replaceable(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(metadata) = std::fs::metadata(dir) else {
+        return true;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let owner = metadata.uid() == unsafe { libc::geteuid() } || metadata.uid() == 0;
+    let shared = metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0;
+    !owner || shared
+}
+
+/// A fresh random number (the standard library's per-process random
+/// hash keys over the clock and the pid).
+fn random() -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut hasher = std::hash::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
+    hasher.write_u32(std::process::id());
+    hasher.finish()
 }
 
 /// The file in the cache folder that says its kept answers are all of
@@ -1142,6 +1169,28 @@ mod tests {
         assert_eq!(runs(), 3, "a version was installed");
         assert_eq!(resolve(), Some(real));
         assert_eq!(runs(), 3);
+    }
+
+    /// A cache folder is used only where no other user can replace it: a
+    /// folder above it that others may write without the sticky bit (a
+    /// shared `XDG_CACHE_HOME`) refuses it, the sticky bit (`/tmp`)
+    /// admits it. Probe files take random names, so one a crashed run
+    /// left behind under a reused pid never blocks the next probe.
+    #[test]
+    fn a_cache_under_a_shared_folder_is_not_used() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = Scratch::new("shared");
+        let shared = scratch.0.join("shared");
+        std::fs::create_dir_all(&shared).expect("dir");
+        let cache = shared.join("cache/dartq/shims");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert_eq!(private_dir(&cache), None, "others may replace the cache");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        let real = std::fs::canonicalize(&cache).expect("made");
+        assert_eq!(private_dir(&cache), Some(real.clone()), "the sticky bit");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert_eq!(private_dir(&cache), Some(real), "a folder of this user");
+        assert_ne!(random(), random(), "probe names do not repeat");
     }
 
     /// The manager is asked once per stamp: the kept answer stands until a
