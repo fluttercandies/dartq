@@ -68,8 +68,9 @@ source legs/17-test-faces.sh
 source legs/18-unseen-inputs.sh
 source legs/19-early-answer.sh
 source legs/20-pool-join.sh
+source legs/21-derived-load.sh
 
-ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20"
+ALL_LEGS="01 02 03 04 05 06 07 08 09 10 11 12 13 14 15 16 17 18 19 20 21"
 for leg in ${*:-$ALL_LEGS}; do
   case $leg in
     01) legs_01_run ;;
@@ -92,6 +93,7 @@ for leg in ${*:-$ALL_LEGS}; do
     18) legs_18_run ;;
     19) legs_19_run ;;
     20) legs_20_run ;;
+    21) legs_21_run ;;
     *)
       echo "e2e: unknown leg '$leg' (expected one of: $ALL_LEGS)" >&2
       exit 2

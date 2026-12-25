@@ -36,9 +36,24 @@
 //!
 //! Paths in keys are relative to the base directory (the repository
 //! root), so two worktrees of one repository share entries.
+//!
+//! A load keeps what its keys were computed from ([`Memo`]: per walked
+//! file the identity, the content hash, the API and directive legs, the
+//! graph and its components), in memory and in the cache. The next load
+//! of the same tree derives its keys from it ([`Workspace::derive`]):
+//! only the Dart files whose identity moved are read and parsed, the
+//! cycle signatures are signed again only up the components that reach
+//! a moved own leg, and only the libraries whose units' content or cycle
+//! moved are keyed again. What lies beyond the walk is read again in
+//! full (the environment, the package configs, every missing target).
+//! Anything a derivation does not take — a non-Dart file, a file added
+//! or deleted, a part directive edited — is a full load. A derived memo
+//! is the full load's, field for field; `DARTQ_LIBRARY_CACHE_VERIFY=1`
+//! holds every derived load to a full one.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -50,10 +65,7 @@ use crate::pinned::Pinned;
 use crate::snapshot::{Snapshot, lexical};
 
 /// The cache format; part of every key.
-pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-3";
-
-/// One walked stamp: path, size, mtime, dev, ino.
-pub(crate) type Stamps = Vec<(PathBuf, u64, u64, u64, u64, u64, u64)>;
+pub(crate) const FORMAT: &[u8] = b"dartq-library-cache-4";
 
 /// What a workspace load reads beyond the walk.
 pub(crate) struct Inputs<'a> {
@@ -78,9 +90,10 @@ pub(crate) struct File {
 
 /// One library: its key and its units (the library file first, then its
 /// parts), as indices into [`Workspace::files`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Library {
     pub key: Hash,
-    pub units: Vec<usize>,
+    pub units: Vec<u32>,
 }
 
 /// A loaded tree.
@@ -90,44 +103,105 @@ pub(crate) struct Workspace {
     /// the base: the pack the entries live in.
     pub shape: Hash,
     pub files: Vec<File>,
-    /// The environment key every library key folds.
-    pub env: Hash,
-    /// The key of the non-Dart files' entry: the environment plus every
-    /// Dart file's directive URIs (the pubspec validators read which
-    /// packages the sources import).
-    pub inputs_key: Hash,
-    pub libraries: Vec<Library>,
-    /// The walk the load read under.
-    pub stamps: Stamps,
-    /// Every walked and pinned file's path and identity (ctime
-    /// included), and the load's inputs: two loads with one proof read
-    /// a tree no write touched in between.
+    /// Every walked and pinned file's path and identity (ctime included),
+    /// and the load's inputs: two loads with one proof read a tree no
+    /// write touched in between.
     pub proof: Hash,
     /// The pinned inputs' identities alone.
     pub pinned: Hash,
-    /// The pinned inputs' content key.
-    pinned_key: Hash,
+    /// How many walked files a load derived from the last one
+    /// ([`Workspace::derive`]) read: those whose identity moved. `None`
+    /// for a full load.
+    pub derived: Option<usize>,
     external: External,
-    /// The import targets the load found missing.
-    missing: Vec<PathBuf>,
-    /// Whether the load was [`Workspace::remembered`].
-    pub remembered: bool,
+    /// What the keys were computed from, and the keys.
+    memo: Arc<Memo>,
 }
 
-/// A load's result, kept for the next load of the same tree
-/// ([`Workspace::remembered`]): per file (in snapshot order) the content
-/// hash and whether it is a Dart file, and the keys.
-#[derive(Serialize, Deserialize)]
-struct Memo {
-    /// [`digest`] of the inputs and the snapshot.
-    digest: Hash,
+/// One Dart file's legs beyond its content hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Legs {
+    /// The API signature and the resolved directive targets.
+    own: Hash,
+    /// The path and the directive URIs: the inputs key's leg.
+    uris: Hash,
+    /// What part attribution reads of the file: whether it is a part,
+    /// its name, and the walked files its part directives name.
+    parts: Hash,
+    /// The signature of its library-graph cycle.
+    cycle: Hash,
+}
+
+/// The library graph over the walked files: each file's walked Dart
+/// targets, sorted, as one adjacency array.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Graph {
+    /// Where each file's targets start in `to`; one more for the end.
+    at: Vec<u32>,
+    to: Vec<u32>,
+}
+
+impl Graph {
+    /// The graph of each file's targets, in file order.
+    fn of<T: IntoIterator<Item = u32>>(lists: impl IntoIterator<Item = T>) -> Self {
+        let mut graph = Self {
+            at: vec![0],
+            to: Vec::new(),
+        };
+        for list in lists {
+            graph.to.extend(list);
+            graph
+                .at
+                .push(u32::try_from(graph.to.len()).expect("under 4G edges"));
+        }
+        graph
+    }
+
+    fn edges(&self, file: usize) -> &[u32] {
+        &self.to[self.at[file] as usize..self.at[file + 1] as usize]
+    }
+
+    fn len(&self) -> usize {
+        self.at.len() - 1
+    }
+}
+
+/// A load's inputs and results: what the keys were computed from — per
+/// walked file (in snapshot order) the identity, the content hash and
+/// the legs — and the keys. The next load of the same tree derives its
+/// own from it ([`Workspace::derive`]); a full load computes the same
+/// memo from scratch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Memo {
+    /// [`head`]: this dartq, the load's inputs and the pinned identities.
+    head: Hash,
+    /// The served shape ([`shape`]).
+    shape: Hash,
+    /// Every walked path, in snapshot order.
+    paths: Hash,
+    /// The environment key every library key folds.
     env: Hash,
-    /// The pinned inputs' content key, valid while the digest holds.
+    /// The pinned inputs' content key.
     pinned: Hash,
-    missing: Vec<PathBuf>,
-    files: Vec<(Hash, bool)>,
+    /// The key of the non-Dart files' entry: the environment plus every
+    /// Dart file's directive URIs (the pubspec validators read which
+    /// packages the sources import).
     inputs_key: Hash,
-    libraries: Vec<(Hash, Vec<u32>)>,
+    /// Per walked file: its identity, content hash, and whether it is a
+    /// Dart file.
+    files: Vec<([u64; 5], Hash, bool)>,
+    /// Per walked file, its legs (zero for a non-Dart file).
+    legs: Vec<Legs>,
+    graph: Graph,
+    /// Per walked file, its graph component in emission order — a
+    /// component's targets come before it — `u32::MAX` for a non-Dart
+    /// file.
+    components: Vec<u32>,
+    /// The import targets the load found missing, each with the file
+    /// that names it, sorted: beyond the walk, so the next load re-checks
+    /// each.
+    missing: Vec<(u32, PathBuf)>,
+    libraries: Vec<Library>,
 }
 
 impl Memo {
@@ -136,11 +210,143 @@ impl Memo {
         root.join("facts")
             .join(format!("{name}-{}.memo", hex::encode(shape)))
     }
+
+    /// Keeps the memo under the cache at `root`, for the next process's
+    /// load of the tree to derive from.
+    fn write(&self, root: &Path, base: &Path) {
+        let mut bytes = table_header();
+        if bincode_next::serde::encode_into_std_write(
+            self,
+            &mut bytes,
+            bincode_next::config::standard(),
+        )
+        .is_ok()
+        {
+            let _ = super::write(&Self::path(root, base, &self.shape), &bytes);
+        }
+    }
+
+    /// The fields `other` holds otherwise.
+    fn differences(&self, other: &Self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        let mut differ = |what, differs| {
+            if differs {
+                out.push(what);
+            }
+        };
+        differ("head", self.head != other.head);
+        differ("paths", self.paths != other.paths);
+        differ("environment", self.env != other.env);
+        differ("pinned key", self.pinned != other.pinned);
+        differ("inputs key", self.inputs_key != other.inputs_key);
+        differ("files", self.files != other.files);
+        differ("legs", self.legs != other.legs);
+        differ("graph", self.graph != other.graph);
+        differ("components", self.components != other.components);
+        differ("missing targets", self.missing != other.missing);
+        differ("libraries", self.libraries != other.libraries);
+        out
+    }
+
+    /// The memo the cache at `root` keeps for the tree `inputs` serve,
+    /// if this dartq can read it.
+    pub(crate) fn read(root: &Path, inputs: &Inputs<'_>) -> Option<Self> {
+        let path = Self::path(root, inputs.base, &shape_of(inputs, inputs.base));
+        let bytes = std::fs::read(path).ok()?;
+        let body = bytes.strip_prefix(table_header().as_slice())?;
+        bincode_next::serde::decode_from_slice(body, bincode_next::config::standard())
+            .ok()
+            .map(|(memo, _)| memo)
+    }
+}
+
+/// What the loads of one base keep between them: the facts table a full
+/// load reads through (opened by the first) and the last load's memo,
+/// which the next load derives from ([`Workspace::derive`]).
+#[derive(Default)]
+pub(crate) struct Kept {
+    table: Option<Table>,
+    memo: Option<Arc<Memo>>,
+    /// Whether `memo` is newer than the one the cache holds on disk.
+    unsaved: bool,
+}
+
+/// The env switch that holds every derived load to a full one.
+const VERIFY_ENV: &str = "DARTQ_LIBRARY_CACHE_VERIFY";
+
+impl Kept {
+    /// Loads the tree `snapshot` holds: derived from the last load's memo
+    /// — kept here, else the one the cache at `root` holds — when it
+    /// applies, else in full. Under `DARTQ_LIBRARY_CACHE_VERIFY=1` a
+    /// derived load is also loaded in full: `bug` hears what differed,
+    /// and a derived load that differed answers with the full one.
+    pub(crate) fn load(
+        &mut self,
+        root: &Path,
+        inputs: &Inputs<'_>,
+        snapshot: &Snapshot,
+        bug: &dyn Fn(&str),
+    ) -> Result<Workspace, Uncacheable> {
+        let memo = self
+            .memo
+            .take()
+            .or_else(|| Memo::read(root, inputs).map(Arc::new));
+        let derived = memo
+            .as_deref()
+            .and_then(|memo| Workspace::derive(memo, inputs, snapshot));
+        let workspace = match derived {
+            Some(derived) if std::env::var(VERIFY_ENV).is_ok_and(|on| on.trim() == "1") => {
+                let table = self
+                    .table
+                    .get_or_insert_with(|| Table::open(root, inputs.base));
+                match Workspace::load(inputs, snapshot, table) {
+                    Ok(full) if full.memo == derived.memo => derived,
+                    Ok(full) => {
+                        bug(&format!(
+                            "dartq analyze: BUG: a derived load differed from a full one ({})",
+                            full.memo.differences(&derived.memo).join(", ")
+                        ));
+                        full
+                    }
+                    Err(why) => {
+                        bug(&format!(
+                            "dartq analyze: BUG: a derived load keyed a tree a full one does not ({})",
+                            why.0
+                        ));
+                        return Err(why);
+                    }
+                }
+            }
+            Some(derived) => derived,
+            None => {
+                let table = self
+                    .table
+                    .get_or_insert_with(|| Table::open(root, inputs.base));
+                Workspace::load(inputs, snapshot, table)?
+            }
+        };
+        self.unsaved |= workspace.derived != Some(0);
+        self.memo = Some(Arc::clone(&workspace.memo));
+        Ok(workspace)
+    }
+
+    /// Persists the facts table when a load changed it, and the memo
+    /// when it is newer than the cache's.
+    pub(crate) fn save(&mut self, root: &Path, base: &Path) {
+        if let Some(table) = self.table.as_mut() {
+            table.save(root, base);
+        }
+        if let Some(memo) = self.memo.as_deref()
+            && std::mem::take(&mut self.unsaved)
+        {
+            memo.write(root, base);
+        }
+    }
 }
 
 /// What a memo is valid for: this dartq, the load's inputs, the pinned
-/// locations, and every walked and pinned file's path and identity.
-fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
+/// locations, and the pinned identities (`pinned`, [`pinned_digest`]).
+fn head(inputs: &Inputs<'_>, pinned: &Hash) -> Hash {
     let mut hasher = blake3::Hasher::new();
     add(&mut hasher, FORMAT);
     add(&mut hasher, crate::binary_identity().as_bytes());
@@ -163,17 +369,37 @@ fn digest(inputs: &Inputs<'_>, snapshot: &Snapshot) -> Hash {
             .as_deref()
             .map_or(&b"-"[..], |cache| cache.as_os_str().as_encoded_bytes()),
     );
-    // One update over every entry's legs, hashed on every core.
-    let mut legs = Vec::with_capacity(snapshot.len() * 128);
+    add(&mut hasher, pinned);
+    finish(&hasher)
+}
+
+/// The digest of every walked path, and the digest of every walked
+/// file's identity.
+fn walked(snapshot: &Snapshot) -> (Hash, Hash) {
+    let mut paths = Vec::with_capacity(snapshot.len() * 96);
+    let mut legs = Vec::with_capacity(snapshot.len() * 40);
     for (path, stat) in snapshot.entries() {
-        crate::put(&mut legs, path.as_os_str().as_encoded_bytes());
+        crate::put(&mut paths, path.as_os_str().as_encoded_bytes());
         for leg in stat.identity() {
             legs.extend_from_slice(&leg.to_le_bytes());
         }
     }
-    hasher.update_rayon(&legs);
-    inputs.pinned.fold(&mut hasher);
-    finish(&hasher)
+    let digest = |bytes: &[u8]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(bytes);
+        finish(&hasher)
+    };
+    (digest(&paths), digest(&legs))
+}
+
+/// The walked paths' digest, and the proof: the head, every walked path
+/// and every walked file's identity.
+fn proven(head: &Hash, (paths, identities): (Hash, Hash)) -> (Hash, Hash) {
+    let mut proof = blake3::Hasher::new();
+    add(&mut proof, head);
+    add(&mut proof, &paths);
+    add(&mut proof, &identities);
+    (paths, finish(&proof))
 }
 
 /// The identity digest of a pinned set.
@@ -383,13 +609,14 @@ impl Workspace {
         table: &mut Table,
     ) -> Result<Self, Uncacheable> {
         let base = inputs.base.to_path_buf();
-        let stamps = snapshot.stamps();
         let identities = snapshot.identities();
-        let configs = Configs::read(&stamps, inputs.packages)?;
-        let seen: Vec<(Known, Option<Vec<u8>>)> = stamps
+        let configs = Configs::read(snapshot, inputs.packages)?;
+        let seen: Vec<(Known, Option<Vec<u8>>)> = snapshot
+            .entries()
+            .collect::<Vec<_>>()
             .par_iter()
             .zip(&identities)
-            .map(|((path, ..), &before)| {
+            .map(|(&(path, _), &before)| {
                 let dart = path.extension().is_some_and(|ext| ext == "dart");
                 let version = dart.then(|| configs.version(path)).flatten();
                 if dart
@@ -399,54 +626,32 @@ impl Workspace {
                 {
                     return Ok((known.clone(), None));
                 }
-                let bytes =
-                    std::fs::read(path).map_err(|_| Uncacheable::new("an unreadable file"))?;
-                if identity(path) != Some(before) {
-                    return Err(Uncacheable::new(format!(
-                        "{} moved under the read",
-                        path.display()
-                    )));
-                }
-                let facts = dart.then(|| {
-                    let parsed = std::str::from_utf8(&bytes).ok().and_then(|source| {
-                        super::signature::facts(
-                            source,
-                            version.map(|(major, minor)| {
-                                dartq_language::LanguageVersion::new(major, minor)
-                            }),
-                        )
-                    });
-                    (version, parsed)
-                });
+                let (hash, facts, bytes) = read_file(path, before, dart.then_some(version))?;
                 let known = Known {
                     identity: before,
-                    hash: hash_of(&bytes),
+                    hash,
                     facts,
                 };
                 Ok((known, (!dart).then_some(bytes)))
             })
             .collect::<Result<_, _>>()?;
-        for ((path, ..), (known, _)) in stamps.iter().zip(&seen) {
+        for ((path, _), (known, _)) in snapshot.entries().zip(&seen) {
             if known.facts.is_some()
                 && table
                     .entries
                     .get(path)
                     .is_none_or(|old| old.identity != known.identity || old.facts != known.facts)
             {
-                table.entries.insert(path.clone(), known.clone());
+                table.entries.insert(path.to_path_buf(), known.clone());
                 table.dirty = true;
             }
         }
-        let files: Vec<File> = stamps
-            .iter()
-            .zip(&seen)
-            .map(|((path, ..), (known, _))| File {
-                path: path.clone(),
-                rel: relative(&base, path),
-                hash: known.hash,
-                dart: known.facts.is_some(),
-            })
-            .collect();
+        let files = files_of(
+            &base,
+            snapshot,
+            seen.iter()
+                .map(|(known, _)| (known.hash, known.facts.is_some())),
+        );
         let mut facts: Vec<Option<&Facts>> = Vec::with_capacity(files.len());
         for (file, (known, _)) in files.iter().zip(&seen) {
             match &known.facts {
@@ -465,7 +670,7 @@ impl Workspace {
             .map(|(at, file)| (file.path.as_path(), at))
             .collect();
         let external = External::new(inputs.sdk_home);
-        let pinned = table.pinned_key(inputs.pinned)?;
+        let pinned_key = table.pinned_key(inputs.pinned)?;
         // The verdict is a function of the configs and the pinned
         // packages they name: kept in the table under the configs' bytes.
         let mut verdict = blake3::Hasher::new();
@@ -481,141 +686,129 @@ impl Workspace {
         }
         let resolver = Resolver {
             base: &base,
-            index: &index,
+            index: Some(&index),
             files: &files,
             configs: &configs,
             external: &external,
             pinned: inputs.pinned,
-            missing: parking_lot::Mutex::new(Vec::new()),
         };
-        let env = environment(inputs, &files, &read, &configs, &resolver, &pinned)?;
-        // Each Dart file's resolved edges.
-        let edges: Vec<Vec<(Edge, String, Vec<Target>)>> = files
+        let env = environment(inputs, &files, &read, &configs, &resolver, &pinned_key)?;
+        let resolved: Vec<Resolved> = files
             .par_iter()
             .zip(&facts)
-            .map(|(file, facts)| {
-                facts
-                    .iter()
-                    .flat_map(|facts| &facts.uris)
-                    .map(|(edge, uri)| {
-                        let targets = resolver.resolve(&file.path, uri).map_err(|why| {
-                            Uncacheable::new(format!("{} ({uri} from {})", why.0, file.rel))
-                        })?;
-                        Ok((*edge, uri.clone(), targets))
-                    })
-                    .collect::<Result<Vec<_>, Uncacheable>>()
+            .map(|(file, facts)| match facts {
+                Some(facts) => resolver.resolve_file(file, facts),
+                None => Ok(Resolved::default()),
             })
             .collect::<Result<_, _>>()?;
-        // Each Dart file's own leg: its API signature beside its edges.
-        let own: Vec<Hash> = files
-            .par_iter()
-            .enumerate()
-            .map(|(at, _)| {
-                let Some(facts) = facts[at] else {
-                    return [0; 16];
-                };
-                let mut hasher = blake3::Hasher::new();
-                add(&mut hasher, &facts.api);
-                for (edge, uri, targets) in &edges[at] {
-                    add(&mut hasher, &[*edge as u8]);
-                    add(&mut hasher, uri.as_bytes());
-                    for target in targets {
-                        add(&mut hasher, resolver.spell(target).as_bytes());
-                    }
-                }
-                finish(&hasher)
-            })
-            .collect();
-        let mut inputs_hasher = blake3::Hasher::new();
-        add(&mut inputs_hasher, FORMAT);
-        add(&mut inputs_hasher, &env);
-        for (at, file) in files.iter().enumerate() {
-            if facts[at].is_none() {
-                continue;
-            }
-            add(&mut inputs_hasher, file.rel.as_bytes());
-            for (_, uri, _) in &edges[at] {
-                add(&mut inputs_hasher, uri.as_bytes());
-            }
-        }
-        let inputs_key = finish(&inputs_hasher);
-        let graph: Vec<Vec<usize>> = edges
-            .iter()
-            .map(|edges| {
-                let mut out: Vec<usize> = edges
-                    .iter()
-                    .flat_map(|(_, _, targets)| targets)
-                    .filter_map(|target| match target {
-                        Target::File(at) => Some(*at),
-                        Target::Leaf(_) => None,
-                    })
-                    .collect();
-                out.sort_unstable();
-                out.dedup();
-                out
-            })
-            .collect();
+        let mut legs: Vec<Legs> = resolved.iter().map(|resolved| resolved.legs).collect();
+        let graph = Graph::of(resolved.iter().map(|resolved| {
+            resolved
+                .graph
+                .iter()
+                .map(|&target| u32::try_from(target).expect("under 4G files"))
+        }));
         let dart: Vec<bool> = files.iter().map(|file| file.dart).collect();
-        let cycle = cycle_signatures(&graph, &dart, &files, &own);
-        let libraries = libraries(&files, &facts, &edges, &env, &cycle)?;
-        let mut missing = resolver.missing.into_inner();
-        missing.sort();
-        missing.dedup();
-        let shape = shape_of(inputs, &base);
-        Ok(Self {
-            base,
-            shape,
-            files,
+        let components = cycle_signatures(&graph, &dart, &files, &mut legs);
+        let units = library_units(&files, &facts, &resolved);
+        let libraries = units
+            .into_iter()
+            .map(|units| Library {
+                key: library_key(&env, &files, &legs, &units),
+                units,
+            })
+            .collect();
+        let missing = resolved
+            .into_iter()
+            .enumerate()
+            .flat_map(|(at, resolved)| {
+                let at = u32::try_from(at).expect("under 4G files");
+                resolved.missing.into_iter().map(move |path| (at, path))
+            })
+            .collect();
+        let pinned = pinned_digest(inputs.pinned);
+        let head = head(inputs, &pinned);
+        let (paths, proof) = proven(&head, walked(snapshot));
+        let memo = Memo {
+            head,
+            shape: shape_of(inputs, inputs.base),
+            paths,
             env,
-            inputs_key,
-            libraries,
-            stamps,
-            proof: digest(inputs, snapshot),
-            pinned: pinned_digest(inputs.pinned),
-            pinned_key: pinned,
-            external,
+            pinned: pinned_key,
+            inputs_key: inputs_key(&env, &legs, &dart),
+            files: identities
+                .iter()
+                .zip(&files)
+                .map(|(&identity, file)| (identity, file.hash, file.dart))
+                .collect(),
+            legs,
+            graph,
+            components,
             missing,
-            remembered: false,
-        })
+            libraries,
+        };
+        drop(index);
+        Ok(Self::assemble(
+            inputs, files, proof, pinned, None, external, memo,
+        ))
     }
 
-    /// The load [`Workspace::remember`] kept under the cache at `root`
-    /// for this tree, while it holds: the same dartq, inputs and every
-    /// walked file's identity (so the same content), the same
-    /// environment key (recomputed — it reads beyond the walk), and every
-    /// import target the load found missing still missing. Anything
-    /// else is `None`, and the caller loads.
-    pub(crate) fn remembered(
-        root: &Path,
-        inputs: &Inputs<'_>,
-        snapshot: &Snapshot,
-    ) -> Option<Self> {
-        let base = inputs.base.to_path_buf();
-        let shape = shape_of(inputs, &base);
-        let bytes = std::fs::read(Memo::path(root, &base, &shape)).ok()?;
-        let (memo, _): (Memo, usize) =
-            bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
-                .ok()?;
-        let proof = digest(inputs, snapshot);
-        if memo.digest != proof || memo.files.len() != snapshot.len() {
+    /// The load of `snapshot` derived from `memo`, an earlier load of the
+    /// same served shape: only the Dart files whose identity moved since
+    /// are read, and only what reads them recomputed — their own legs,
+    /// the cycle signatures that reach them, the keys of the libraries
+    /// whose units' content or cycle moved. Reads beyond the walk are
+    /// taken again in full: the environment (every non-Dart file read
+    /// and held to its hash), the package configs, every missing target.
+    ///
+    /// The result is the memo a full load computes; `None` hands the
+    /// load to [`Workspace::load`]: another dartq or other inputs or
+    /// pinned identities, another set of paths, a non-Dart file whose
+    /// identity moved, another environment, a missing target that
+    /// appeared, a moved file a full load would not key (an unreadable
+    /// or unparsable file, a target it cannot spell), or one whose part
+    /// structure moved (the units the libraries hold).
+    pub(crate) fn derive(memo: &Memo, inputs: &Inputs<'_>, snapshot: &Snapshot) -> Option<Self> {
+        let (pinned, walked) = rayon::join(|| pinned_digest(inputs.pinned), || walked(snapshot));
+        let head = head(inputs, &pinned);
+        let (paths, proof) = proven(&head, walked);
+        if head != memo.head || paths != memo.paths || memo.files.len() != snapshot.len() {
             return None;
         }
-        let stamps = snapshot.stamps();
-        let files: Vec<File> = stamps
-            .par_iter()
-            .zip(&memo.files)
-            .map(|((path, ..), &(hash, dart))| File {
-                path: path.clone(),
-                rel: relative(&base, path),
-                hash,
-                dart,
-            })
+        let identities = snapshot.identities();
+        let moved: Vec<usize> = (0..identities.len())
+            .filter(|&at| identities[at] != memo.files[at].0)
             .collect();
-        let configs = Configs::read(&stamps, inputs.packages).ok()?;
+        if moved.iter().any(|&at| !memo.files[at].2) {
+            return None;
+        }
+        let configs = Configs::read(snapshot, inputs.packages).ok()?;
+        let entries: Vec<(&Path, &crate::snapshot::Stat)> = snapshot.entries().collect();
+        let reread: Vec<(Hash, Facts)> = moved
+            .par_iter()
+            .map(|&at| {
+                let path = entries[at].0;
+                let (hash, facts, _) =
+                    read_file(path, identities[at], Some(configs.version(path))).ok()?;
+                Some((hash, facts?.1?))
+            })
+            .collect::<Option<_>>()?;
+        let mut memo = memo.clone();
+        for (&at, (hash, _)) in moved.iter().zip(&reread) {
+            memo.files[at] = (identities[at], *hash, true);
+        }
+        let base = inputs.base.to_path_buf();
+        let files = files_of(
+            &base,
+            snapshot,
+            memo.files.iter().map(|&(_, hash, dart)| (hash, dart)),
+        );
         let read: Vec<Vec<u8>> = files
             .par_iter()
             .map(|file| {
-                if file.dart {
+                // Only what the environment parses is read: the identity
+                // of every other file is the proof of its hash.
+                if file.dart || !parsed_input(&file.path) {
                     return Some(Vec::new());
                 }
                 let bytes = std::fs::read(&file.path).ok()?;
@@ -623,89 +816,173 @@ impl Workspace {
             })
             .collect::<Option<_>>()?;
         let read: Vec<&[u8]> = read.iter().map(Vec::as_slice).collect();
-        let index: FxHashMap<&Path, usize> = files
-            .iter()
-            .enumerate()
-            .map(|(at, file)| (file.path.as_path(), at))
-            .collect();
         let external = External::new(inputs.sdk_home);
         let resolver = Resolver {
             base: &base,
-            index: &index,
+            index: None,
             files: &files,
             configs: &configs,
             external: &external,
             pinned: inputs.pinned,
-            missing: parking_lot::Mutex::new(Vec::new()),
         };
         let env = environment(inputs, &files, &read, &configs, &resolver, &memo.pinned).ok()?;
-        if env != memo.env
-            || memo
-                .missing
-                .iter()
-                .any(|path| std::fs::symlink_metadata(path).is_ok())
-        {
+        if env != memo.env {
             return None;
         }
-        let libraries = memo
+        let still_missing = memo
+            .missing
+            .par_iter()
+            .filter(|(at, _)| moved.binary_search(&(*at as usize)).is_err())
+            .all(|(_, path)| std::fs::symlink_metadata(path).is_err());
+        if !still_missing {
+            return None;
+        }
+        let resolved: Vec<Resolved> = moved
+            .par_iter()
+            .zip(&reread)
+            .map(|(&at, (_, facts))| resolver.resolve_file(&files[at], facts).ok())
+            .collect::<Option<_>>()?;
+        let mut owns = vec![false; files.len()];
+        let mut uris = false;
+        let mut regraph = false;
+        for (&at, resolved) in moved.iter().zip(&resolved) {
+            let old = memo.legs[at];
+            if resolved.legs.parts != old.parts {
+                return None;
+            }
+            owns[at] = resolved.legs.own != old.own;
+            uris |= resolved.legs.uris != old.uris;
+            regraph |= resolved.graph.iter().map(|&target| target as u32).ne(memo
+                .graph
+                .edges(at)
+                .iter()
+                .copied());
+            memo.legs[at] = Legs {
+                cycle: old.cycle,
+                ..resolved.legs
+            };
+        }
+        let cycles: Vec<Hash> = memo.legs.iter().map(|legs| legs.cycle).collect();
+        let dart: Vec<bool> = files.iter().map(|file| file.dart).collect();
+        if regraph {
+            let mut lists: Vec<&[u32]> = (0..files.len()).map(|at| memo.graph.edges(at)).collect();
+            let moved_graphs: Vec<Vec<u32>> = resolved
+                .iter()
+                .map(|resolved| resolved.graph.iter().map(|&target| target as u32).collect())
+                .collect();
+            for (&at, graph) in moved.iter().zip(&moved_graphs) {
+                lists[at] = graph;
+            }
+            let graph = Graph::of(lists.into_iter().map(|list| list.iter().copied()));
+            memo.components = cycle_signatures(&graph, &dart, &files, &mut memo.legs);
+            memo.graph = graph;
+        } else if owns.contains(&true) {
+            resign(&memo.graph, &memo.components, &files, &mut memo.legs, &owns);
+        }
+        let mut stale = vec![false; files.len()];
+        for &at in &moved {
+            stale[at] = true;
+        }
+        for (at, legs) in memo.legs.iter().enumerate() {
+            stale[at] |= legs.cycle != cycles[at];
+        }
+        let keys: Vec<Option<Hash>> = memo
             .libraries
-            .into_iter()
-            .map(|(key, units)| Library {
-                key,
-                units: units.into_iter().map(|unit| unit as usize).collect(),
+            .par_iter()
+            .map(|library| {
+                library
+                    .units
+                    .iter()
+                    .any(|&unit| stale[unit as usize])
+                    .then(|| library_key(&env, &files, &memo.legs, &library.units))
             })
             .collect();
-        drop(index);
-        Some(Self {
-            base,
-            shape,
-            files,
-            env,
-            inputs_key: memo.inputs_key,
-            libraries,
-            stamps,
-            proof,
-            pinned: pinned_digest(inputs.pinned),
-            pinned_key: memo.pinned,
-            external,
-            missing: memo.missing,
-            remembered: true,
-        })
+        for (library, key) in memo.libraries.iter_mut().zip(keys) {
+            if let Some(key) = key {
+                library.key = key;
+            }
+        }
+        if uris {
+            memo.inputs_key = inputs_key(&env, &memo.legs, &dart);
+        }
+        memo.missing
+            .retain(|(at, _)| moved.binary_search(&(*at as usize)).is_err());
+        for (&at, resolved) in moved.iter().zip(resolved) {
+            let at = u32::try_from(at).expect("under 4G files");
+            memo.missing
+                .extend(resolved.missing.into_iter().map(|path| (at, path)));
+        }
+        memo.missing.sort();
+        let derived = Some(moved.len());
+        Some(Self::assemble(
+            inputs, files, proof, pinned, derived, external, memo,
+        ))
     }
 
-    /// Keeps this load for [`Workspace::remembered`].
-    pub(crate) fn remember(&self, root: &Path) {
-        let memo = Memo {
-            digest: self.proof,
-            env: self.env,
-            pinned: self.pinned_key,
-            missing: self.missing.clone(),
-            files: self
-                .files
-                .iter()
-                .map(|file| (file.hash, file.dart))
-                .collect(),
-            inputs_key: self.inputs_key,
-            libraries: self
-                .libraries
-                .iter()
-                .map(|library| {
-                    (
-                        library.key,
-                        library
-                            .units
-                            .iter()
-                            .map(|&unit| u32::try_from(unit).expect("under 4G files"))
-                            .collect(),
-                    )
-                })
-                .collect(),
-        };
-        if let Ok(bytes) =
-            bincode_next::serde::encode_to_vec(&memo, bincode_next::config::standard())
-        {
-            let _ = super::write(&Memo::path(root, &self.base, &self.shape), &bytes);
+    fn assemble(
+        inputs: &Inputs<'_>,
+        files: Vec<File>,
+        proof: Hash,
+        pinned: Hash,
+        derived: Option<usize>,
+        external: External,
+        memo: Memo,
+    ) -> Self {
+        Self {
+            base: inputs.base.to_path_buf(),
+            shape: memo.shape,
+            files,
+            proof,
+            pinned,
+            derived,
+            external,
+            memo: Arc::new(memo),
         }
+    }
+
+    /// The environment key every library key folds.
+    pub(crate) fn env(&self) -> Hash {
+        self.memo.env
+    }
+
+    /// The key of the non-Dart files' entry: the environment plus every
+    /// Dart file's directive URIs (the pubspec validators read which
+    /// packages the sources import).
+    pub(crate) fn inputs_key(&self) -> Hash {
+        self.memo.inputs_key
+    }
+
+    pub(crate) fn libraries(&self) -> &[Library] {
+        &self.memo.libraries
+    }
+
+    /// Keeps this load's memo under the cache at `root`.
+    #[cfg(test)]
+    pub(crate) fn remember(&self, root: &Path) {
+        self.memo.write(root, &self.base);
+    }
+
+    /// The load of `snapshot` derived from the memo the cache at `root`
+    /// keeps for the tree.
+    #[cfg(test)]
+    pub(crate) fn remembered(
+        root: &Path,
+        inputs: &Inputs<'_>,
+        snapshot: &Snapshot,
+    ) -> Option<Self> {
+        Self::derive(&Memo::read(root, inputs)?, inputs, snapshot)
+    }
+
+    /// The load of `snapshot` derived from this one.
+    #[cfg(test)]
+    pub(crate) fn derive_again(&self, inputs: &Inputs<'_>, snapshot: &Snapshot) -> Option<Self> {
+        Self::derive(&self.memo, inputs, snapshot)
+    }
+
+    /// Whether two loads computed the same memo.
+    #[cfg(test)]
+    pub(crate) fn same(&self, other: &Self) -> Vec<&'static str> {
+        self.memo.differences(&other.memo)
     }
 
     /// Whether `path` lies in the pub cache or the SDK installation —
@@ -721,6 +998,97 @@ impl Workspace {
             .ok()
             .map(|at| &self.files[at])
     }
+}
+
+/// Reads the walked file at `path`, held to the identity `before` it
+/// was walked under: its content hash, its facts under `version` when
+/// it is a Dart file (`version` the language version, `None` the
+/// latest), and its bytes.
+#[allow(clippy::type_complexity)]
+fn read_file(
+    path: &Path,
+    before: [u64; 5],
+    version: Option<Option<(u32, u32)>>,
+) -> Result<(Hash, Option<(Option<(u32, u32)>, Option<Facts>)>, Vec<u8>), Uncacheable> {
+    let bytes = std::fs::read(path).map_err(|_| Uncacheable::new("an unreadable file"))?;
+    if identity(path) != Some(before) {
+        return Err(Uncacheable::new(format!(
+            "{} moved under the read",
+            path.display()
+        )));
+    }
+    let facts = version.map(|version| {
+        let parsed = std::str::from_utf8(&bytes).ok().and_then(|source| {
+            super::signature::facts(
+                source,
+                version.map(|(major, minor)| dartq_language::LanguageVersion::new(major, minor)),
+            )
+        });
+        (version, parsed)
+    });
+    Ok((hash_of(&bytes), facts, bytes))
+}
+
+/// The walked files of `snapshot` under `base`, with each one's content
+/// hash and whether it is a Dart file.
+fn files_of(
+    base: &Path,
+    snapshot: &Snapshot,
+    known: impl Iterator<Item = (Hash, bool)>,
+) -> Vec<File> {
+    let entries: Vec<(&Path, (Hash, bool))> = snapshot
+        .entries()
+        .map(|(path, _)| path)
+        .zip(known)
+        .collect();
+    entries
+        .into_par_iter()
+        .map(|(path, (hash, dart))| File {
+            path: path.to_path_buf(),
+            rel: relative(base, path),
+            hash,
+            dart,
+        })
+        .collect()
+}
+
+/// One Dart file resolved: its directive targets, its legs (the cycle
+/// leg left zero), its walked Dart targets (sorted), and the targets it
+/// found missing (sorted).
+#[derive(Default)]
+struct Resolved {
+    edges: Vec<(Edge, Vec<Target>)>,
+    legs: Legs,
+    graph: Vec<usize>,
+    missing: Vec<PathBuf>,
+}
+
+/// The inputs key: the environment and each Dart file's URI leg.
+fn inputs_key(env: &Hash, legs: &[Legs], dart: &[bool]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    add(&mut hasher, FORMAT);
+    add(&mut hasher, env);
+    for (legs, _) in legs.iter().zip(dart).filter(|(_, dart)| **dart) {
+        add(&mut hasher, &legs.uris);
+    }
+    finish(&hasher)
+}
+
+/// A library's key: the environment, its path, and each unit's path,
+/// content and cycle — a part's imports join the library's
+/// dependencies through it.
+fn library_key(env: &Hash, files: &[File], legs: &[Legs], units: &[u32]) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    add(&mut hasher, FORMAT);
+    add(&mut hasher, env);
+    add(&mut hasher, files[units[0] as usize].rel.as_bytes());
+    for &unit in units {
+        let unit = unit as usize;
+        add(&mut hasher, files[unit].rel.as_bytes());
+        add(&mut hasher, &files[unit].hash);
+        add(&mut hasher, &legs[unit].cycle);
+    }
+    finish(&hasher)
 }
 
 /// `path` relative to `base`, `/`-separated; a path sharing no prefix
@@ -842,11 +1210,11 @@ impl Config {
 }
 
 impl Configs {
-    fn read(stamps: &Stamps, packages: Option<&Path>) -> Result<Self, Uncacheable> {
-        let mut configs = stamps
-            .iter()
-            .filter(|(path, ..)| path.ends_with(".dart_tool/package_config.json"))
-            .map(|(path, ..)| Config::read(path))
+    fn read(snapshot: &Snapshot, packages: Option<&Path>) -> Result<Self, Uncacheable> {
+        let mut configs = snapshot
+            .entries()
+            .filter(|(path, _)| path.ends_with(".dart_tool/package_config.json"))
+            .map(|(path, _)| Config::read(path))
             .collect::<Result<Vec<_>, _>>()?;
         configs.sort_by_key(|config| std::cmp::Reverse(config.dir.components().count()));
         Ok(Self {
@@ -952,19 +1320,87 @@ impl External {
 
 struct Resolver<'a> {
     base: &'a Path,
-    index: &'a FxHashMap<&'a Path, usize>,
+    /// The walked files by path; `None` finds them by binary search.
+    index: Option<&'a FxHashMap<&'a Path, usize>>,
     files: &'a [File],
     configs: &'a Configs,
     external: &'a External,
     pinned: &'a Pinned,
-    /// The targets found missing — beyond the walk, so a memo of the
-    /// load re-checks each.
-    missing: parking_lot::Mutex<Vec<PathBuf>>,
 }
 
 impl Resolver<'_> {
-    /// Every target `uri` may name from `from`.
-    fn resolve(&self, from: &Path, uri: &str) -> Result<Vec<Target>, Uncacheable> {
+    /// The walked file at `path`.
+    fn find(&self, path: &Path) -> Option<usize> {
+        match self.index {
+            Some(index) => index.get(path).copied(),
+            None => self
+                .files
+                .binary_search_by(|file| file.path.as_path().cmp(path))
+                .ok(),
+        }
+    }
+
+    /// `file`'s directives resolved, with its legs.
+    fn resolve_file(&self, file: &File, facts: &Facts) -> Result<Resolved, Uncacheable> {
+        let mut missing = Vec::new();
+        let mut own = blake3::Hasher::new();
+        add(&mut own, &facts.api);
+        let mut uris = blake3::Hasher::new();
+        add(&mut uris, file.rel.as_bytes());
+        let mut parts = blake3::Hasher::new();
+        match &facts.name {
+            Some(name) => {
+                add(&mut parts, &[u8::from(facts.part), 1]);
+                add(&mut parts, name.as_bytes());
+            }
+            None => add(&mut parts, &[u8::from(facts.part), 0]),
+        }
+        let mut edges = Vec::with_capacity(facts.uris.len());
+        let mut graph = Vec::new();
+        for (edge, uri) in &facts.uris {
+            let targets = self
+                .resolve(&file.path, uri, &mut missing)
+                .map_err(|why| Uncacheable::new(format!("{} ({uri} from {})", why.0, file.rel)))?;
+            add(&mut own, &[*edge as u8]);
+            add(&mut own, uri.as_bytes());
+            add(&mut uris, uri.as_bytes());
+            for target in &targets {
+                add(&mut own, self.spell(target).as_bytes());
+                if let Target::File(at) = target {
+                    graph.push(*at);
+                    if matches!(edge, Edge::Part | Edge::PartOf) {
+                        add(&mut parts, &[*edge as u8]);
+                        add(&mut parts, &(*at as u64).to_le_bytes());
+                    }
+                }
+            }
+            edges.push((*edge, targets));
+        }
+        graph.sort_unstable();
+        graph.dedup();
+        missing.sort();
+        missing.dedup();
+        Ok(Resolved {
+            edges,
+            legs: Legs {
+                own: finish(&own),
+                uris: finish(&uris),
+                parts: finish(&parts),
+                cycle: [0; 16],
+            },
+            graph,
+            missing,
+        })
+    }
+
+    /// Every target `uri` may name from `from`; a target found missing
+    /// joins `missing`.
+    fn resolve(
+        &self,
+        from: &Path,
+        uri: &str,
+        missing: &mut Vec<PathBuf>,
+    ) -> Result<Vec<Target>, Uncacheable> {
         if let Some(library) = uri.strip_prefix("dart:") {
             return Ok(vec![Target::Leaf(format!("dart:{library}"))]);
         }
@@ -978,17 +1414,17 @@ impl Resolver<'_> {
             let Some(lib) = self.configs.lib(from, name) else {
                 return Ok(vec![Target::Leaf(format!("unknown:{uri}"))]);
             };
-            return Ok(vec![self.classify(&lexical(&lib.join(path)))?]);
+            return Ok(vec![self.classify(&lexical(&lib.join(path)), missing)?]);
         }
         if uri.split('/').next().is_some_and(|head| head.contains(':')) {
             return Err(Uncacheable::new("a uri scheme"));
         }
         let dir = from.parent().expect("a file's directory");
-        Ok(vec![self.classify(&lexical(&dir.join(uri)))?])
+        Ok(vec![self.classify(&lexical(&dir.join(uri)), missing)?])
     }
 
-    fn classify(&self, path: &Path) -> Result<Target, Uncacheable> {
-        if let Some(&at) = self.index.get(path) {
+    fn classify(&self, path: &Path, missing: &mut Vec<PathBuf>) -> Result<Target, Uncacheable> {
+        if let Some(at) = self.find(path) {
             return Ok(if self.files[at].dart {
                 Target::File(at)
             } else {
@@ -1011,7 +1447,7 @@ impl Resolver<'_> {
                 path.display()
             )));
         }
-        self.missing.lock().push(path.to_path_buf());
+        missing.push(path.to_path_buf());
         Ok(Target::Leaf(format!(
             "missing:{}",
             relative(self.base, path)
@@ -1089,6 +1525,14 @@ fn environment(
         hasher.update(&legs?);
     }
     Ok(finish(&hasher))
+}
+
+/// Whether the environment parses the walked file at `path` (an
+/// options file or a pubspec) beyond hashing it.
+fn parsed_input(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("analysis_options") || name == "pubspec.yaml")
 }
 
 /// What `path` holds: absent, unreadable, a file's content hash, or a
@@ -1188,7 +1632,7 @@ fn includes(
             vec![lexical(&path.parent().expect("a directory").join(&uri))]
         };
         for target in targets {
-            if resolver.index.contains_key(target.as_path()) {
+            if resolver.find(&target).is_some() {
                 // Walked: its content is already a leg, and its own
                 // includes join from its own entry.
                 continue;
@@ -1314,21 +1758,17 @@ fn collect_strings(value: &serde_yaml::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Each Dart file's cycle signature: Tarjan's strongly connected
-/// components over the graph (iteratively — a deep import chain must not
-/// overflow the stack), each component's signature folding its members'
-/// own legs and the signatures of the components it reaches. Tarjan
-/// emits a component after every component it reaches, so one pass in
-/// emission order computes them all.
-fn cycle_signatures(
-    graph: &[Vec<usize>],
-    dart: &[bool],
-    files: &[File],
-    own: &[Hash],
-) -> Vec<Hash> {
-    const UNSEEN: usize = usize::MAX;
+/// Each Dart file's cycle signature, into its legs: Tarjan's strongly
+/// connected components over the graph (iteratively — a deep import
+/// chain must not overflow the stack), each component's signature
+/// folding its members' own legs and the signatures of the components
+/// it reaches. Tarjan emits a component after every component it
+/// reaches, so one pass in emission order computes them all. Returns
+/// each file's component, numbered in emission order.
+fn cycle_signatures(graph: &Graph, dart: &[bool], files: &[File], legs: &mut [Legs]) -> Vec<u32> {
+    const UNSEEN: u32 = u32::MAX;
     let n = graph.len();
-    let mut index = vec![UNSEEN; n];
+    let mut index = vec![usize::MAX; n];
     let mut low = vec![0usize; n];
     let mut on_stack = vec![false; n];
     let mut component = vec![UNSEEN; n];
@@ -1336,7 +1776,7 @@ fn cycle_signatures(
     let mut stack: Vec<usize> = Vec::new();
     let mut next = 0;
     for start in (0..n).filter(|&at| dart[at]) {
-        if index[start] != UNSEEN {
+        if index[start] != usize::MAX {
             continue;
         }
         let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
@@ -1346,9 +1786,10 @@ fn cycle_signatures(
         stack.push(start);
         on_stack[start] = true;
         while let Some(&mut (node, ref mut edge)) = frames.last_mut() {
-            if let Some(&target) = graph[node].get(*edge) {
+            if let Some(&target) = graph.edges(node).get(*edge) {
+                let target = target as usize;
                 *edge += 1;
-                if index[target] == UNSEEN {
+                if index[target] == usize::MAX {
                     index[target] = next;
                     low[target] = next;
                     next += 1;
@@ -1376,60 +1817,118 @@ fn cycle_signatures(
                     break;
                 }
             }
-            let id = signatures.len();
+            let id = u32::try_from(signatures.len()).expect("under 4G components");
             for &member in &members {
                 component[member] = id;
             }
-            let mut reached: Vec<Hash> = members
-                .iter()
-                .flat_map(|&member| &graph[member])
-                .filter(|&&target| component[target] != id)
-                .map(|&target| signatures[component[target]])
-                .collect();
-            reached.sort_unstable();
-            reached.dedup();
-            members.sort_by(|&a, &b| files[a].rel.cmp(&files[b].rel));
-            let mut hasher = blake3::Hasher::new();
-            add(&mut hasher, b"cycle");
-            for &member in &members {
-                add(&mut hasher, files[member].rel.as_bytes());
-                add(&mut hasher, &own[member]);
-            }
-            for signature in &reached {
-                add(&mut hasher, signature);
-            }
-            signatures.push(finish(&hasher));
+            signatures.push(component_signature(
+                graph,
+                &component,
+                &signatures,
+                files,
+                legs,
+                members,
+            ));
         }
     }
-    (0..n)
-        .map(|at| {
-            if component[at] == UNSEEN {
-                [0; 16]
-            } else {
-                signatures[component[at]]
-            }
-        })
-        .collect()
+    for (at, legs) in legs.iter_mut().enumerate() {
+        legs.cycle = match component[at] {
+            UNSEEN => [0; 16],
+            id => signatures[id as usize],
+        };
+    }
+    component
 }
 
-/// The libraries and their keys, attributed as the analyzer attributes
-/// parts (`PartFileKind.library`): a `part of 'uri'` file belongs to the
+/// The signature of the component `members` form (numbered
+/// `component[members[0]]`), every component it reaches signed in
+/// `signatures`.
+fn component_signature(
+    graph: &Graph,
+    component: &[u32],
+    signatures: &[Hash],
+    files: &[File],
+    legs: &[Legs],
+    mut members: Vec<usize>,
+) -> Hash {
+    let id = component[members[0]];
+    let mut reached: Vec<Hash> = members
+        .iter()
+        .flat_map(|&member| graph.edges(member))
+        .filter(|&&target| component[target as usize] != id)
+        .map(|&target| signatures[component[target as usize] as usize])
+        .collect();
+    reached.sort_unstable();
+    reached.dedup();
+    members.sort_by(|&a, &b| files[a].rel.cmp(&files[b].rel));
+    let mut hasher = blake3::Hasher::new();
+    add(&mut hasher, b"cycle");
+    for &member in &members {
+        add(&mut hasher, files[member].rel.as_bytes());
+        add(&mut hasher, &legs[member].own);
+    }
+    for signature in &reached {
+        add(&mut hasher, signature);
+    }
+    finish(&hasher)
+}
+
+/// [`cycle_signatures`] over an unchanged graph and components after
+/// the files `owned` marks changed their own legs: in emission order,
+/// a component is signed again when a member is marked or a component
+/// it reaches signed otherwise than before; the rest keep their
+/// signatures — what a full pass computes for them from the same legs.
+fn resign(graph: &Graph, component: &[u32], files: &[File], legs: &mut [Legs], owned: &[bool]) {
+    let count = component
+        .iter()
+        .filter(|&&id| id != u32::MAX)
+        .map(|&id| id as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (at, &id) in component.iter().enumerate() {
+        if id != u32::MAX {
+            members[id as usize].push(at);
+        }
+    }
+    let mut signatures: Vec<Hash> = members.iter().map(|of| legs[of[0]].cycle).collect();
+    let mut moved = vec![false; count];
+    for (id, of) in members.into_iter().enumerate() {
+        let due = of.iter().any(|&member| owned[member])
+            || of
+                .iter()
+                .flat_map(|&member| graph.edges(member))
+                .any(|&target| {
+                    let reached = component[target as usize] as usize;
+                    reached != id && moved[reached]
+                });
+        if !due {
+            continue;
+        }
+        let signature = component_signature(graph, component, &signatures, files, legs, of.clone());
+        if signature != signatures[id] {
+            signatures[id] = signature;
+            moved[id] = true;
+            for &member in &of {
+                legs[member].cycle = signature;
+            }
+        }
+    }
+}
+
+/// Each library's units, attributed as the analyzer attributes parts
+/// (`PartFileKind.library`): a `part of 'uri'` file belongs to the
 /// library its URI names when that file includes it (through a chain of
 /// including parts), a `part of name` file to the first library by path
 /// of that name that includes it; any other part is analyzed as a
 /// library of its own (`kind.asLibrary`). A library's units are the
-/// library file and the parts that belong to it.
-fn libraries(
-    files: &[File],
-    facts: &[Option<&Facts>],
-    edges: &[Vec<(Edge, String, Vec<Target>)>],
-    env: &Hash,
-    cycle: &[Hash],
-) -> Result<Vec<Library>, Uncacheable> {
+/// library file and the parts that belong to it, by path.
+fn library_units(files: &[File], facts: &[Option<&Facts>], resolved: &[Resolved]) -> Vec<Vec<u32>> {
     let includes = |container: usize, part: usize| {
-        edges[container]
+        resolved[container]
+            .edges
             .iter()
-            .any(|(edge, _, targets)| *edge == Edge::Part && targets.contains(&Target::File(part)))
+            .any(|(edge, targets)| *edge == Edge::Part && targets.contains(&Target::File(part)))
     };
     let is_part = |at: usize| facts[at].is_some_and(|facts| facts.part);
     let mut owner: Vec<Option<usize>> = vec![None; files.len()];
@@ -1447,10 +1946,11 @@ fn libraries(
             let mut current = part;
             let mut seen = vec![part];
             loop {
-                let up: Vec<usize> = edges[current]
+                let up: Vec<usize> = resolved[current]
+                    .edges
                     .iter()
-                    .filter(|(edge, ..)| *edge == Edge::PartOf)
-                    .flat_map(|(_, _, targets)| targets)
+                    .filter(|(edge, _)| *edge == Edge::PartOf)
+                    .flat_map(|(_, targets)| targets)
                     .filter_map(|target| match target {
                         Target::File(at) => Some(*at),
                         Target::Leaf(_) => None,
@@ -1474,32 +1974,19 @@ fn libraries(
             parts.entry(*library).or_default().push(part);
         }
     }
+    let unit = |at: usize| u32::try_from(at).expect("under 4G files");
     let mut out = Vec::new();
-    for (at, file) in files.iter().enumerate() {
+    for at in 0..files.len() {
         if facts[at].is_none() || owner[at].is_some() {
             continue;
         }
-        let mut units = vec![at];
+        let mut units = vec![unit(at)];
         let mut own = parts.remove(&at).unwrap_or_default();
         own.sort_by(|&a, &b| files[a].rel.cmp(&files[b].rel));
-        units.extend(own);
-        let mut hasher = blake3::Hasher::new();
-        add(&mut hasher, FORMAT);
-        add(&mut hasher, env);
-        add(&mut hasher, file.rel.as_bytes());
-        for &unit in &units {
-            add(&mut hasher, files[unit].rel.as_bytes());
-            add(&mut hasher, &files[unit].hash);
-            // A unit's own cycle: a part's imports join the library's
-            // dependencies through it.
-            add(&mut hasher, &cycle[unit]);
-        }
-        out.push(Library {
-            key: finish(&hasher),
-            units,
-        });
+        units.extend(own.into_iter().map(unit));
+        out.push(units);
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]

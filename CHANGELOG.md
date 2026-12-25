@@ -185,6 +185,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tree may be archived compares devices before paths (3 ms twice per
   daemon-less answer over 29k files).
 
+- A library-cache load that follows another over the same tree keys
+  only what moved since: the Dart files whose identity moved are read
+  and parsed again, the cycle signatures are signed again only up the
+  import graph from a file whose API or directives moved, and only the
+  libraries whose units' content or cycle moved are keyed again; what
+  lies beyond the walk (the environment, the package configs, every
+  missing import target) is read again in full. A resident daemon keeps
+  the last load in memory, a daemon-less run reads it from the cache.
+  A non-Dart input edited, a file added or deleted, or a part directive
+  edited loads in full as before. The keys are the full load's, field
+  for field; `DARTQ_LIBRARY_CACHE_VERIFY=1` holds every such load to a
+  full one and logs a difference as a BUG in the events log. One file
+  edited over 23k libraries: 19 ms instead of 142 ms. The cache format
+  moved: entries written by earlier versions are not read.
+
 ### Fixed
 
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide

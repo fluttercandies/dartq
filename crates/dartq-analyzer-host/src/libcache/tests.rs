@@ -54,13 +54,31 @@ impl Fixture {
         std::fs::canonicalize(self.dir.path()).expect("canonical")
     }
 
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.dir.path().join(rel)).expect("read")
+    }
+
     fn write(&self, rel: &str, text: &str) {
         let path = self.dir.path().join(rel);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
         std::fs::write(path, text).expect("write");
     }
 
+    fn snapshot(&self) -> crate::snapshot::Snapshot {
+        let base = self.base();
+        crate::snapshot::Snapshot::take(&[base.join("pkg")], None, &base.join("no-sdk"))
+    }
+
     fn load(&mut self) -> Result<Workspace, super::Uncacheable> {
+        let mut table = std::mem::take(&mut self.table);
+        let loaded =
+            self.with_inputs(|inputs, snapshot| Workspace::load(inputs, snapshot, &mut table));
+        self.table = table;
+        loaded
+    }
+
+    /// `then` over the tree as it stands.
+    fn with_inputs<T>(&self, then: impl FnOnce(&Inputs<'_>, &crate::snapshot::Snapshot) -> T) -> T {
         let base = self.base();
         let roots = vec![base.join("pkg")];
         let sdk = base.join("no-sdk");
@@ -75,16 +93,16 @@ impl Fixture {
             sdk_home: &sdk,
             pinned: &pinned,
         };
-        Workspace::load(&inputs, &snapshot, &mut self.table)
+        then(&inputs, &snapshot)
     }
 
     fn keys(&mut self) -> FxHashMap<String, Hash> {
         let workspace = self.load().expect("cacheable");
         workspace
-            .libraries
+            .libraries()
             .iter()
             .map(|library| {
-                let rel = &workspace.files[library.units[0]].rel;
+                let rel = &workspace.files[library.units[0] as usize].rel;
                 (rel.trim_start_matches("pkg/lib/").to_owned(), library.key)
             })
             .collect()
@@ -107,20 +125,20 @@ fn parts_belong_to_the_library_that_includes_and_names_them() {
     let mut fixture = Fixture::new();
     let workspace = fixture.load().expect("cacheable");
     let units: Vec<Vec<&str>> = workspace
-        .libraries
+        .libraries()
         .iter()
         .map(|library| {
             library
                 .units
                 .iter()
-                .map(|&at| workspace.files[at].rel.as_str())
+                .map(|&at| workspace.files[at as usize].rel.as_str())
                 .collect()
         })
         .collect();
     assert!(units.contains(&vec!["pkg/lib/d.dart", "pkg/lib/d_part.dart"]));
     // `c` does not include it: the analyzer analyzes it as a library.
     assert!(units.contains(&vec!["pkg/lib/orphan.dart"]));
-    assert_eq!(workspace.libraries.len(), 5);
+    assert_eq!(workspace.libraries().len(), 5);
 }
 
 /// A body edit moves only its own library's key; an API edit moves the
@@ -262,7 +280,7 @@ fn entries_round_trip_and_pin_what_their_rows_point_at() {
         },
     ];
     let written = super::persist(store.path(), &workspace, b"mode", map.clone()).expect("persist");
-    assert_eq!(written, workspace.libraries.len() + 1);
+    assert_eq!(written, workspace.libraries().len() + 1);
     let Probe::Hit(hit) = super::probe(store.path(), &workspace, b"mode") else {
         panic!("a full hit");
     };
@@ -363,15 +381,204 @@ fn bench_load() {
             Ok(workspace) => eprintln!(
                 "round {round}: walk {walked:?} total {total:?}: {} files, {} libraries",
                 workspace.files.len(),
-                workspace.libraries.len()
+                workspace.libraries().len()
             ),
             Err(why) => eprintln!("round {round}: uncacheable ({}) after {total:?}", why.0),
         }
     }
 }
 
-/// A remembered load is the load while the tree, the environment and the
-/// missing import targets hold — and nothing once any moves.
+/// A load derived from the last one is the full load, field for field,
+/// through every kind of edit: a body, an API, imports and exports
+/// added and removed, a cycle made and broken, a BOM, a language
+/// version comment, two files at once, an edit undone, a missing target.
+/// Edits a derivation does not take — a part directive, a non-Dart
+/// file, a file added or deleted, a link, a missing target appearing —
+/// fall to a full load, and the next edit derives again.
+#[test]
+fn a_derived_load_is_the_full_load() {
+    let fixture = Fixture::new();
+    fixture.write("pkg/lib/e.dart", "import 'gone.dart';\nint e = 1;\n");
+    let full = |fixture: &Fixture| {
+        fixture.with_inputs(|inputs, snapshot| {
+            Workspace::load(inputs, snapshot, &mut Table::default())
+        })
+    };
+    let mut last = full(&fixture).expect("cacheable");
+    // (path, content — `None` deletes —, whether the load derives)
+    let steps: &[(&str, Option<&str>, bool)] = &[
+        ("pkg/lib/c.dart", Some("int c() { return 2; }\n"), true),
+        (
+            "pkg/lib/c.dart",
+            Some("int c() => 2;\nint c2() => 3;\n"),
+            true,
+        ),
+        (
+            "pkg/lib/a.dart",
+            Some("import 'b.dart';\nimport 'c.dart';\nint a() => b();\n"),
+            true,
+        ),
+        ("pkg/lib/b.dart", Some("int b() { return 1; }\n"), true),
+        (
+            "pkg/lib/c.dart",
+            Some("export 'b.dart';\nint c() => 2;\n"),
+            true,
+        ),
+        (
+            "pkg/lib/b.dart",
+            Some("import 'a.dart';\nint b() { return 1; }\n"),
+            true,
+        ),
+        (
+            "pkg/lib/b.dart",
+            Some("import 'a.dart';\nint b() { return 2; }\n"),
+            true,
+        ),
+        (
+            "pkg/lib/a.dart",
+            Some("import 'b.dart';\nint a() => b();\nint a2 = 1;\n"),
+            true,
+        ),
+        ("pkg/lib/b.dart", Some("int b() { return 2; }\n"), true),
+        // A BOM: the signature does not take it, a full load refuses the
+        // tree, and so does the derivation.
+        (
+            "pkg/lib/c.dart",
+            Some("\u{feff}int c() { return 1; }\n"),
+            true,
+        ),
+        ("pkg/lib/c.dart", Some("int c() { return 1; }\n"), true),
+        (
+            "pkg/lib/a.dart",
+            Some("// @dart=2.19\nimport 'b.dart';\nint a() => b();\n"),
+            true,
+        ),
+        (
+            "pkg/lib/e.dart",
+            Some("import 'gone.dart';\nimport 'also_gone.dart';\nint e = 1;\n"),
+            true,
+        ),
+        ("pkg/lib/e.dart", Some("int e = 1;\n"), true),
+        ("pkg/lib/d.dart", Some("library d;\n"), false),
+        (
+            "pkg/lib/d.dart",
+            Some("library d;\npart 'd_part.dart';\n"),
+            false,
+        ),
+        (
+            "pkg/lib/d.dart",
+            Some("library d;\npart 'd_part.dart';\nint d2 = 2;\n"),
+            true,
+        ),
+        (
+            "pkg/lib/c.dart",
+            Some("part 'orphan.dart';\nint c() { return 1; }\n"),
+            false,
+        ),
+        (
+            "pkg/lib/c.dart",
+            Some("part 'orphan.dart';\nint c() { return 5; }\n"),
+            true,
+        ),
+        (
+            "pkg/analysis_options.yaml",
+            Some("linter:\n  rules: [avoid_print]\n"),
+            false,
+        ),
+        (
+            "pkg/pubspec.yaml",
+            Some("name: app\nenvironment:\n  sdk: ^3.6.0\n"),
+            false,
+        ),
+        (
+            "pkg/lib/f.dart",
+            Some("import 'a.dart';\nint f = 1;\n"),
+            false,
+        ),
+        (
+            "pkg/lib/f.dart",
+            Some("import 'c.dart';\nint f = 1;\n"),
+            true,
+        ),
+        ("pkg/lib/f.dart", None, false),
+        (
+            "pkg/lib/a.dart",
+            Some("import 'missing.dart';\nint a() => 1;\n"),
+            true,
+        ),
+        ("pkg/lib/missing.dart", Some("int m = 1;\n"), false),
+    ];
+    for (round, &(rel, text, derives)) in steps.iter().enumerate() {
+        match text {
+            Some(text) => fixture.write(rel, text),
+            None => std::fs::remove_file(fixture.dir.path().join(rel)).expect("delete"),
+        }
+        let derived = fixture.with_inputs(|inputs, snapshot| last.derive_again(inputs, snapshot));
+        let Ok(loaded) = full(&fixture) else {
+            assert!(
+                derived.is_none(),
+                "round {round}: {rel} keyed where a full load refuses"
+            );
+            continue;
+        };
+        assert_eq!(derived.is_some(), derives, "round {round}: {rel}");
+        if let Some(derived) = derived {
+            assert_eq!(
+                derived.same(&loaded),
+                Vec::<&str>::new(),
+                "round {round}: {rel}"
+            );
+            assert_eq!(derived.derived, Some(1), "round {round}: {rel}");
+        }
+        last = loaded;
+    }
+    // Two files at once, then both undone in place (their ctimes move).
+    let (b, c) = (
+        fixture.read("pkg/lib/b.dart"),
+        fixture.read("pkg/lib/c.dart"),
+    );
+    fixture.write("pkg/lib/b.dart", "int b() => 9;\nint b2 = 1;\n");
+    fixture.write("pkg/lib/c.dart", "part 'orphan.dart';\nint c() => 9;\n");
+    for (round, read) in [(0, 2), (1, 2)] {
+        let derived = fixture
+            .with_inputs(|inputs, snapshot| last.derive_again(inputs, snapshot))
+            .expect("derives");
+        let loaded = full(&fixture).expect("cacheable");
+        assert_eq!(
+            derived.same(&loaded),
+            Vec::<&str>::new(),
+            "two files, round {round}"
+        );
+        assert_eq!(derived.derived, Some(read));
+        fixture.write("pkg/lib/b.dart", &b);
+        fixture.write("pkg/lib/c.dart", &c);
+        if round == 1 {
+            assert_eq!(
+                derived.libraries(),
+                last.libraries(),
+                "undone, the keys are back"
+            );
+        }
+    }
+    // A missing target appearing outside the walk: a full load refuses
+    // the tree, so no derivation may key it.
+    fixture.write(
+        "pkg/lib/e.dart",
+        "import '../../outside/x.dart';\nint e = 1;\n",
+    );
+    let last = full(&fixture).expect("cacheable");
+    fixture.write("outside/x.dart", "int x = 1;\n");
+    assert!(full(&fixture).is_err());
+    assert!(
+        fixture
+            .with_inputs(|inputs, snapshot| last.derive_again(inputs, snapshot))
+            .is_none()
+    );
+}
+
+/// A remembered load is the load while the tree's paths and non-Dart
+/// files, the environment and the missing import targets hold — and
+/// nothing once any moves.
 #[test]
 fn a_remembered_load_holds_only_while_its_inputs_do() {
     let fixture = Fixture::new();
@@ -395,9 +602,9 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
     };
     let snapshot = || crate::snapshot::Snapshot::take(&roots, None, &sdk);
     let keys = |workspace: &Workspace| -> Vec<Hash> {
-        let mut keys: Vec<Hash> = workspace.libraries.iter().map(|l| l.key).collect();
-        keys.push(workspace.inputs_key);
-        keys.push(workspace.env);
+        let mut keys: Vec<Hash> = workspace.libraries().iter().map(|l| l.key).collect();
+        keys.push(workspace.inputs_key());
+        keys.push(workspace.env());
         keys
     };
     let taken = snapshot();
@@ -421,9 +628,13 @@ fn a_remembered_load_holds_only_while_its_inputs_do() {
             .map(|f| (&f.rel, f.hash))
             .collect::<Vec<_>>()
     );
-    // An edit moves an identity.
+    // An edit moves an identity: the edited file alone is read again.
     fixture.write("pkg/lib/c.dart", "int c() { return 3; }\n");
-    assert!(Workspace::remembered(store.path(), &inputs, &snapshot()).is_none());
+    let taken = snapshot();
+    let derived = Workspace::remembered(store.path(), &inputs, &taken).expect("derived");
+    assert_eq!(derived.derived, Some(1));
+    let full = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
+    assert_eq!(derived.same(&full), Vec::<&str>::new());
     // A pubspec's named path appearing moves the environment.
     let taken = snapshot();
     let loaded = Workspace::load(&inputs, &taken, &mut Table::default()).expect("cacheable");
@@ -477,29 +688,33 @@ fn dump_keys() {
     let store = tempfile::tempdir().expect("store");
     workspace.remember(store.path());
     let remembered = Workspace::remembered(store.path(), &inputs, &snapshot).expect("remembered");
-    assert_eq!(remembered.env, workspace.env);
-    assert_eq!(remembered.inputs_key, workspace.inputs_key);
+    assert_eq!(remembered.env(), workspace.env());
+    assert_eq!(remembered.inputs_key(), workspace.inputs_key());
     assert!(
         remembered
-            .libraries
+            .libraries()
             .iter()
             .map(|l| l.key)
-            .eq(workspace.libraries.iter().map(|l| l.key))
+            .eq(workspace.libraries().iter().map(|l| l.key))
     );
     let again = crate::snapshot::Snapshot::take(&roots, None, &sdk_home);
     assert_eq!(again, snapshot, "a second walk");
     let reloaded = Workspace::load(&inputs, &again, &mut Table::default()).expect("loads");
-    assert_eq!(reloaded.env, workspace.env, "a second load's environment");
+    assert_eq!(
+        reloaded.env(),
+        workspace.env(),
+        "a second load's environment"
+    );
     let mut out = String::new();
     out.push_str(&format!(
         "env {}\ninputs {}\n",
-        hex::encode(workspace.env),
-        hex::encode(workspace.inputs_key)
+        hex::encode(workspace.env()),
+        hex::encode(workspace.inputs_key())
     ));
-    for library in &workspace.libraries {
+    for library in workspace.libraries() {
         out.push_str(&format!(
             "{} {}\n",
-            workspace.files[library.units[0]].rel,
+            workspace.files[library.units[0] as usize].rel,
             hex::encode(library.key)
         ));
     }
@@ -639,7 +854,7 @@ fn pinned_and_outside_inputs_move_the_keys() {
     assert!(Workspace::remembered(store.path(), &inputs(&edited), &snapshot).is_none());
     let reloaded =
         Workspace::load(&inputs(&edited), &snapshot, &mut Table::default()).expect("loads");
-    assert_ne!(reloaded.env, loaded.env);
+    assert_ne!(reloaded.env(), loaded.env());
     assert_ne!(reloaded.pinned, loaded.pinned);
 }
 
@@ -680,6 +895,7 @@ fn a_pinned_target_outside_the_pinned_dirs_is_uncacheable() {
 fn an_edit_undone_moves_the_proof() {
     let mut fixture = Fixture::new();
     let before = fixture.load().expect("cacheable");
+    let stamps = fixture.snapshot().stamps();
     let path = fixture.base().join("pkg/lib/c.dart");
     let mtime = std::fs::metadata(&path)
         .and_then(|meta| meta.modified())
@@ -694,14 +910,14 @@ fn an_edit_undone_moves_the_proof() {
         .and_then(|file| file.set_modified(mtime))
         .expect("mtime back");
     let after = fixture.load().expect("cacheable");
-    assert_eq!(after.stamps, before.stamps, "the stamps hold");
-    assert_eq!(after.env, before.env);
+    assert_eq!(fixture.snapshot().stamps(), stamps, "the stamps hold");
+    assert_eq!(after.env(), before.env());
     assert!(
         after
-            .libraries
+            .libraries()
             .iter()
             .map(|library| library.key)
-            .eq(before.libraries.iter().map(|library| library.key)),
+            .eq(before.libraries().iter().map(|library| library.key)),
         "the keys hold"
     );
     assert_ne!(after.proof, before.proof, "the proof does not");
@@ -819,7 +1035,7 @@ fn a_forgotten_tree_misses_until_written_again() {
         Probe::Hit(_)
     ));
     let dropped = super::forget(store.path(), &workspace, b"mode").expect("forget");
-    assert_eq!(dropped, workspace.libraries.len() + 1);
+    assert_eq!(dropped, workspace.libraries().len() + 1);
     assert!(matches!(
         super::probe(store.path(), &workspace, b"mode"),
         Probe::Miss(_)

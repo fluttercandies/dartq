@@ -192,10 +192,10 @@ pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8])
     // pack in turn up to the first key it lacks; the entries taken are
     // checked all at once, and the first miss in that order is the one
     // a check one entry after another meets.
-    let keys: Vec<String> = std::iter::once(keyed(&workspace.inputs_key, mode, "i"))
+    let keys: Vec<String> = std::iter::once(keyed(&workspace.inputs_key(), mode, "i"))
         .chain(
             workspace
-                .libraries
+                .libraries()
                 .par_iter()
                 .map(|library| keyed(&library.key, mode, "l"))
                 .collect::<Vec<_>>(),
@@ -223,8 +223,11 @@ pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8])
             }
         }
         // `at` 0 is the non-Dart entry; library `at - 1` follows.
-        if let Some(library) = at.checked_sub(1).map(|at| &workspace.libraries[at]) {
-            let expected = library.units.iter().map(|&unit| &workspace.files[unit].rel);
+        if let Some(library) = at.checked_sub(1).map(|at| &workspace.libraries()[at]) {
+            let expected = library
+                .units
+                .iter()
+                .map(|&unit| &workspace.files[unit as usize].rel);
             if entry.units.len() != library.units.len()
                 || !entry.units.iter().map(|unit| &unit.rel).eq(expected)
             {
@@ -288,11 +291,11 @@ pub(crate) fn persist(
         }
     };
     let mut entries: Vec<(String, Entry)> = Vec::new();
-    for library in &workspace.libraries {
+    for library in workspace.libraries() {
         let units = library
             .units
             .iter()
-            .map(|&at| unit_of(at, &mut map))
+            .map(|&at| unit_of(at as usize, &mut map))
             .collect();
         entries.push((
             keyed(&library.key, mode, "l"),
@@ -314,7 +317,7 @@ pub(crate) fn persist(
         return Err(Uncacheable::new(format!("the server reported {stray}")));
     }
     entries.push((
-        keyed(&workspace.inputs_key, mode, "i"),
+        keyed(&workspace.inputs_key(), mode, "i"),
         Entry {
             units: inputs,
             deps: Vec::new(),
@@ -375,7 +378,7 @@ pub(crate) fn persist(
         .map(|packed| packed.generation)
         .filter(|&at| at + KEEP_GENERATIONS > generation)
         .collect();
-    let cap = KEEP_TREES * (workspace.libraries.len() + 1);
+    let cap = KEEP_TREES * (workspace.libraries().len() + 1);
     let oldest = if kept.len() > cap {
         let (_, &mut nth, _) = kept.select_nth_unstable_by(cap, |a, b| b.cmp(a));
         nth + 1
@@ -403,10 +406,10 @@ pub(crate) fn forget(
     let Some(mut pack) = Pack::read(root, workspace) else {
         return Ok(0);
     };
-    let dropped = std::iter::once(keyed(&workspace.inputs_key, mode, "i"))
+    let dropped = std::iter::once(keyed(&workspace.inputs_key(), mode, "i"))
         .chain(
             workspace
-                .libraries
+                .libraries()
                 .iter()
                 .map(|library| keyed(&library.key, mode, "l")),
         )

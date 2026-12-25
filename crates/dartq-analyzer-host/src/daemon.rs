@@ -566,10 +566,10 @@ struct Host {
     /// the served render's entries are written under, once a second
     /// load proves the tree held still through the analysis.
     library_capture: Option<crate::libcache::workspace::Workspace>,
-    /// The library cache's per-file facts table and the base it is kept
-    /// for, opened at the first load and saved after each reply that
-    /// changed it.
-    facts: Option<(PathBuf, crate::libcache::workspace::Table)>,
+    /// What the library cache's loads keep between them
+    /// ([`crate::libcache::workspace::Kept`]) and the base it is kept
+    /// for, saved after each reply that changed it.
+    facts: Option<(PathBuf, crate::libcache::workspace::Kept)>,
     /// The tree the cold arm's probe restored ([`crate::archive`]) and
     /// whether the archive holds it as it stands.
     tree: Option<crate::archive::Restored>,
@@ -1450,13 +1450,13 @@ impl Host {
         if reloaded.proof != captured.proof {
             return Err("the tree moved during the analysis".into());
         }
-        let same = reloaded.env == captured.env
-            && reloaded.inputs_key == captured.inputs_key
+        let same = reloaded.env() == captured.env()
+            && reloaded.inputs_key() == captured.inputs_key()
             && reloaded
-                .libraries
+                .libraries()
                 .iter()
                 .map(|library| library.key)
-                .eq(captured.libraries.iter().map(|library| library.key));
+                .eq(captured.libraries().iter().map(|library| library.key));
         if !same {
             return Err("the keys moved during the analysis".into());
         }
@@ -1716,7 +1716,7 @@ impl Host {
             Ok(written) => {
                 self.files.event(&format!(
                     "dartq analyze: library cache saved ({written} new of {} entries)",
-                    workspace.libraries.len() + 1
+                    workspace.libraries().len() + 1
                 ));
                 true
             }
@@ -1794,8 +1794,8 @@ impl Host {
     fn flush_record(&mut self) {
         self.library_persist();
         self.save_tree();
-        if let Some((base, table)) = self.facts.as_mut() {
-            table.save(&crate::libcache::root(), base);
+        if let Some((base, kept)) = self.facts.as_mut() {
+            kept.save(&crate::libcache::root(), base);
         }
         let Some(pending) = self.pending_record.take() else {
             return;
@@ -2967,7 +2967,7 @@ pub(crate) struct Probe<'a> {
     pub(crate) records: bool,
     pub(crate) libraries: bool,
     pub(crate) renderer: FaceRenderer,
-    pub(crate) facts: &'a mut Option<(PathBuf, crate::libcache::workspace::Table)>,
+    pub(crate) facts: &'a mut Option<(PathBuf, crate::libcache::workspace::Kept)>,
     /// Whether events echo to stderr (a daemon's) or only reach the log
     /// (a client's, whose stderr is the user's).
     pub(crate) echo: bool,
@@ -3176,11 +3176,15 @@ impl Probe<'_> {
             "walk {} ms, load {} ms{}, lookup {} ms",
             walked.as_millis(),
             loaded.as_millis(),
-            if workspace.remembered { " (kept)" } else { "" },
+            match workspace.derived {
+                Some(0) => " (kept)".to_owned(),
+                Some(read) => format!(" (derived, {read} read)"),
+                None => String::new(),
+            },
             looking.elapsed().as_millis()
         );
         if let Probe::Hit(files) = found {
-            let libraries = workspace.libraries.len();
+            let libraries = workspace.libraries().len();
             let rendering = Instant::now();
             let rendered = crate::server::render_cached(files, aims, face, self.renderer);
             probed.report_ms = u64::try_from(rendering.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3282,8 +3286,8 @@ pub(crate) fn answer_cold(
         echo: false,
     }
     .run(tree, &pinned, walked, aims, face);
-    if let Some((base, table)) = facts.as_mut() {
-        table.save(&crate::libcache::root(), base);
+    if let Some((base, kept)) = facts.as_mut() {
+        kept.save(&crate::libcache::root(), base);
     }
     probed.wire
 }
@@ -3295,7 +3299,7 @@ fn load_workspace(
     roots: &[PathBuf],
     snapshot: &crate::snapshot::Snapshot,
     pinned: &Pinned,
-    facts: &mut Option<(PathBuf, crate::libcache::workspace::Table)>,
+    facts: &mut Option<(PathBuf, crate::libcache::workspace::Kept)>,
 ) -> Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable> {
     let base = crate::libcache::base(roots)
         .ok_or_else(|| crate::libcache::Uncacheable::new("no roots"))?;
@@ -3309,21 +3313,13 @@ fn load_workspace(
         sdk_home: &sdk_home,
         pinned,
     };
-    if let Some(remembered) = crate::libcache::workspace::Workspace::remembered(
-        &crate::libcache::root(),
-        &inputs,
-        snapshot,
-    ) {
-        return Ok(remembered);
-    }
     if facts.as_ref().is_none_or(|(kept, _)| *kept != base) {
-        let table = crate::libcache::workspace::Table::open(&crate::libcache::root(), &base);
-        *facts = Some((base.clone(), table));
+        *facts = Some((base.clone(), crate::libcache::workspace::Kept::default()));
     }
-    let (_, table) = facts.as_mut().expect("opened above");
-    let loaded = crate::libcache::workspace::Workspace::load(&inputs, snapshot, table)?;
-    loaded.remember(&crate::libcache::root());
-    Ok(loaded)
+    let (_, kept) = facts.as_mut().expect("kept above");
+    kept.load(&crate::libcache::root(), &inputs, snapshot, &|bug| {
+        Files::of(&spec.dir()).event(bug);
+    })
 }
 
 /// What the live persist keys its elision on: the tree's every path and
@@ -3343,7 +3339,7 @@ struct Capturing {
 /// it took along.
 type Captured = (
     Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable>,
-    Option<(PathBuf, crate::libcache::workspace::Table)>,
+    Option<(PathBuf, crate::libcache::workspace::Kept)>,
 );
 
 impl Capturing {
