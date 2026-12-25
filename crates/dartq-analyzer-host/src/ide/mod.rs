@@ -447,7 +447,10 @@ impl Endpoint {
 /// `dart analyze <member>` gives, because both locate the same context
 /// root for those files (the workspace root, `ContextLocator`) and every
 /// diagnostic is a function of a library and its context, not of which
-/// other files the context analyzes. Whether that holds for the aims is
+/// other files the context analyzes — save the analyzer plugins, which
+/// run over the whole included set once one context enables them, so
+/// aims whose contexts enable other plugins than the folder's refuse
+/// (`client::ide_report`). Whether that holds for the aims is
 /// the session's admission; this only finds the session to ask.
 /// Returns the folder with the aims spelled canonically, as the session
 /// compares them.

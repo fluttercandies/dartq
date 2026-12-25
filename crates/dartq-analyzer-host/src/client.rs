@@ -202,6 +202,9 @@ pub fn analyze(request: &Request) -> Outcome {
     // must be order-free — sorted and deduplicated.
     roots.sort();
     roots.dedup();
+    if request.packages.is_none() {
+        roots = plugin_roots(roots, &request.targets);
+    }
     let spec = Spec {
         sdk_root: sdk.root.clone(),
         sdk_version: version,
@@ -628,6 +631,18 @@ fn ide_report(
                 .map_or_else(String::new, |root| root.display().to_string())
         )
     })?;
+    // The IDE's server runs the plugins its folder's contexts enable; an
+    // answer for aims whose own contexts enable others would carry the
+    // wrong plugin rows ([`plugin_roots`]).
+    let paths: Vec<PathBuf> = aims
+        .iter()
+        .map(|aim| match aim {
+            crate::Aim::Dir(path) | crate::Aim::File(path) => path.clone(),
+        })
+        .collect();
+    if !crate::sidecar::admit::same_plugins(&paths, std::slice::from_ref(&folder)) {
+        return Err("the targets' analyzer plugins differ from the IDE workspace's".into());
+    }
     crate::ide::ask_with_plugins(&folder, &aims, sdk, timeout)
 }
 
@@ -737,6 +752,32 @@ fn cold(
         head, body,
     )))
     .ok()
+}
+
+/// The analysis roots that answer `targets` with the plugin rows
+/// `dart analyze <targets>` reports: `roots` (the targets' package
+/// contexts), unless their contexts run other analyzer plugins than the
+/// targets' own — a folder inside a package under a workspace whose
+/// options configure them runs none, say
+/// ([`crate::sidecar::admit::plugin_contexts`]) — and then the targets
+/// themselves, the `included` set `dart analyze` hands its server. Their
+/// contexts are then the oracle's, and so is every key the roots shape
+/// (the daemon, the answer record, the library cache).
+fn plugin_roots(roots: Vec<PathBuf>, targets: &[PathBuf]) -> Vec<PathBuf> {
+    let Ok(mut aimed) = targets
+        .iter()
+        .map(std::fs::canonicalize)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return roots;
+    };
+    aimed.sort();
+    aimed.dedup();
+    if crate::sidecar::admit::same_plugins(&aimed, &roots) {
+        roots
+    } else {
+        aimed
+    }
 }
 
 /// The client's `DARTQ_PLUGIN_SIDECAR`: `0` off, `1` on, anything else

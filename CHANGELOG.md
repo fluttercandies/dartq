@@ -257,6 +257,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copy of every file outside the roots both sets share, and a returning
   root's files are read again. `DARTQ_POOL_HOT_SECS` shortens the 5 min
   a pooled root stays unevictable after a run; it exists for tests.
+- `dartq analyze` over a folder inside a package (`packages/app/lib`,
+  the workspace root's own `lib`) no longer reports analyzer plugin
+  diagnostics `dart analyze` does not (since 0.1.38): `dart analyze`
+  runs the plugins only when a context root it builds for the targets
+  holds the options file that configures them, and a folder target that
+  is neither the workspace root nor a member package roots a context of
+  its own, whose options come from above it. One target that builds such
+  a context (a file, a member package, the workspace root) runs them over
+  every target of the run, and so does dartq. Where the package the
+  target lies in runs other plugins than the target, the resident server,
+  its plugin sidecar, the answered-turn record and the library cache now
+  serve the targets as `dart analyze` hands them to its server, the
+  pooled daemon takes no root whose plugins differ from its own, and the
+  IDE route refuses such targets.
 - The library cache's per-file facts table (`facts/*.bin`: each file's
   directives and API signature, kept by its stat) is read only by the
   dartq that wrote it: the file now starts with the cache format, the

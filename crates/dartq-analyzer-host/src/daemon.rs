@@ -930,6 +930,16 @@ impl Host {
             );
             return Reply::Answer(Answer::NotServed);
         }
+        // One server's plugin isolates analyze every root it holds
+        // (`crate::sidecar::admit::reaches`): roots whose own contexts run
+        // other analyzer plugins never share one.
+        if !joining.is_empty() && !crate::sidecar::admit::same_plugins(&ask.roots, &self.roots()) {
+            note(
+                client,
+                "dartq analyze: the pooled analyzer's roots run other analyzer plugins — running these roots' own analyzer".into(),
+            );
+            return Reply::Answer(Answer::NotServed);
+        }
         let Some(evicted) = admit(
             &mut self.active,
             &joining,
