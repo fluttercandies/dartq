@@ -930,8 +930,13 @@ impl Host {
             );
             return Reply::Answer(Answer::NotServed);
         }
-        let Some(evicted) = admit(&mut self.active, &joining, self.max_roots, Instant::now())
-        else {
+        let Some(evicted) = admit(
+            &mut self.active,
+            &joining,
+            self.max_roots,
+            pool_hot(),
+            Instant::now(),
+        ) else {
             // The joiner sees why its own daemon is coming up — a refused
             // join is never silent, never a second pooled analyzer.
             note(
@@ -2618,8 +2623,21 @@ impl Host {
 /// a root its worktree still asks re-analyzes that whole worktree on its
 /// next request and evicts another — the pool thrash; a join that needs a
 /// hot root's place is refused instead, and the worktree's own daemon
-/// serves it.
+/// serves it. `DARTQ_POOL_HOT_SECS` overrides it for tests only
+/// ([`pool_hot`]).
 const POOL_HOT: Duration = Duration::from_mins(5);
+
+/// [`POOL_HOT`], or `DARTQ_POOL_HOT_SECS` when it parses — a test knob
+/// that lets an end-to-end run evict a root without waiting five minutes.
+fn pool_hot() -> Duration {
+    static HOT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *HOT.get_or_init(|| {
+        std::env::var("DARTQ_POOL_HOT_SECS")
+            .ok()
+            .and_then(|secs| secs.trim().parse().ok())
+            .map_or(POOL_HOT, Duration::from_secs)
+    })
+}
 
 /// The standby lease's booking: a fixed small figure above a rootless
 /// server's measured tree (~37 MB) — never a slot, never an unsized
@@ -2642,7 +2660,13 @@ struct Behind {
 impl Behind {
     /// The changes from the held tree to `now` the server missed: a path
     /// under `roots` on one side only is none, the roots assignment read
-    /// or dropped it.
+    /// or dropped it. That holds because a roots assignment keeps only
+    /// the overlays under a root the old and the new set share
+    /// (`Server::assign_roots`): a file under a root the set gains is
+    /// pushed as read past the rebase — its stat checked against this
+    /// ask's baseline by `Server::verify_overlays` — or left for the
+    /// server to read from disk, never served from bytes pushed before
+    /// the root left.
     fn diff(&self, now: &crate::snapshot::Snapshot, roots: &[PathBuf]) -> Diff {
         let under =
             |roots: &[PathBuf], path: &Path| roots.iter().any(|root| path.starts_with(root));
@@ -2750,7 +2774,7 @@ fn enters_tier2(warm: bool, standby: bool, serving_sdk: bool) -> bool {
 
 /// The pooled admission policy: append `joining` to `active`, evicting
 /// least-recently-used cold non-primary roots (index 0 is the founding
-/// primary — never evicted; a root asked within [`POOL_HOT`] of `now` is
+/// primary — never evicted; a root asked within `hot` of `now` is
 /// hot — never evicted) until the set fits `max_roots`. `Some` is the
 /// evicted list (possibly empty); `None` refuses — the join would need
 /// the primary's or a hot root's place, and `active` is then left
@@ -2759,10 +2783,11 @@ fn admit(
     active: &mut Vec<(PathBuf, Instant)>,
     joining: &[PathBuf],
     max_roots: usize,
+    hot: Duration,
     now: Instant,
 ) -> Option<Vec<PathBuf>> {
     let mut evictable: Vec<usize> = (1..active.len())
-        .filter(|&index| now.saturating_duration_since(active[index].1) >= POOL_HOT)
+        .filter(|&index| now.saturating_duration_since(active[index].1) >= hot)
         .collect();
     evictable.sort_by_key(|&index| active[index].1);
     let needed = active.len() + joining.len();
@@ -4226,12 +4251,12 @@ mod tests {
         ];
         // Under the cap: plain join, nothing evicted.
         assert_eq!(
-            admit(&mut active, &roots(&["c"]), 4, now).expect("admitted"),
+            admit(&mut active, &roots(&["c"]), 4, POOL_HOT, now).expect("admitted"),
             Vec::<PathBuf>::new()
         );
         assert_eq!(active.len(), 4);
         // At the cap: the LRU cold non-primary (/w/a, quiet 20 min) goes.
-        let evicted = admit(&mut active, &roots(&["d"]), 4, now).expect("admitted");
+        let evicted = admit(&mut active, &roots(&["d"]), 4, POOL_HOT, now).expect("admitted");
         assert_eq!(evicted, roots(&["a"]));
         let served: Vec<&Path> = active.iter().map(|(root, _)| root.as_path()).collect();
         assert_eq!(served.len(), 4);
@@ -4241,7 +4266,7 @@ mod tests {
         // dropping the primary is not a join, it is another daemon.
         let mut small: Vec<(PathBuf, Instant)> = vec![(PathBuf::from("/w/primary"), at(1500))];
         assert_eq!(
-            admit(&mut small, &roots(&["/w/x", "/w/y"]), 2, now),
+            admit(&mut small, &roots(&["/w/x", "/w/y"]), 2, POOL_HOT, now),
             None,
             "refused, active untouched"
         );
@@ -4263,7 +4288,7 @@ mod tests {
         ];
         let mut active = hot.clone();
         assert_eq!(
-            admit(&mut active, &[PathBuf::from("/w/c")], 3, now),
+            admit(&mut active, &[PathBuf::from("/w/c")], 3, POOL_HOT, now),
             None,
             "every non-primary root is hot: refused"
         );
@@ -4271,7 +4296,8 @@ mod tests {
 
         // /w/b goes cold (quiet past the window): it alone makes room.
         active[2].1 = at(POOL_HOT.as_secs() + 1);
-        let evicted = admit(&mut active, &[PathBuf::from("/w/c")], 3, now).expect("admitted");
+        let evicted =
+            admit(&mut active, &[PathBuf::from("/w/c")], 3, POOL_HOT, now).expect("admitted");
         assert_eq!(evicted, vec![PathBuf::from("/w/b")]);
         let served: Vec<&Path> = active.iter().map(|(root, _)| root.as_path()).collect();
         assert_eq!(
@@ -4295,6 +4321,7 @@ mod tests {
                 &mut mixed,
                 &[PathBuf::from("/w/x"), PathBuf::from("/w/y")],
                 3,
+                POOL_HOT,
                 now
             ),
             None

@@ -665,12 +665,28 @@ impl Server {
     /// every Dart file under them overlaid on the way
     /// ([`Server::protect`]): the files are read while the server builds
     /// its contexts, and pushed once it answered.
+    ///
+    /// The overlays stay a subset of the included roots: only those under
+    /// a root both the old and the new set cover are kept — the daemon's
+    /// diffs kept them current. Every other overlay is removed with the
+    /// push: under a root the new set drops no diff reports its edits
+    /// from here on, and under a root the new set adds it is read again,
+    /// so a root that returns is analyzed as its files stand now, never
+    /// under bytes pushed before it left.
     fn assign_roots(
         &mut self,
         roots: &[PathBuf],
         brake: &mut dyn FnMut() -> bool,
     ) -> Result<(), Fault> {
-        self.included = analysis_included(roots);
+        let kept_roots = std::mem::replace(&mut self.included, analysis_included(roots));
+        let (kept, dropped) = split_overlays(
+            std::mem::take(&mut self.overlaid),
+            &kept_roots,
+            &self.included,
+        );
+        self.overlaid = kept;
+        self.unverified
+            .retain(|(path, _)| self.overlaid.contains(path));
         let included: Vec<String> = self
             .included
             .iter()
@@ -703,7 +719,7 @@ impl Server {
         // The push's response is the settle's baseline
         // ([`Server::update`]): the roots' analysis and the overlays'
         // changes end at one idle past it.
-        if let Some(pushed) = self.protect(read)? {
+        if let Some(pushed) = self.protect(read, &dropped)? {
             mark = pushed;
         }
         let settling = Instant::now();
@@ -717,8 +733,9 @@ impl Server {
 
     /// Overlays the `read` files — Dart files under the included roots
     /// that carry no overlay yet, each read under a stable stat — up to
-    /// [`PROTECT_CAP`] bytes, and returns the push's settle baseline
-    /// ([`Server::update`]; `None` when nothing was pushed).
+    /// [`PROTECT_CAP`] bytes, removes the `dropped` overlays in the same
+    /// push, and returns the push's settle baseline ([`Server::update`];
+    /// `None` when nothing was pushed).
     ///
     /// The push follows `analysis.setAnalysisRoots`, never precedes it:
     /// the overlay file system answers every folder listing and folder
@@ -729,9 +746,16 @@ impl Server {
     /// `setAnalysisRoots` (20,000 folders, 25,000 overlays), against
     /// 13–20 s for the same push past it, where each overlay is a
     /// `changeFile` of unchanged bytes.
-    fn protect(&mut self, read: Vec<(PathBuf, Stat, String)>) -> Result<Option<Mark>, Fault> {
+    fn protect(
+        &mut self,
+        read: Vec<(PathBuf, Stat, String)>,
+        dropped: &[PathBuf],
+    ) -> Result<Option<Mark>, Fault> {
         let mut bytes = 0;
-        let mut changes = serde_json::Map::new();
+        let mut changes: serde_json::Map<String, Value> = dropped
+            .iter()
+            .map(|path| (path.display().to_string(), json!({"type": "remove"})))
+            .collect();
         for (path, stat, content) in read {
             bytes += content.len();
             if bytes > PROTECT_CAP {
@@ -1161,6 +1185,23 @@ fn absorbable(
                     || !watched(included, path)
                     || path.exists()
             }))
+}
+
+/// The overlays a roots assignment from `old` to `new` included roots
+/// keeps — under a root both sets cover, where the daemon's diffs kept
+/// them current — and the ones it removes: every other overlay, which
+/// either lies under no new root or is read again
+/// ([`Server::assign_roots`]; a re-read overlay replaces its removal).
+fn split_overlays(
+    overlaid: FxHashSet<PathBuf>,
+    old: &[PathBuf],
+    new: &[PathBuf],
+) -> (FxHashSet<PathBuf>, Vec<PathBuf>) {
+    let (kept, mut dropped): (Vec<PathBuf>, Vec<PathBuf>) = overlaid
+        .into_iter()
+        .partition(|path| watched(old, path) && watched(new, path));
+    dropped.sort();
+    (kept.into_iter().collect(), dropped)
 }
 
 /// [`Server::verify_overlays`] over `unverified`.
@@ -2444,6 +2485,31 @@ mod tests {
         let quiet = state.responses[&9].clone().expect("answered");
         assert!(!state.settled(quiet, false));
         assert!(state.settled(quiet, true));
+    }
+
+    /// A roots change keeps only the overlays under a root both sets
+    /// cover: an evicted root's overlays are removed, and a returning
+    /// root's are removed too (its files are read again), so no overlay
+    /// pushed before a root left serves it when it returns.
+    #[test]
+    fn a_roots_change_keeps_only_the_overlays_under_a_shared_root() {
+        let file = |path: &str| PathBuf::from(path);
+        let overlaid: FxHashSet<PathBuf> =
+            ["/w/a/lib/a.dart", "/w/b/lib/a.dart", "/w/c/lib/a.dart"]
+                .into_iter()
+                .map(file)
+                .collect();
+        let (kept, dropped) = split_overlays(
+            overlaid,
+            &[file("/w/a"), file("/w/c")],
+            &[file("/w/a"), file("/w/b")],
+        );
+        assert_eq!(kept, [file("/w/a/lib/a.dart")].into_iter().collect());
+        assert_eq!(
+            dropped,
+            [file("/w/b/lib/a.dart"), file("/w/c/lib/a.dart")],
+            "the evicted root's overlay and the returning root's stale one"
+        );
     }
 
     #[test]

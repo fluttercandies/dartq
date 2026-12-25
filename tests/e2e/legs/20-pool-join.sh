@@ -6,7 +6,9 @@
 # `dart analyze --format=json` over the same aims and the tree as it
 # stands. No early answer differs from its
 # settle, and no library cache entry the daemon writes answers a state
-# with another state's rows.
+# with another state's rows. A root the pool evicted, edited, and joined
+# again is analyzed as it stands (`DARTQ_POOL_HOT_SECS`, the test-only
+# hot window, lets the roots go cold within seconds).
 #
 # Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
 # SKIP.
@@ -104,5 +106,67 @@ int _unused() => 0;
   fi
   history_events >"$EVIDENCE/r20-events.log"
   history_stop
+
+  pool_evict "$work/evict" "$warned" "$broken"
   unset DARTQ_DART DARTQ_IDE DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD
+}
+
+# served_check ID DESCRIPTION ROOT... — the pooled daemon serves exactly
+# the ROOTs (its published served set), so the run before it joined or
+# evicted as the scenario says instead of running a worktree's own daemon.
+served_check() {
+  local id="$1" what="$2"
+  shift 2
+  local served
+  served="$(python3 -c 'import json, sys, glob
+for path in glob.glob(sys.argv[1] + "/dartq/analyzer/daemons/*/served.json"):
+    print(" ".join(sorted(json.load(open(path)))))' "$XDG_CACHE_HOME")"
+  local want
+  want="$(printf '%s\n' "$@" | sort | tr '\n' ' ' | sed 's/ $//')"
+  assert_contains "$served" "$want" "$what: the pool serves exactly those roots"
+  printf '%s\n' "$served" >"$EVIDENCE/r20-$id-served.txt"
+}
+
+# pool_evict WORK WARNED BROKEN — a two-root pool whose roots go cold at
+# once: a root evicted, edited and joined again — and evicted and joined
+# once more — prints dart analyze's bytes at every step, never the
+# content the server held before the root left.
+pool_evict() {
+  local work="$1" warned="$2" broken="$3" name
+  rm -rf "$work"
+  for name in pa pb pc; do
+    make_pkg "$work/$name" "$name"
+    wf "$work/$name/lib/a.dart" "int a() => 1;
+"
+  done
+  local pa pb pc
+  pa="$(cd "$work/pa" && pwd -P)"
+  pb="$(cd "$work/pb" && pwd -P)"
+  pc="$(cd "$work/pc" && pwd -P)"
+  export DARTQ_POOL=1 DARTQ_POOL_MAX_ROOTS=2 DARTQ_POOL_HOT_SECS=1
+  history_clear
+  join_check ev-a "$pa" "the pool's founding root" .
+  join_check ev-b "$pb" "a second root joins" .
+  join_check ev-c "$pc" "a third root evicts the second" .
+  served_check ev-c "the third root's join" "$pa" "$pc"
+  wf "$pb/lib/a.dart" "$broken"
+  join_check ev-a2 "$pa" "the founding root after an edit to the evicted one" .
+  join_check ev-b2 "$pb" "the evicted root joins again with its edit" .
+  served_check ev-b2 "the evicted root's return" "$pa" "$pb"
+  join_check ev-b3 "$pb" "the returned root once more" .
+  join_check ev-c2 "$pc" "the third root evicts the returned one again" .
+  served_check ev-c2 "the second eviction" "$pa" "$pc"
+  wf "$pb/lib/a.dart" "$warned"
+  join_check ev-b4 "$pb" "the evicted root joins again with another edit" .
+  join_check ev-c3 "$pc" "the third root evicts it once more" .
+  join_check ev-b5 "$pb" "the evicted root joins again unedited" .
+  join_check ev-b6 "$pb" "one file of the returned root" lib/a.dart
+  if history_has 'BUG'; then
+    bad "no diff went missing across the evictions" "$(history_events | grep BUG | tail -3)"
+  else
+    ok "no diff went missing across the evictions"
+  fi
+  history_events >"$EVIDENCE/r20-evict-events.log"
+  history_stop
+  unset DARTQ_POOL DARTQ_POOL_MAX_ROOTS DARTQ_POOL_HOT_SECS
 }

@@ -248,6 +248,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a server that took in every change up to the tree it is keyed by,
   and a server found to have missed a change restarts instead of
   answering.
+- A pooled resident daemon no longer answers a root it evicted and took
+  back with the files as they were when it left: the analysis server kept
+  the content it had been handed for the evicted root's files, and the
+  root's return never handed it again, so an edit made while the root was
+  out of the pool went unreported on every run (and could be filed in the
+  library cache). A change of the pool's roots now drops the server's
+  copy of every file outside the roots both sets share, and a returning
+  root's files are read again. `DARTQ_POOL_HOT_SECS` shortens the 5 min
+  a pooled root stays unevictable after a run; it exists for tests.
 - The library cache's per-file facts table (`facts/*.bin`: each file's
   directives and API signature, kept by its stat) is read only by the
   dartq that wrote it: the file now starts with the cache format, the
