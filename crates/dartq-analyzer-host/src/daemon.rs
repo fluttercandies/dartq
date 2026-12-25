@@ -587,6 +587,15 @@ struct Host {
     /// A live capture found the pinned inputs moved since the server
     /// started: the next ask restarts it.
     pinned_moved: bool,
+    /// The freshness serial ([`Freshness::serial`]) whose snapshot the
+    /// live server holds every change of: set once an ask delivered its
+    /// diff, cleared with the server. A check that diffs from any other
+    /// serial restarts the server (a diff never reached it), and no
+    /// capture under any other serial is written.
+    absorbed: Option<u64>,
+    /// The tree the server and the plugin host hold in place of the
+    /// freshness baseline ([`Behind`]): the next ask delivers its diff.
+    behind: Option<Behind>,
     /// What the last ask's re-stat of the pinned inputs read of their
     /// directories: the next one reads only those that moved.
     pinned_listings: crate::pinned::Listings,
@@ -720,6 +729,8 @@ impl Host {
             live_saved: None,
             server_pinned: None,
             pinned_moved: false,
+            absorbed: None,
+            behind: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
             asked: (Instant::now(), false),
@@ -748,6 +759,7 @@ impl Host {
             server.shutdown();
         }
         self.lease = None;
+        self.absorbed = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
         let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
@@ -782,6 +794,7 @@ impl Host {
             ));
         }
         self.lease = None;
+        self.absorbed = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
         let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
@@ -941,11 +954,32 @@ impl Host {
             if self.server.is_some()
                 && let Err(message) = self.run_slot(client)
             {
+                // The pool admitted roots this server was never handed.
+                self.stop(Stop::Rebuild);
                 return Reply::Answer(Answer::Budget(message));
             }
-            // The served set changed: the server re-analyzes over it and
-            // the snapshot rebases — a joined worktree's files are new
-            // inputs, an evicted one's gone.
+            // The freshness oracle rebases on the new served set before
+            // the server reads it, so whatever the server reads is at
+            // least as new as the rebased snapshot. The rebase's own diff
+            // is not the server's: a joined root's files are no change it
+            // missed, and an edit under a root it keeps is one — the
+            // `Behind` tree delivers exactly those with this ask's check
+            // (to the plugin host too, should the server be down). The
+            // cold arm's skip applies: with no server and no baseline yet
+            // a fresh start reads the whole tree.
+            if !cold_freshness_skip(self.server.is_some(), self.freshness.primed()) {
+                if self.behind.is_none() && self.freshness.primed() {
+                    self.behind = Some(Behind {
+                        snapshot: self.freshness.snapshot().clone(),
+                        roots: self.freshness.plan().roots().to_vec(),
+                    });
+                }
+                // Delivered through `behind`, which the rebase leaves
+                // standing: its diff runs from the tree the server holds.
+                let _rebased = self.freshness.check(&roots);
+                self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
+            }
+            // The served set changed: the server re-analyzes over it.
             let (brake, disk) = (&mut self.brake, &self.disk);
             let outcome = match self.server.as_mut() {
                 Some(server) => server.set_roots(&roots, || sample(disk, brake)),
@@ -981,16 +1015,6 @@ impl Host {
                         )
                     }
                 };
-            }
-            // The freshness oracle rebases on the new served set — a
-            // joined worktree's files are new inputs, an evicted one's
-            // gone (the request's own check then diffs empty, as the
-            // old snapshot rebase did). The cold arm's skip applies
-            // here too: with no live server the rebase's diff is dead
-            // weight, and the next ask's check performs it.
-            if !cold_freshness_skip(self.server.is_some(), self.freshness.primed()) {
-                let _ = self.freshness.check(&roots);
-                self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
             }
         }
         for root in &ask.roots {
@@ -1496,6 +1520,7 @@ impl Host {
         if let Ok(handle) = spawned {
             self.capturing = Some(Capturing {
                 digest,
+                serial: self.freshness.serial(),
                 early,
                 handle: Some(handle),
             });
@@ -1587,12 +1612,12 @@ impl Host {
     fn live_persist(&mut self) {
         let due = std::mem::take(&mut self.persist_due);
         let captured = self.capturing.take().map(|capturing| {
-            let (digest, (loaded, facts)) = capturing.join();
+            let (digest, serial, (loaded, facts)) = capturing.join();
             self.facts = facts;
-            (digest, loaded)
+            (digest, serial, loaded)
         });
         if let Some(mode) = self.contradicted.take()
-            && let Some((_, Ok(workspace))) = &captured
+            && let Some((_, _, Ok(workspace))) = &captured
         {
             let dropped = crate::libcache::forget(&crate::libcache::root(), workspace, &mode);
             self.live_saved = None;
@@ -1628,13 +1653,23 @@ impl Host {
         };
         let snapshot = self.freshness.snapshot().clone();
         match captured {
-            Some((_, Ok(captured))) if Some(captured.pinned) != self.server_pinned => {
+            // The error map holds the captured tree's rows only if the
+            // server absorbed every diff up to the capture's snapshot and
+            // no check moved the snapshot since.
+            Some((_, serial, Ok(_)))
+                if self.absorbed != Some(serial) || self.freshness.serial() != serial =>
+            {
+                self.files.event(
+                    "dartq analyze: library cache not saved (the analyzer does not hold the captured tree)",
+                );
+            }
+            Some((_, _, Ok(captured))) if Some(captured.pinned) != self.server_pinned => {
                 self.pinned_moved = true;
                 self.files.event(
                     "dartq analyze: library cache not saved (a pinned input moved under the server)",
                 );
             }
-            Some((digest, Ok(captured))) => match self.reload(&snapshot, &captured) {
+            Some((digest, _, Ok(captured))) => match self.reload(&snapshot, &captured) {
                 Ok(workspace) => {
                     if self.write_entries(&workspace, files) {
                         self.live_saved = Some(digest);
@@ -1644,7 +1679,7 @@ impl Host {
                     .files
                     .event(&format!("dartq analyze: library cache not saved ({why})")),
             },
-            Some((_, Err(why))) => self.files.event(&format!(
+            Some((_, _, Err(why))) => self.files.event(&format!(
                 "dartq analyze: library cache not saved ({})",
                 why.0
             )),
@@ -1879,6 +1914,7 @@ impl Host {
             .freshness
             .primed()
             .then(|| self.freshness.plan().links.clone());
+        let before = self.freshness.serial();
         let freshness = &mut self.freshness;
         let listings = &mut self.pinned_listings;
         let (diff, pinned) = rayon::join(
@@ -1891,6 +1927,20 @@ impl Host {
             },
             || dirs.map(|(dirs, reads)| Pinned::take_reusing(&dirs, listings).reading(&reads)),
         );
+        // A server holding a tree other than the baseline takes that
+        // tree's diff. Any other live server must hold the serial this
+        // check diffed from: one that does not missed a diff, and only a
+        // restart makes its answers the tree's again.
+        let behind = self.behind.take().filter(|_| self.freshness.primed());
+        let missed = self.server.is_some() && behind.is_none() && self.absorbed != Some(before);
+        let diff = match behind {
+            Some(behind) => behind.diff(self.freshness.snapshot(), &roots),
+            None => diff,
+        };
+        if missed {
+            self.files
+                .event("dartq analyze: BUG: the analyzer missed a freshness diff; it restarts");
+        }
         let pinned = pinned.or_else(|| {
             (live && self.freshness.primed())
                 .then(|| pinned_of(&self.spec, self.freshness.snapshot()))
@@ -1934,6 +1984,7 @@ impl Host {
             _ => (Vec::new(), Vec::new()),
         };
         let rebuild = diff.inputs
+            || missed
             || (self.server.is_some() && linked)
             || (self.server.is_some() && std::mem::take(&mut self.pinned_moved))
             || (self.server.is_some() && plugin_tree != self.plugin_tree)
@@ -2068,6 +2119,9 @@ impl Host {
         match outcome {
             Ok(()) => {
                 let _ = std::fs::remove_file(&self.files.failed);
+                // Every path here delivered this ask's diff or started a
+                // server over the tree as it stands.
+                self.absorbed = Some(self.freshness.serial());
                 let server = self.server.as_ref().expect("a live server");
                 self.plugin_tree = plugin_tree.filter(|_| server.runs_plugins());
                 // The measured peak sizes this resident's own lease at
@@ -2206,6 +2260,16 @@ impl Host {
             self.ask_legs.first_pass_ms = first_pass_ms;
         }
         started?;
+        // Before the baseline installs, the server read the restored
+        // tree: the next ask delivers that tree's diff.
+        if !self.freshness.primed()
+            && let Some(tree) = &self.tree
+        {
+            self.behind = Some(Behind {
+                snapshot: tree.snapshot.clone(),
+                roots,
+            });
+        }
         if overlay.is_some() {
             return self.settle_sidecar(launch, client, true);
         }
@@ -2520,6 +2584,27 @@ const STANDBY_LEASE: u64 = 64 << 20;
 /// How long a standby's lease wait may run: the standby is an
 /// optimization, never a wait — a memory-tight host simply gets none.
 const STANDBY_LEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// The tree the live server holds when the freshness baseline is not
+/// it — a start from the restored tree before the baseline installed, a
+/// pool join whose rebase replaced the baseline — beside the roots that
+/// tree covers.
+struct Behind {
+    snapshot: crate::snapshot::Snapshot,
+    roots: Vec<PathBuf>,
+}
+
+impl Behind {
+    /// The changes from the held tree to `now` the server missed: a path
+    /// under `roots` on one side only is none, the roots assignment read
+    /// or dropped it.
+    fn diff(&self, now: &crate::snapshot::Snapshot, roots: &[PathBuf]) -> Diff {
+        let under =
+            |roots: &[PathBuf], path: &Path| roots.iter().any(|root| path.starts_with(root));
+        self.snapshot
+            .diff_where(now, |path| under(&self.roots, path) == under(roots, path))
+    }
+}
 
 /// The warm posture's decision for one server start, pure — the policy
 /// half of [`Host::start`]'s adoption arm, mirroring [`admit`]'s
@@ -3248,6 +3333,8 @@ fn load_workspace(
 /// its early answer's gate.
 struct Capturing {
     digest: [u8; 32],
+    /// The freshness serial of the snapshot the capture loads.
+    serial: u64,
     early: std::sync::Arc<Early>,
     handle: Option<std::thread::JoinHandle<Captured>>,
 }
@@ -3261,11 +3348,11 @@ type Captured = (
 
 impl Capturing {
     /// Closes the gate and waits for the thread.
-    fn join(mut self) -> ([u8; 32], Captured) {
+    fn join(mut self) -> ([u8; 32], u64, Captured) {
         self.early.close();
         let handle = self.handle.take().expect("joined once");
         let captured = handle.join().expect("the capture thread does not panic");
-        (self.digest, captured)
+        (self.digest, self.serial, captured)
     }
 }
 
@@ -4139,6 +4226,57 @@ mod tests {
         assert!(
             !cold_freshness_skip(false, true),
             "no server but a baseline: a rebuild decision observes it"
+        );
+    }
+
+    /// A pool join's held tree hands the server exactly the changes it
+    /// missed: an edit under a root it keeps — a nested root's included —
+    /// and none of the files a joined root brings or an evicted one
+    /// takes, which the roots assignment reads or drops.
+    #[test]
+    fn a_join_delivers_the_edits_under_the_roots_it_keeps() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        let (app, peer) = (base.join("app"), base.join("peer"));
+        for root in [&app, &peer] {
+            std::fs::create_dir_all(root.join("lib")).expect("dirs");
+            std::fs::write(root.join("pubspec.yaml"), "name: w\n").expect("pubspec");
+            std::fs::write(root.join("lib/a.dart"), "var a = 1;").expect("a");
+        }
+        let sdk = Path::new("/sdk");
+        let take = |roots: &[PathBuf]| crate::snapshot::Snapshot::take(roots, None, sdk);
+        let held = Behind {
+            snapshot: take(std::slice::from_ref(&app)),
+            roots: vec![app.clone()],
+        };
+        std::fs::write(app.join("lib/a.dart"), "var a = 'edited';").expect("edit");
+        std::fs::write(peer.join("lib/b.dart"), "var b = 1;").expect("peer file");
+
+        let nested = vec![app.clone(), app.join("lib")];
+        let diff = held.diff(&take(&nested), &nested);
+        assert_eq!(
+            diff.changed,
+            vec![app.join("lib/a.dart")],
+            "the nested join"
+        );
+        assert!(!diff.rebuild, "nothing appeared under the kept root");
+
+        let pooled = vec![app.clone(), peer.clone()];
+        let diff = held.diff(&take(&pooled), &pooled);
+        assert_eq!(diff.changed, vec![app.join("lib/a.dart")], "a peer join");
+        assert!(!diff.rebuild, "the peer's files are the roots assignment's");
+
+        let held = Behind {
+            snapshot: take(&pooled),
+            roots: pooled,
+        };
+        std::fs::write(app.join("lib/a.dart"), "var a = 'again';").expect("edit");
+        let alone = vec![app.clone()];
+        let diff = held.diff(&take(&alone), &alone);
+        assert_eq!(diff.changed, vec![app.join("lib/a.dart")], "an eviction");
+        assert!(
+            !diff.rebuild,
+            "the evicted root's files vanish from no root"
         );
     }
 

@@ -184,6 +184,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A resident daemon no longer loses an edit when a run adds a root to its
+  pool (since 0.1.38): after an edit, a run over a nested root of the
+  served package (`dartq analyze lib`, `dartq analyze lib/b.dart`) or
+  from a sibling worktree took the root into the pool without handing the
+  edit to the analysis server, which then reported the file's previous
+  rows on every run until the file changed again — and could file those
+  rows in the library cache under the edited file's contents, so a later
+  switch back answered them early. The edits under the roots the server
+  keeps now reach it with the join, a library cache entry is written only
+  from a server that took in every change up to the tree it is keyed by,
+  and a server found to have missed a change restarts instead of
+  answering.
 - The in-process engine (`--engine`), `dartq daemon` and `dartq fix`
   run the analysis options' plugins under the run's own SDK — the one
   `--sdk-path`, `$DART_SDK`, `dartq.yaml`, `.fvmrc` or `PATH` resolved —

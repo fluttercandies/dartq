@@ -1005,6 +1005,12 @@ impl Snapshot {
     /// The change set from `self` (older) to `newer`.
     #[must_use]
     pub fn diff(&self, newer: &Self) -> Diff {
+        self.diff_where(newer, |_| true)
+    }
+
+    /// [`Snapshot::diff`] over the paths `keep` admits.
+    #[must_use]
+    pub fn diff_where(&self, newer: &Self, keep: impl Fn(&Path) -> bool) -> Diff {
         let mut diff = Diff::default();
         let (mut old, mut new) = (self.0.iter().peekable(), newer.0.iter().peekable());
         loop {
@@ -1017,15 +1023,21 @@ impl Snapshot {
             match order {
                 Ordering::Equal => {
                     let (a, b) = (old.next().expect("peeked"), new.next().expect("peeked"));
-                    diff.changed(&b.path, &a.stat, &b.stat);
+                    if keep(&b.path) {
+                        diff.changed(&b.path, &a.stat, &b.stat);
+                    }
                 }
                 Ordering::Less => {
                     let gone = old.next().expect("peeked");
-                    diff.appeared_or_vanished(&gone.path);
+                    if keep(&gone.path) {
+                        diff.appeared_or_vanished(&gone.path);
+                    }
                 }
                 Ordering::Greater => {
                     let added = new.next().expect("peeked");
-                    diff.appeared_or_vanished(&added.path);
+                    if keep(&added.path) {
+                        diff.appeared_or_vanished(&added.path);
+                    }
                 }
             }
         }

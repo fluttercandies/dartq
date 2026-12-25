@@ -804,6 +804,11 @@ pub(crate) struct Freshness {
     verifying: Option<(Snapshot, std::thread::JoinHandle<(Snapshot, Duration)>)>,
     /// Verification mismatch count, logged once per occurrence.
     mismatches: u64,
+    /// How many diffs the oracle handed out: one per
+    /// [`Freshness::check_deferred`], one more per diverged verification.
+    /// The daemon holds its server to the serial it absorbed
+    /// ([`Freshness::serial`]).
+    serial: u64,
     /// How many requests took the full-walk path — the tests' evidence
     /// a fallback fired (and the measurements' walk counter).
     walks: usize,
@@ -987,6 +992,7 @@ impl Freshness {
             last_verify: now(),
             verifying: None,
             mismatches: 0,
+            serial: 0,
             walks: 0,
             last_check: CheckDiag::default(),
             first_walk: false,
@@ -1293,6 +1299,7 @@ impl Freshness {
             }
         }
         self.last_request = (self.shared.now)();
+        self.serial += 1;
         diff
     }
 
@@ -1308,7 +1315,19 @@ impl Freshness {
         if !self.armed() {
             return None;
         }
-        self.verify_at_sync(&previous, fresh)
+        let diverged = self.verify_at_sync(&previous, fresh);
+        if diverged.is_some() {
+            self.serial += 1;
+        }
+        diverged
+    }
+
+    /// The snapshot's serial: it moves with every diff the oracle hands
+    /// out, so a caller that delivered each one knows its consumer holds
+    /// the snapshot of the serial it last delivered — and one that finds
+    /// a serial it never delivered knows a diff went missing.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// The dirs the watcher streams right now — the coverage the take
