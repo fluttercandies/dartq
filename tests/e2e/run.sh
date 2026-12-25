@@ -112,7 +112,11 @@ done
 leg_begin zero-orphans "no dartq/dart/flutter process outlives the suite"
 "$DARTQ" session stop --all >/dev/null 2>&1 || true
 sleep 0.3
-orphans="$(ps -axo pid=,command= | grep -E '[d]artq' | awk -v work="$E2E_WORK" '
+# The table is read before the filter runs: a pipeline's processes start
+# together, so a `ps` piped into the filter may list the filter itself,
+# whose program text holds the scratch root and the word dartq.
+procs="$(ps -axo pid=,command=)"
+orphans="$(printf '%s\n' "$procs" | grep -E '[d]artq' | awk -v work="$E2E_WORK" '
   $0 ~ work { print; next }
   {
     # A child spawned with cwd inside the scratch root (e.g. a dartq
