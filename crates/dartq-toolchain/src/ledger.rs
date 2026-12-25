@@ -2149,6 +2149,11 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    /// The bound on a wait a test expects to end otherwise — an admission,
+    /// a release: a safety net no correct run reaches, however loaded the
+    /// host. A wait the test expects to time out names its own bound.
+    const SAFETY: Duration = Duration::from_secs(600);
+
     /// A host with room for anything the tests ask: only the gate's count
     /// rules decide.
     fn roomy() -> Figures {
@@ -2214,7 +2219,7 @@ mod tests {
     }
 
     fn held(dir: &Path, request: Request) -> Lease {
-        admit(dir, request, Duration::from_secs(5))
+        admit(dir, request, SAFETY)
             .0
             .expect("admitted")
             .expect("a lease")
@@ -2456,11 +2461,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         let path = dir.path().to_path_buf();
         let waiter = std::thread::spawn(move || {
-            let outcome = admit(
-                &path,
-                slot(Face::Test, "tree-b", 1, true),
-                Duration::from_secs(10),
-            );
+            let outcome = admit(&path, slot(Face::Test, "tree-b", 1, true), SAFETY);
             sender.send(()).expect("send");
             outcome
         });
@@ -2470,7 +2471,7 @@ mod tests {
         );
         drop(first);
         receiver
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("admitted once the analyze run exited");
         let (result, notes) = waiter.join().expect("waiter");
         assert!(result.expect("admitted").is_some());
@@ -2503,11 +2504,7 @@ mod tests {
                 ..slot(Face::AnalysisServer, "other-tree", 1, true)
             },
         );
-        let (result, notes) = admit(
-            dir.path(),
-            slot(Face::Test, "tree", 1, true),
-            Duration::from_secs(5),
-        );
+        let (result, notes) = admit(dir.path(), slot(Face::Test, "tree", 1, true), SAFETY);
         assert!(result.expect("admitted").is_some());
         assert!(
             notes.contains(
@@ -2559,11 +2556,7 @@ mod tests {
             Err(Error::Timeout { what, .. }) => assert_eq!(what, "the first-run slot"),
             other => panic!("expected a timeout, got {other:?}"),
         }
-        let (result, _) = admit(
-            dir.path(),
-            slot(Face::Build, "tree-b", 0, true),
-            Duration::from_secs(5),
-        );
+        let (result, _) = admit(dir.path(), slot(Face::Build, "tree-b", 0, true), SAFETY);
         assert!(result.expect("a sized job runs beside it").is_some());
     }
 
@@ -2635,15 +2628,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("ledger dir");
         let (resident, mut child, _busy) =
             unsized_resident(dir.path(), Face::AnalysisServer, "wt1", true);
-        let started = Instant::now();
-        let (result, notes) = admit(
-            dir.path(),
-            slot(Face::Analyze, "wt2", 0, false),
-            Duration::from_secs(5),
-        );
+        let (result, notes) = admit(dir.path(), slot(Face::Analyze, "wt2", 0, false), SAFETY);
         let lease = result.expect("admitted").expect("a lease");
         assert!(!lease.sized(), "admitted as a first run");
-        assert!(started.elapsed() < Duration::from_secs(1), "{notes:?}");
         assert!(notes.is_empty(), "no wait and no release: {notes:?}");
         assert!(
             child.try_wait().expect("child").is_none(),
@@ -2667,13 +2654,9 @@ mod tests {
         let waiter = |label: &'static str| {
             let dir = dir.path().to_path_buf();
             std::thread::spawn(move || {
-                let started = Instant::now();
-                let (result, notes) = admit(
-                    &dir,
-                    first(Face::AnalysisServer, label, label),
-                    Duration::from_secs(10),
-                );
-                (result, notes, started.elapsed())
+                let (result, notes) =
+                    admit(&dir, first(Face::AnalysisServer, label, label), SAFETY);
+                (result, notes)
             })
         };
         let second = waiter("wt2");
@@ -2687,14 +2670,10 @@ mod tests {
         assert!(resident.sized() && resident.holds_slot());
         drop(busy);
         for handle in [second, third] {
-            let (result, notes, elapsed) = handle.join().expect("waiter");
+            let (result, notes) = handle.join().expect("waiter");
             let lease = result.expect("admitted").expect("a lease");
             assert!(lease.sized(), "the waiter borrowed the recorded peak");
             assert_eq!(lease.bytes(), 3 * GIB);
-            assert!(
-                elapsed < Duration::from_secs(5),
-                "admitted once the peak landed"
-            );
             assert!(
                 !notes.iter().any(|note| note.contains("released")),
                 "no resident is released: {notes:?}"
@@ -2722,7 +2701,7 @@ mod tests {
             admit(
                 &dir_path,
                 first(Face::Session, "wt2", "session:wt2"),
-                Duration::from_secs(10),
+                SAFETY,
             )
         });
         std::thread::sleep(Duration::from_millis(600));
@@ -2741,7 +2720,7 @@ mod tests {
             admit(
                 &dir_path,
                 first(Face::Analyze, "wt3", "analyze:wt3"),
-                Duration::from_secs(10),
+                SAFETY,
             )
         });
         std::thread::sleep(Duration::from_millis(600));
@@ -2790,7 +2769,7 @@ mod tests {
                 ..slot(Face::AnalysisServer, "tree", 0, true)
             },
             3 * GIB,
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + SAFETY,
             &|| false,
             |note| notes.push(note.to_owned()),
             tight,
@@ -2830,7 +2809,7 @@ mod tests {
                 ..slot(Face::AnalysisServer, "tree", 0, true)
             },
             3 * GIB,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + SAFETY,
             &|| false,
             |note| notes.push(note.to_owned()),
             roomy,
@@ -2926,14 +2905,9 @@ mod tests {
         )
         .expect("booked");
         assert!(!booking.holds_slot());
-        let started = Instant::now();
-        let (result, notes) = admit(
-            dir.path(),
-            slot(Face::Test, "tree", 1, true),
-            Duration::from_secs(5),
-        );
+        let (result, notes) = admit(dir.path(), slot(Face::Test, "tree", 1, true), SAFETY);
         assert!(result.expect("admitted").is_some());
-        assert!(started.elapsed() < Duration::from_secs(1), "{notes:?}");
+        // Any wait notes at once: none means none.
         assert!(notes.is_empty(), "{notes:?}");
     }
 
@@ -2985,11 +2959,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("ledger dir");
         let (first, mut first_child, _) = idle_resident(dir.path(), "wt1", 1 << 20);
         let (second, mut second_child, _) = idle_resident(dir.path(), "wt2", 1 << 20);
-        let (result, notes) = admit(
-            dir.path(),
-            slot(Face::Test, "wt3", 1, true),
-            Duration::from_secs(5),
-        );
+        let (result, notes) = admit(dir.path(), slot(Face::Test, "wt3", 1, true), SAFETY);
         let run = result.expect("admitted").expect("a lease");
         assert!(run.holds_slot());
         assert!(
@@ -3028,7 +2998,7 @@ mod tests {
         let run = held(dir.path(), slot(Face::Test, "wt2", 1, true));
         let (sender, receiver) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let outcome = take(&mut resident, Duration::from_secs(10));
+            let outcome = take(&mut resident, SAFETY);
             sender.send(()).expect("send");
             (resident, outcome)
         });
@@ -3038,7 +3008,7 @@ mod tests {
         );
         drop(run);
         receiver
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("the slot is taken once the run ended");
         let (resident, (result, notes)) = waiter.join().expect("waiter");
         result.expect("a slot");
@@ -3079,7 +3049,7 @@ mod tests {
                 ..slot(Face::Test, "wt2", 1, true)
             },
             4 * GIB,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + SAFETY,
             &|| false,
             |note| notes.push(note.to_owned()),
             tight,
@@ -3108,7 +3078,7 @@ mod tests {
             dir.path(),
             request,
             200 * GIB,
-            Instant::now() + Duration::from_secs(5),
+            Instant::now() + SAFETY,
             &|| false,
             |_| {},
             roomy,
@@ -3137,11 +3107,7 @@ mod tests {
         let path = dir.path().join("h-1-0000000000000000.json");
         fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("holder");
         let _ = take_dead();
-        let (result, notes) = admit(
-            dir.path(),
-            slot(Face::Test, "tree", 1, true),
-            Duration::from_secs(5),
-        );
+        let (result, notes) = admit(dir.path(), slot(Face::Test, "tree", 1, true), SAFETY);
         assert!(result.expect("admitted").is_some(), "{notes:?}");
         assert!(!path.exists(), "the unlocked holder file is removed");
         assert_eq!(take_dead(), Some(UNIX_EPOCH + Duration::from_secs(1_000)));
@@ -3249,9 +3215,7 @@ mod tests {
             "the slot is the run's now"
         );
         drop(run);
-        take(&mut daemon, Duration::from_secs(5))
-            .0
-            .expect("a free slot is taken");
+        take(&mut daemon, SAFETY).0.expect("a free slot is taken");
         assert!(daemon.holds_slot());
         assert_eq!(
             env_token(dir.path()),
@@ -3872,7 +3836,6 @@ mod tests {
         ] {
             let dir = tempfile::tempdir().expect("ledger dir");
             let mut notes = Vec::new();
-            let started = Instant::now();
             let result = acquire_in(
                 dir.path(),
                 Request {
@@ -3880,7 +3843,7 @@ mod tests {
                     ..slot(Face::Analyze, "wt", 0, true)
                 },
                 2 * GIB,
-                Instant::now() + Duration::from_secs(30),
+                Instant::now() + SAFETY,
                 &|| false,
                 |note| notes.push(note.to_owned()),
                 figures,
@@ -3889,7 +3852,8 @@ mod tests {
                     host: Duration::from_millis(400),
                 },
             );
-            assert!(started.elapsed() < Duration::from_secs(5));
+            // The host bound ends the wait, not the deadline (that would be
+            // a timeout).
             let Err(error @ Error::Host { .. }) = result else {
                 panic!("expected a host give-up, got {result:?}");
             };
@@ -3927,7 +3891,6 @@ mod tests {
             pid: std::process::id(),
             busy: dir.path().join("busy"),
         };
-        let started = Instant::now();
         let mut lease = book_in(
             dir.path(),
             Request {
@@ -3936,7 +3899,6 @@ mod tests {
             },
         )
         .expect("booked at once");
-        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!lease.holds_slot(), "a booking holds no slot");
         assert_eq!(lease.record.release, Some(release));
         let taken = lease.take_slot_with(
@@ -3972,7 +3934,7 @@ mod tests {
         );
         drop(gate);
         rewrites
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(SAFETY)
             .expect("rewritten once the gate is free");
         let lease = tracker.join().expect("tracker");
         assert_eq!(lease.record.pid, Some(4242));

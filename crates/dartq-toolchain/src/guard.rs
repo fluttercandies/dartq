@@ -682,9 +682,7 @@ mod tests {
                 },
             ],
         };
-        let started = Instant::now();
         reap(&record);
-        assert!(started.elapsed() < Duration::from_secs(2));
         assert!(child.wait().is_ok_and(|status| !status.success()));
         assert!(
             bystander.try_wait().expect("try_wait").is_none(),

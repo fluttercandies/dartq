@@ -498,20 +498,24 @@ mod tests {
     /// could move between two snapshots.
     #[test]
     fn the_table_reads_the_tree_and_rss_ps_reads() {
+        // The shell names its sleep once it forked it: the tree is whole
+        // from then on.
         let mut child = Command::new("sh")
-            .args(["-c", "sleep 30 & wait"])
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("sh");
         let root = child.id();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let members = loop {
-            let members = tree(&table(), root);
-            if members.len() >= 2 || std::time::Instant::now() > deadline {
-                break members;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        let mut forked = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().expect("stdout")),
+            &mut forked,
+        )
+        .expect("the sleep's pid");
+        let sleep: u32 = forked.trim().parse().expect("a pid");
+        let members = tree(&table(), root);
         assert_eq!(members.len(), 2, "the shell and its sleep");
+        assert!(members.contains(&sleep), "{members:?}");
         assert_eq!(members, tree(&ps_table(), root), "the tree ps reads");
         let (native, ps) = (rss_of(&table(), &members), rss_of(&ps_table(), &members));
         assert!(
@@ -543,14 +547,20 @@ mod tests {
         let mut child = Command::new("true").spawn().expect("true");
         let pid = child.id();
         let start = started(pid).expect("start");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while is(pid, start) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the child never exited"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        // Waits for the exit without reaping it: the zombie stays.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid out-pointer; WNOWAIT leaves the child
+        // waitable, so `child.wait()` below still reaps it.
+        let waited = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        assert_eq!(waited, 0, "{}", std::io::Error::last_os_error());
+        assert!(!is(pid, start), "an exited child is not its process");
         let ps = Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
             .output()

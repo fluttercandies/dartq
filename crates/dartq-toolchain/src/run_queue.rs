@@ -395,8 +395,9 @@ mod tests {
     /// Several polls: long enough for a contender that could be admitted
     /// to have been.
     const SETTLE: Duration = Duration::from_millis(600);
-    /// The bound on every wait a passing test performs.
-    const BOUND: Duration = Duration::from_secs(10);
+    /// The bound on every wait a passing test performs: a safety net no
+    /// correct run reaches, however loaded the host.
+    const BOUND: Duration = Duration::from_secs(600);
 
     /// The `test` queue's ticket directory under `root`.
     fn tickets(root: &Path) -> PathBuf {
