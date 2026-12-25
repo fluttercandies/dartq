@@ -29,41 +29,76 @@ pub(crate) fn table() -> Vec<Row> {
     ps_table()
 }
 
-/// The kernel's process list with each process's parent. A process that
-/// has exited by its turn is not listed, nor is a zombie, which has no
-/// parent to read: it has exited, its children went to `launchd` and
-/// its RSS is `ps`'s `0`.
+/// The kernel's process list with each process's parent; `None` when it
+/// cannot be read whole, and the caller reads `ps` instead. A process
+/// that has exited by its turn is not listed, nor is a zombie, whose
+/// info the kernel no longer answers (`ESRCH`, as for an exited one): it
+/// has exited, its children went to `launchd` and its RSS is `ps`'s `0`.
+/// A process whose parent the kernel refuses for another reason makes
+/// the list `None`: a descendant left out would go unmeasured and
+/// unkilled.
 #[cfg(target_os = "macos")]
 fn listed() -> Option<Vec<Row>> {
+    let pids = all_pids()?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
+    let mut rows = Vec::with_capacity(pids.len());
+    for pid in pids {
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+        // SAFETY: the out-buffer is a zeroed proc_bsdshortinfo of `size`
+        // bytes.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if filled == size {
+            // SAFETY: a full-size answer filled the (zeroed) struct.
+            let info = unsafe { info.assume_init() };
+            rows.push((u32::try_from(pid).ok()?, info.pbsi_ppid, None));
+        } else if filled != 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+        {
+            return None;
+        }
+    }
+    Some(rows)
+}
+
+/// Every pid the kernel lists.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Option<Vec<libc::pid_t>> {
     // SAFETY: a null buffer asks only for the count.
     let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let mut pids = vec![0 as libc::pid_t; usize::try_from(count).ok()? + 64];
-    let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
-    // SAFETY: the buffer holds `bytes` bytes of pids.
-    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-    pids.truncate(usize::try_from(listed).ok().filter(|&listed| listed > 0)?);
-    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
-    Some(
-        pids.into_iter()
-            .filter_map(|pid| {
-                let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
-                // SAFETY: the out-buffer is a zeroed proc_bsdshortinfo of
-                // `size` bytes.
-                let filled = unsafe {
-                    libc::proc_pidinfo(
-                        pid,
-                        libc::PROC_PIDT_SHORTBSDINFO,
-                        0,
-                        info.as_mut_ptr().cast(),
-                        size,
-                    )
-                };
-                // SAFETY: a full-size answer filled the (zeroed) struct.
-                let info = (filled == size).then(|| unsafe { info.assume_init() })?;
-                Some((u32::try_from(pid).ok()?, info.pbsi_ppid, None))
-            })
-            .collect(),
-    )
+    grown(usize::try_from(count).ok()?, |pids| {
+        let bytes = libc::c_int::try_from(std::mem::size_of_val(pids)).ok()?;
+        // SAFETY: the buffer holds `bytes` bytes of pids.
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        usize::try_from(listed).ok().filter(|&listed| listed > 0)
+    })
+}
+
+/// What `list` fills into a buffer of `count` pids and some room to
+/// spare, the buffer doubled until the list leaves room: a list that
+/// fills its buffer may have been cut short (processes started since the
+/// count). `None` when `list` fails.
+#[cfg(any(target_os = "macos", test))]
+fn grown(
+    count: usize,
+    mut list: impl FnMut(&mut [libc::pid_t]) -> Option<usize>,
+) -> Option<Vec<libc::pid_t>> {
+    let mut capacity = count.checked_add(64)?;
+    loop {
+        let mut pids = vec![0; capacity];
+        let listed = list(&mut pids)?;
+        if listed < capacity {
+            pids.truncate(listed);
+            return Some(pids);
+        }
+        capacity = capacity.checked_mul(2)?;
+    }
 }
 
 /// `pid`'s RSS in KiB as `ps` reads it; `None` when this process may not
@@ -392,6 +427,56 @@ pub fn alive_and_cmdline(pid: u32, needles: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list that fills its buffer is read again into a larger one until
+    /// it leaves room: none is cut short however many processes started
+    /// since the count.
+    #[test]
+    fn a_full_list_grows_until_it_fits() {
+        let running = 1000;
+        let mut calls = 0;
+        let pids = grown(10, |buffer| {
+            calls += 1;
+            let listed = buffer.len().min(running);
+            for (slot, pid) in buffer.iter_mut().zip(1..) {
+                *slot = pid;
+            }
+            Some(listed)
+        })
+        .expect("listed");
+        assert_eq!(pids.len(), running);
+        assert_eq!(pids.last(), Some(&1000));
+        assert_eq!(calls, 5, "74, 148, 296, 592, 1184");
+        assert_eq!(grown(10, |_| None), None);
+    }
+
+    /// The kernel's list holds every live child, with its parent, while
+    /// hundreds of them run; a reaped one is gone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kernel_list_holds_every_child() {
+        let mut children: Vec<std::process::Child> = (0..200)
+            .map(|_| Command::new("sleep").arg("30").spawn().expect("spawn"))
+            .collect();
+        let rows = listed().expect("the kernel list");
+        let me = std::process::id();
+        for child in &children {
+            assert!(
+                rows.iter().any(|row| row.0 == child.id() && row.1 == me),
+                "child {} listed under this process",
+                child.id()
+            );
+        }
+        let mut reaped = children.pop().expect("a child");
+        reaped.kill().expect("kill");
+        reaped.wait().expect("reap");
+        let rows = listed().expect("the kernel list");
+        assert!(!rows.iter().any(|row| row.0 == reaped.id()));
+        for mut child in children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 
     /// The tree walk collects grandchildren and ignores other branches.
     #[test]

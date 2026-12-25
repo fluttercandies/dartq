@@ -206,7 +206,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   job slot for an edit, which every early answer waits for, takes 1 ms
   instead of 28 ms, and every RSS sample of a running analysis is as
   much cheaper. A process the kernel does not let dartq read (another
-  user's) is still measured through `ps`.
+  user's) is still measured through `ps`, and so is the whole table when
+  the kernel refuses a process's parent; the list is read again into a
+  larger buffer until it fits, however many processes started meanwhile.
 - A resident daemon keeps the library-cache packs it last read or wrote
   (the four most recently used: a pooled daemon's shape moves with its
   roots) and answers from them while the pack file carries the identity
