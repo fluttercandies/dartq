@@ -643,6 +643,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   wait on the gate for a few milliseconds more. The gate unlocks its
   locks, and the probe locks it takes on other holders' files, before it
   closes them.
+- `dartq test` no longer hands the pipe its interrupt handler wakes on to
+  every test runner it spawns after the first, nor to their children: the
+  pipe was opened without close-on-exec.
 
 ## [0.1.38] - 2026-12-22
 

@@ -421,24 +421,27 @@ static SIGNAL_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32:
 fn install_signal_handler() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `fds` is a valid two-element buffer.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        // Close-on-exec, both ends: a runner spawned later inherits
+        // neither.
+        let Ok((mut reader, writer)) = std::io::pipe() else {
             return;
-        }
-        SIGNAL_PIPE.store(fds[1], std::sync::atomic::Ordering::Release);
-        let reader = fds[0];
+        };
+        SIGNAL_PIPE.store(
+            std::os::fd::IntoRawFd::into_raw_fd(writer),
+            std::sync::atomic::Ordering::Release,
+        );
         std::thread::spawn(move || {
-            let mut byte = 0u8;
-            // SAFETY: one-byte read into a local; retried on interruption.
-            while unsafe { libc::read(reader, std::ptr::addr_of_mut!(byte).cast(), 1) } != 1 {}
+            let mut byte = [0u8; 1];
+            if std::io::Read::read_exact(&mut reader, &mut byte).is_err() {
+                return;
+            }
             for &pid in GROUPS.lock().iter() {
                 if let Ok(pid) = libc::pid_t::try_from(pid) {
                     // SAFETY: plain syscall; a gone group fails with ESRCH.
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 }
             }
-            let signal = libc::c_int::from(byte);
+            let signal = libc::c_int::from(byte[0]);
             // SAFETY: restore the default disposition and re-raise.
             unsafe {
                 libc::signal(signal, libc::SIG_DFL);
@@ -657,5 +660,20 @@ mod tests {
         let dirs = dirs();
         let found = scan_in([dirs.shim.clone(), dirs.sdk.clone()], "flutter", None);
         assert_eq!(found, Some(dirs.shim.join("flutter")));
+    }
+
+    /// A runner spawned once the interrupt handler is in place does not
+    /// inherit its pipe.
+    #[test]
+    fn a_child_does_not_inherit_the_signal_pipe() {
+        install_signal_handler();
+        let fd = SIGNAL_PIPE.load(std::sync::atomic::Ordering::Acquire);
+        assert!(fd >= 0, "the handler's pipe");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("test -e /dev/fd/{fd}"))
+            .status()
+            .expect("sh");
+        assert!(!status.success(), "the child holds fd {fd}");
     }
 }
