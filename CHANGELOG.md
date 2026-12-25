@@ -200,6 +200,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edited over 23k libraries: 19 ms instead of 142 ms. The cache format
   moved: entries written by earlier versions are not read.
 
+- On macOS the job gate and the memory budget read the process table
+  from the kernel instead of running `ps`: a resident daemon taking its
+  job slot for an edit, which every early answer waits for, takes 1 ms
+  instead of 28 ms, and every RSS sample of a running analysis is as
+  much cheaper. A process the kernel does not let dartq read (another
+  user's) is still measured through `ps`.
+
 ### Fixed
 
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide

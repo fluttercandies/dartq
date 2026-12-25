@@ -5,16 +5,90 @@
 //! server, and on SDKs whose server spawns helpers, its descendants.
 //! Analyzer plugins of the `analysis_server_plugin` system are isolates
 //! inside the server process, so the server's own RSS already carries
-//! them. Both functions read one `ps` snapshot per call; callers sample
-//! only while an analysis runs, so an idle resident server costs no
-//! sampling at all.
+//! them. Both functions read one process-table snapshot per call (the
+//! kernel's list on macOS, `ps` elsewhere); callers sample only while an
+//! analysis runs, so an idle resident server costs no sampling at all.
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::process::Command;
 
-/// `(pid, ppid, rss KiB)` for every process, from one `ps` snapshot.
-/// Empty when `ps` cannot answer.
-pub(crate) fn table() -> Vec<(u32, u32, u64)> {
+/// One process in a [`table`]: its pid, its parent's, and its RSS in
+/// KiB when the snapshot measured it (`None`: read when asked, in
+/// [`rss_of`]).
+pub(crate) type Row = (u32, u32, Option<u64>);
+
+/// Every process with its parent, from one snapshot: on macOS the
+/// kernel's process list, whose RSS [`rss_of`] reads for the processes it
+/// sums; elsewhere (or when the list cannot be read) one `ps` snapshot
+/// with every RSS. Empty when neither answers.
+pub(crate) fn table() -> Vec<Row> {
+    #[cfg(target_os = "macos")]
+    if let Some(rows) = listed() {
+        return rows;
+    }
+    ps_table()
+}
+
+/// The kernel's process list with each process's parent. A process that
+/// has exited by its turn is not listed, nor is a zombie, which has no
+/// parent to read: it has exited, its children went to `launchd` and
+/// its RSS is `ps`'s `0`.
+#[cfg(target_os = "macos")]
+fn listed() -> Option<Vec<Row>> {
+    // SAFETY: a null buffer asks only for the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0 as libc::pid_t; usize::try_from(count).ok()? + 64];
+    let bytes = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
+    // SAFETY: the buffer holds `bytes` bytes of pids.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(usize::try_from(listed).ok().filter(|&listed| listed > 0)?);
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdshortinfo>()).ok()?;
+    Some(
+        pids.into_iter()
+            .filter_map(|pid| {
+                let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+                // SAFETY: the out-buffer is a zeroed proc_bsdshortinfo of
+                // `size` bytes.
+                let filled = unsafe {
+                    libc::proc_pidinfo(
+                        pid,
+                        libc::PROC_PIDT_SHORTBSDINFO,
+                        0,
+                        info.as_mut_ptr().cast(),
+                        size,
+                    )
+                };
+                // SAFETY: a full-size answer filled the (zeroed) struct.
+                let info = (filled == size).then(|| unsafe { info.assume_init() })?;
+                Some((u32::try_from(pid).ok()?, info.pbsi_ppid, None))
+            })
+            .collect(),
+    )
+}
+
+/// `pid`'s RSS in KiB as `ps` reads it; `None` when this process may not
+/// read it (another user's) or it has exited.
+#[cfg(target_os = "macos")]
+fn rss_kib(pid: u32) -> Option<u64> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    // SAFETY: the out-buffer is a zeroed proc_taskinfo of `size` bytes.
+    let filled = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    // SAFETY: a full-size answer filled the (zeroed) struct.
+    (filled == size).then(|| unsafe { info.assume_init() }.pti_resident_size / 1024)
+}
+
+/// Every process with its parent and RSS, from one `ps` snapshot.
+fn ps_table() -> Vec<Row> {
     let Ok(output) = Command::new("ps")
         .args(["-axo", "pid=,ppid=,rss="])
         .output()
@@ -31,20 +105,20 @@ pub(crate) fn table() -> Vec<(u32, u32, u64)> {
             Some((
                 fields.next()?.parse().ok()?,
                 fields.next()?.parse().ok()?,
-                fields.next()?.parse().ok()?,
+                Some(fields.next()?.parse().ok()?),
             ))
         })
         .collect()
 }
 
 /// `root` followed by every descendant in `rows`, breadth first.
-fn tree(rows: &[(u32, u32, u64)], root: u32) -> Vec<u32> {
+fn tree(rows: &[Row], root: u32) -> Vec<u32> {
     tree_excluding(rows, root, &[])
 }
 
 /// [`tree`], not descending into any pid of `stop` other than `root`: the
 /// subtree of another accounted root is that root's to count.
-pub(crate) fn tree_excluding(rows: &[(u32, u32, u64)], root: u32, stop: &[u32]) -> Vec<u32> {
+pub(crate) fn tree_excluding(rows: &[Row], root: u32, stop: &[u32]) -> Vec<u32> {
     let mut members = vec![root];
     let mut next = 0;
     while let Some(&pid) = members.get(next) {
@@ -58,18 +132,29 @@ pub(crate) fn tree_excluding(rows: &[(u32, u32, u64)], root: u32, stop: &[u32]) 
     members
 }
 
-/// The summed RSS in bytes of `members` in `rows`.
-pub(crate) fn rss_of(rows: &[(u32, u32, u64)], members: &[u32]) -> u64 {
-    members
-        .iter()
-        .filter_map(|pid| rows.iter().find(|row| row.0 == *pid))
-        .map(|&(_, _, rss)| rss.saturating_mul(1024))
-        .sum()
+/// The summed RSS in bytes of `members` in `rows`: each member's as the
+/// snapshot measured it or, unmeasured, as the kernel reads it now — and
+/// when it cannot read one (another user's process), every member's from
+/// one `ps` snapshot.
+pub(crate) fn rss_of(rows: &[Row], members: &[u32]) -> u64 {
+    let mut total = 0u64;
+    for pid in members {
+        let Some(&(_, _, rss)) = rows.iter().find(|row| row.0 == *pid) else {
+            continue;
+        };
+        #[cfg(target_os = "macos")]
+        let rss = rss.or_else(|| rss_kib(*pid));
+        let Some(rss) = rss else {
+            return rss_of(&ps_table(), members);
+        };
+        total = total.saturating_add(rss.saturating_mul(1024));
+    }
+    total
 }
 
-/// The summed RSS in bytes of `root` and every descendant. `0` when `ps`
-/// cannot answer: a budget never trips on a blind host (fail-open, the
-/// run queue's posture).
+/// The summed RSS in bytes of `root` and every descendant. `0` when the
+/// process table cannot be read: a budget never trips on a blind host
+/// (fail-open, the run queue's posture).
 #[must_use]
 pub fn tree_rss_bytes(root: u32) -> u64 {
     let rows = table();
@@ -312,15 +397,46 @@ mod tests {
     #[test]
     fn tree_collects_every_descendant_only() {
         let rows = [
-            (10, 1, 5),
-            (11, 10, 5),
-            (12, 11, 5),
-            (20, 1, 5),
-            (13, 10, 5),
+            (10, 1, Some(5)),
+            (11, 10, Some(5)),
+            (12, 11, Some(5)),
+            (20, 1, Some(5)),
+            (13, 10, Some(5)),
         ];
         let mut members = tree(&rows, 10);
         members.sort_unstable();
         assert_eq!(members, [10, 11, 12, 13]);
+    }
+
+    /// The table's tree and RSS are `ps`'s: a shell and the child it
+    /// waits for are its tree, and the tree's RSS is within what the two
+    /// could move between two snapshots.
+    #[test]
+    fn the_table_reads_the_tree_and_rss_ps_reads() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .expect("sh");
+        let root = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let members = loop {
+            let members = tree(&table(), root);
+            if members.len() >= 2 || std::time::Instant::now() > deadline {
+                break members;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(members.len(), 2, "the shell and its sleep");
+        assert_eq!(members, tree(&ps_table(), root), "the tree ps reads");
+        let (native, ps) = (rss_of(&table(), &members), rss_of(&ps_table(), &members));
+        assert!(
+            native > 0 && native.abs_diff(ps) < 16 << 20,
+            "{native} vs {ps}"
+        );
+        // A process this one may not read (launchd's) is summed from ps.
+        assert_eq!(rss_of(&table(), &[1]) > 0, rss_of(&ps_table(), &[1]) > 0);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
