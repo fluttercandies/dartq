@@ -596,6 +596,10 @@ struct Host {
     /// The tree the server and the plugin host hold in place of the
     /// freshness baseline ([`Behind`]): the next ask delivers its diff.
     behind: Option<Behind>,
+    /// The diff an ask checked but never handed the live server and the
+    /// plugin host (its job slot was refused), with the serial the check
+    /// left: the next ask delivers it with its own.
+    undelivered: Option<(Diff, u64)>,
     /// What the last ask's re-stat of the pinned inputs read of their
     /// directories: the next one reads only those that moved.
     pinned_listings: crate::pinned::Listings,
@@ -735,6 +739,7 @@ impl Host {
             pinned_moved: false,
             absorbed: None,
             behind: None,
+            undelivered: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
             persisting: None,
@@ -765,6 +770,7 @@ impl Host {
         }
         self.lease = None;
         self.absorbed = None;
+        self.undelivered = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
         let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
@@ -800,6 +806,7 @@ impl Host {
         }
         self.lease = None;
         self.absorbed = None;
+        self.undelivered = None;
         let _ = std::fs::remove_file(&self.files.server_pid);
         let _ = std::fs::remove_file(&self.files.served);
         self.stop_sidecar(why);
@@ -1992,11 +1999,17 @@ impl Host {
         // check diffed from: one that does not missed a diff, and only a
         // restart makes its answers the tree's again.
         let behind = self.behind.take().filter(|_| self.freshness.primed());
-        let missed = self.server.is_some() && behind.is_none() && self.absorbed != Some(before);
-        let diff = match behind {
+        let undelivered = self.undelivered.take();
+        let missed = self.server.is_some()
+            && behind.is_none()
+            && held_serial(self.absorbed, undelivered.as_ref()) != Some(before);
+        let mut diff = match behind {
             Some(behind) => behind.diff(self.freshness.snapshot(), &roots),
             None => diff,
         };
+        if let Some((earlier, _)) = undelivered {
+            diff.absorb(earlier);
+        }
         if missed {
             self.files
                 .event("dartq analyze: BUG: the analyzer missed a freshness diff; it restarts");
@@ -2063,8 +2076,13 @@ impl Host {
             // tree answers from the error map without one. A start takes
             // its slot with its lease.
             let stale = self.sidecar.stale();
-            if edit || stale {
-                self.run_slot(client).map_err(Answer::Budget)?;
+            if (edit || stale)
+                && let Err(message) = self.run_slot(client)
+            {
+                // Nothing reached the server: the next ask hands it this
+                // diff beside its own.
+                self.undelivered = Some((diff, self.freshness.serial()));
+                return Err(Answer::Budget(message));
             }
             // The plugin host's own inputs — plugin sources the walk
             // above may not cover — re-stat'ed against its key.
@@ -2683,6 +2701,14 @@ impl Behind {
         self.snapshot
             .diff_where(now, |path| under(&self.roots, path) == under(roots, path))
     }
+}
+
+/// The freshness serial whose tree a live server holds every change of,
+/// counting an undelivered diff (`Host::undelivered`) as handed: it
+/// runs from the `absorbed` serial to the one it records, and the next
+/// ask delivers it.
+fn held_serial(absorbed: Option<u64>, undelivered: Option<&(Diff, u64)>) -> Option<u64> {
+    undelivered.map_or(absorbed, |(_, serial)| Some(*serial))
 }
 
 /// The warm posture's decision for one server start, pure — the policy
@@ -4236,6 +4262,34 @@ mod tests {
             window,
             "the daemon answered since"
         );
+    }
+
+    /// An ask whose job slot was refused leaves its diff undelivered: the
+    /// next ask's check, diffing from the serial that ask left, is no
+    /// missed diff, and delivers the union of both — every file once.
+    #[test]
+    fn an_undelivered_diff_reaches_the_next_ask() {
+        let path = |name: &str| PathBuf::from(format!("/w/lib/{name}.dart"));
+        let earlier = Diff {
+            changed: vec![path("a"), path("b")],
+            moved: vec![path("gone")],
+            ..Diff::default()
+        };
+        // The refused ask checked serial 4 into 5; the server holds 4.
+        let undelivered = (earlier, 5);
+        assert_eq!(held_serial(Some(4), Some(&undelivered)), Some(5));
+        assert_eq!(held_serial(Some(4), None), Some(4), "nothing pending");
+        assert_eq!(held_serial(None, None), None);
+        let mut next = Diff {
+            changed: vec![path("b"), path("c")],
+            inputs: true,
+            rebuild: true,
+            ..Diff::default()
+        };
+        next.absorb(undelivered.0);
+        assert_eq!(next.changed, [path("a"), path("b"), path("c")]);
+        assert_eq!(next.moved, [path("gone")]);
+        assert!(next.inputs && next.rebuild);
     }
 
     /// The pooled admission: joins fill the capacity, evict

@@ -271,6 +271,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serve the targets as `dart analyze` hands them to its server, the
   pooled daemon takes no root whose plugins differ from its own, and the
   IDE route refuses such targets.
+- A resident daemon whose ask could not take its job slot (the wait
+  timed out, or the host stayed short of memory) no longer restarts its
+  analysis server on the next ask, logging a missed diff as a bug: the
+  edits that ask found are handed to the server with the next ask's.
 - The library cache's per-file facts table (`facts/*.bin`: each file's
   directives and API signature, kept by its stat) is read only by the
   dartq that wrote it: the file now starts with the cache format, the

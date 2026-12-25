@@ -201,6 +201,23 @@ impl Diff {
         self.changed.is_empty() && !self.rebuild
     }
 
+    /// Folds in `earlier`, a diff that ran up to where this one starts:
+    /// the union of both, each path once — whoever reads the files reads
+    /// them as they stand now.
+    pub(crate) fn absorb(&mut self, earlier: Diff) {
+        fn union(into: &mut Vec<PathBuf>, from: Vec<PathBuf>) {
+            into.extend(from);
+            into.sort();
+            into.dedup();
+        }
+        union(&mut self.changed, earlier.changed);
+        union(&mut self.moved, earlier.moved);
+        union(&mut self.input_paths, earlier.input_paths);
+        union(&mut self.touched, earlier.touched);
+        self.rebuild |= earlier.rebuild;
+        self.inputs |= earlier.inputs;
+    }
+
     /// Records a file whose stat went from `old` to `new`: a `.dart` file
     /// whose stamp moved is a `changed` row (a `touched` one when only
     /// its ctime did), a non-Dart analyzer input whose stamp moved an
