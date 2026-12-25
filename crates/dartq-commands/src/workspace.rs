@@ -305,6 +305,14 @@ pub enum ResolveSdkError {
          put dart on PATH)"
     )]
     NotFound,
+    /// The `dart` on PATH is a version manager's shim whose manager gave
+    /// no answer in time: the SDK it runs here is unknown, and no other
+    /// SDK stands in for it (`dart analyze` would run the shim's).
+    #[error(
+        "{0}; the SDK the dart on PATH runs here is unknown, so dartq takes no other (pass --sdk \
+         PATH or set DART_SDK to name it)"
+    )]
+    Unanswered(String),
 }
 
 /// Resolves the one SDK root every engine-backed face runs on — the single
@@ -355,31 +363,29 @@ pub fn resolve_sdk_root(dir: &Path, explicit: Option<&Path>) -> Result<PathBuf, 
         return Ok(root);
     }
     let dart = dartq_toolchain::find_dart(None);
-    if let Some(root) = dart.as_deref().and_then(dartq_sdk::dart_sdk_root_of_dart) {
-        return Ok(root);
-    }
-    // A shim whose manager gave no answer in time: say which SDK the run
-    // takes instead, and how to name one.
+    let behind_dart = dart.as_deref().and_then(dartq_sdk::dart_sdk_root_of_dart);
     let unanswered = dart.as_deref().and_then(dartq_toolchain::shim_unanswered);
-    if let Some(default) = dartq_toolchain::fvm_default_root(env::home_dir().as_deref())
-        && let Some(root) = dartq_sdk::dart_sdk_root(&default)
-    {
-        if let Some(why) = unanswered {
-            let version = fs::read_to_string(root.join("version")).unwrap_or_default();
-            eprintln!(
-                "dartq: {why}; using the fvm default SDK at {} (Dart {}) instead; set DART_SDK or pass --sdk to name the SDK",
-                root.display(),
-                version.trim()
-            );
-        }
+    discovered_sdk_root(behind_dart, unanswered, env::home_dir().as_deref())
+}
+
+/// The discovery steps 5 and 6 of [`resolve_sdk_root`]: the SDK behind
+/// the `dart` on PATH, else the fvm default under `home`. A shim whose
+/// manager gave no answer (`unanswered`) ends the chain: the fvm default
+/// may be another SDK than the one the shim runs.
+fn discovered_sdk_root(
+    behind_dart: Option<PathBuf>,
+    unanswered: Option<String>,
+    home: Option<&Path>,
+) -> Result<PathBuf, ResolveSdkError> {
+    if let Some(root) = behind_dart {
         return Ok(root);
     }
     if let Some(why) = unanswered {
-        eprintln!(
-            "dartq: {why}, and the discovery chain found no other SDK; set DART_SDK or pass --sdk to name one"
-        );
+        return Err(ResolveSdkError::Unanswered(why));
     }
-    Err(ResolveSdkError::NotFound)
+    dartq_toolchain::fvm_default_root(home)
+        .and_then(|default| dartq_sdk::dart_sdk_root(&default))
+        .ok_or(ResolveSdkError::NotFound)
 }
 
 /// The `.fvmrc` step of [`resolve_sdk_root`]: each `.fvmrc` walking upward
@@ -3180,6 +3186,45 @@ mod tests {
             "the flag wins without reading the config"
         );
 
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A shim on PATH whose manager gave no answer leaves the SDK unknown:
+    /// the fvm default, which may be another SDK than the one the shim runs
+    /// `dart analyze` on, never stands in. With the shim answered (or no
+    /// shim) the default still closes the chain.
+    #[test]
+    fn an_unanswered_shim_takes_no_other_sdk() {
+        let root = workspace("ws_sdk_unanswered", &[])
+            .canonicalize()
+            .expect("root");
+        let home = root.join("home");
+        let flutter = write_flutter_sdk(&home, ".fvm/default");
+        let default = flutter.join("bin/cache/dart-sdk");
+        let why = "`mise which dart` gave no answer within 20 s".to_owned();
+        match discovered_sdk_root(None, Some(why), Some(&home)) {
+            Err(error @ ResolveSdkError::Unanswered(_)) => {
+                let message = error.to_string();
+                assert!(
+                    message.starts_with("`mise which dart` gave no answer"),
+                    "{message}"
+                );
+                assert!(message.contains("DART_SDK"), "{message}");
+            }
+            other => panic!("expected the unknown SDK, got {other:?}"),
+        }
+        assert_eq!(
+            discovered_sdk_root(Some(root.join("sdk")), None, Some(&home)).expect("behind dart"),
+            root.join("sdk")
+        );
+        assert_eq!(
+            discovered_sdk_root(None, None, Some(&home)).expect("the fvm default"),
+            default
+        );
+        assert!(matches!(
+            discovered_sdk_root(None, None, None),
+            Err(ResolveSdkError::NotFound)
+        ));
         fs::remove_dir_all(&root).ok();
     }
 

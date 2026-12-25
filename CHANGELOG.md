@@ -487,13 +487,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stats|gc` count the kept answers (the `shims` face) and remove those
   whose executable or folder is gone, that went a month unwritten or that
   are of the earlier format. A
-  manager that gives no answer within 3 s, or answers and does not exit
-  by then, is killed and given up on, once per run: the stderr line
-  names the SDK the run takes instead — the engine faces' fvm default,
-  with its path and version, or none — or, for `dart analyze`, that it
-  runs through the shim on an SDK dartq does not know, and how to name
-  one (`DART_SDK` or `--sdk` for the engine faces, `DARTQ_DART` for
-  `dart analyze`). A pre-release SDK's `--stats` line says the IDE
+  manager that gives no answer within 20 s (a run waiting on it says so
+  after 2 s), or answers and does not exit by then, is killed and given
+  up on, once per run. No other SDK stands in for the unknown one: the
+  engine faces stop with the reason and how to name the SDK (`DART_SDK`
+  or `--sdk`) rather than take the fvm default, which may not be the SDK
+  the shim runs `dart analyze` on, and `dart analyze` runs through the
+  shim on the SDK the shim picks, the stderr line saying how to name one
+  (`DARTQ_DART`). A pre-release SDK's `--stats` line says the IDE
   route refuses it (it ran per run without a word).
 - On Dart 3.14 and later the json face prints every context message's
   offsets as 0, as `dart analyze` does there: its dartdev reads the

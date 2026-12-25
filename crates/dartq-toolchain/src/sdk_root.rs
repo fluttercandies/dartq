@@ -21,13 +21,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long the version manager may take to name the executable (mise
-/// and asdf take about 10 ms).
-const ASK_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long another manager's shim may take to run the probe script: a
-/// VM start takes about half a second, a shim may first install the
-/// version it pins.
-const RUN_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the shim's manager may take to answer: mise and asdf name
+/// the executable in about 10 ms and a VM runs the probe script in about
+/// half a second, but a first resolution or a loaded host takes longer,
+/// and another manager's shim may first install the version it pins.
+/// The shim itself would take as long to run `dart analyze`, so a long
+/// wait costs nothing the user's own command would not; an answer
+/// missing past it leaves the SDK unknown, never guessed.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a wait goes before it says what it waits for.
+const NOTE_AFTER: Duration = Duration::from_secs(2);
 
 /// How the executable behind a shim is learned.
 #[derive(Debug, PartialEq, Eq)]
@@ -44,18 +47,19 @@ enum Shim {
 /// qualifies.
 #[must_use]
 pub fn sdk_root_behind(dart: &Path, qualifies: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    behind(dart, qualifies, cache_dir().as_deref())
+    behind(dart, qualifies, cache_dir().as_deref(), TIMEOUT)
 }
 
-fn behind(dart: &Path, qualifies: impl Fn(&Path) -> bool, cache: Option<&Path>) -> Option<PathBuf> {
+fn behind(
+    dart: &Path,
+    qualifies: impl Fn(&Path) -> bool,
+    cache: Option<&Path>,
+    timeout: Duration,
+) -> Option<PathBuf> {
     let real = std::fs::canonicalize(dart).unwrap_or_else(|_| dart.to_path_buf());
     layout_root(&real, &qualifies).or_else(|| {
         let cwd = std::env::current_dir().ok()?;
         let shim = shim(dart, &real)?;
-        let timeout = match shim {
-            Shim::Which(_) => ASK_TIMEOUT,
-            Shim::Run => RUN_TIMEOUT,
-        };
         let resolved = which(&shim, dart, &cwd, cache, timeout)?;
         let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
         (resolved != real)
@@ -198,9 +202,10 @@ fn probe(dart: &Path, cwd: &Path, cache: &Path, timeout: Duration) -> Option<Pat
 }
 
 /// The absolute path `command` prints when it exits 0 within `timeout` —
-/// the read and the exit both count. Past it the program is killed and
-/// the lookup of `dart` in `cwd` is recorded as unanswered (`what` names
-/// the program).
+/// the read and the exit both count. A wait past [`NOTE_AFTER`] says on
+/// stderr what it waits for. Past `timeout` the program is killed and the
+/// lookup of `dart` in `cwd` is recorded as unanswered (`what` names the
+/// program).
 fn answer(
     mut command: Command,
     dart: &Path,
@@ -222,7 +227,15 @@ fn answer(
         let read = std::io::Read::read_to_end(&mut stdout, &mut out);
         let _ = send.send(read.map(|_| out));
     });
-    let answer = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    let mut answer = receive.recv_timeout(NOTE_AFTER.min(timeout));
+    if matches!(answer, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) && timeout > NOTE_AFTER {
+        eprintln!(
+            "dartq: waiting for {what} to name the SDK behind {} (up to {} s)",
+            dart.display(),
+            timeout.as_secs()
+        );
+        answer = receive.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
     // A program that closed its stdout but stays up is waited for until
     // the same deadline.
     let status = loop {
@@ -981,6 +994,10 @@ fn create_private(file: &Path, text: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// The bound on a manager a test expects to answer: a safety net no
+    /// answering script reaches, however loaded the host.
+    const NO_BOUND: Duration = Duration::from_secs(3600);
+
     struct Scratch(PathBuf);
 
     impl Scratch {
@@ -1068,7 +1085,7 @@ mod tests {
         std::fs::create_dir_all(shim.parent().expect("shims")).expect("dir");
         std::os::unix::fs::symlink(&mise, &shim).expect("link");
         assert_eq!(
-            behind(&shim, sdk, None),
+            behind(&shim, sdk, None, NO_BOUND),
             Some(scratch.0.join("installs/dart/3.13.7"))
         );
         let asdf = script(&scratch, "asdf/bin/asdf", &answer);
@@ -1081,7 +1098,7 @@ mod tests {
             ),
         );
         assert_eq!(
-            behind(&shim, sdk, None),
+            behind(&shim, sdk, None, NO_BOUND),
             Some(scratch.0.join("installs/dart/3.13.7"))
         );
         // A manager that names nothing (or fails) is no SDK.
@@ -1094,15 +1111,19 @@ mod tests {
                 failing.display()
             ),
         );
-        assert_eq!(behind(&broken, sdk, None), None);
+        assert_eq!(behind(&broken, sdk, None, NO_BOUND), None);
         // Neither a binary in no layout nor a `shims` script of another
         // kind is ever run.
         let marker = scratch.0.join("ran");
         let touch = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
         let stub = script(&scratch, "tools/dart", &touch);
-        assert_eq!(behind(&stub, sdk, None), None);
+        assert_eq!(behind(&stub, sdk, None, NO_BOUND), None);
         let other = script(&scratch, "other/shims/dart", &touch);
-        assert_eq!(behind(&other, sdk, None), None, "no cache, no probe");
+        assert_eq!(
+            behind(&other, sdk, None, NO_BOUND),
+            None,
+            "no cache, no probe"
+        );
         assert!(!marker.exists(), "nothing but a manager's which is run");
     }
 
@@ -1133,7 +1154,7 @@ mod tests {
         let project = scratch.0.join("project");
         std::fs::create_dir_all(&project).expect("dir");
         let cache = scratch.0.join("cache/dartq/shims");
-        let resolve = || which(&Shim::Run, &shim, &project, Some(&cache), RUN_TIMEOUT);
+        let resolve = || which(&Shim::Run, &shim, &project, Some(&cache), NO_BOUND);
         assert_eq!(shim_of(&shim), Some(Shim::Run));
         assert_eq!(resolve(), Some(real.clone()));
         let ran = std::fs::read_to_string(&log).expect("ran");
@@ -1224,7 +1245,7 @@ mod tests {
                     &dart,
                     &project,
                     Some(&cache),
-                    ASK_TIMEOUT
+                    NO_BOUND
                 ),
                 Some(real.clone())
             );
@@ -1294,7 +1315,7 @@ mod tests {
             &dart,
             &project,
             Some(&cache),
-            ASK_TIMEOUT,
+            NO_BOUND,
         );
         assert_eq!(
             asked(),
@@ -1406,7 +1427,7 @@ mod tests {
             &dart,
             &project,
             Some(&cache),
-            ASK_TIMEOUT,
+            NO_BOUND,
         );
         assert_eq!(answer, Some(real.clone()));
         assert_eq!(
@@ -1442,7 +1463,7 @@ mod tests {
                 &dart,
                 &project,
                 Some(&cache),
-                ASK_TIMEOUT
+                NO_BOUND
             ),
             Some(real.clone())
         );
@@ -1496,16 +1517,19 @@ mod tests {
     }
 
     /// A manager that prints its answer and closes stdout but never exits
-    /// is killed at the same timeout: no answer, and no wait past it.
+    /// is killed at the same timeout: no answer, and no wait for its exit.
     #[test]
     fn a_manager_that_never_exits_times_out() {
         let scratch = Scratch::new("linger");
+        let pid = scratch.0.join("pid");
         let manager = script(
             &scratch,
             "bin/mise",
-            "#!/bin/sh\necho /bin/dart\nexec 1>&-\nexec sleep 30\n",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\necho /bin/dart\nexec 1>&-\nexec sleep 3600\n",
+                pid.display()
+            ),
         );
-        let start = std::time::Instant::now();
         let answer = ask(
             &manager,
             &scratch.0.join("shims/dart"),
@@ -1513,21 +1537,27 @@ mod tests {
             Duration::from_millis(300),
         );
         assert_eq!(answer, None);
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
+        // Killed and reaped before the return; one the bound stopped
+        // before its first line wrote no pid.
+        if let Ok(pid) = std::fs::read_to_string(&pid) {
+            let pid: u32 = pid.trim().parse().expect("a pid");
+            assert!(!crate::proc::alive(pid), "the manager was killed");
+        }
     }
 
-    /// A manager that hangs is killed at the timeout: no answer.
-
+    /// A manager that hangs is killed at the timeout: no answer, and the
+    /// lookup is not asked again in this process.
     #[test]
     fn a_hanging_manager_times_out() {
         let scratch = Scratch::new("hang");
-        let manager = script(&scratch, "bin/asdf", "#!/bin/sh\nexec sleep 30\n");
+        let log = scratch.0.join("asked");
+        let manager = script(
+            &scratch,
+            "bin/asdf",
+            &format!("#!/bin/sh\necho >> '{}'\nexec sleep 3600\n", log.display()),
+        );
         let dart = scratch.0.join("shims/dart");
-        let start = std::time::Instant::now();
+        let asked = || std::fs::read_to_string(&log).map_or(0, |text| text.lines().count());
         let answer = which(
             &Shim::Which(manager.clone()),
             &dart,
@@ -1536,28 +1566,23 @@ mod tests {
             Duration::from_millis(200),
         );
         assert_eq!(answer, None);
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
-        // The caller learns why, to say which SDK it takes instead; a
-        // second lookup in the process does not wait again.
+        // The caller learns why, to say the SDK is unknown; a second
+        // lookup in the process does not ask again.
         let why = unanswered_why(&dart, &scratch.0).expect("recorded");
         assert!(why.contains("gave no answer within 0.2 s"), "{why}");
         assert!(why.contains(&manager.display().to_string()), "{why}");
-        let again = std::time::Instant::now();
+        let first = asked();
         assert_eq!(
             which(
                 &Shim::Which(manager.clone()),
                 &dart,
                 &scratch.0,
                 None,
-                Duration::from_secs(3)
+                NO_BOUND
             ),
             None
         );
-        assert!(again.elapsed() < Duration::from_millis(100));
+        assert_eq!(asked(), first, "not asked again");
         assert_eq!(unanswered_why(&dart, &scratch.0.join("elsewhere")), None);
     }
 }
