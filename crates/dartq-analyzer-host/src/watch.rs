@@ -1433,7 +1433,7 @@ impl Freshness {
         }
         let mut retried = false;
         let sync = loop {
-            match self.sync() {
+            match self.sync(self.wait_bound()) {
                 // A deleted `.dart_tool` strands the stored cookie dir:
                 // re-derive every watch's and retry the barrier once in
                 // the same request — without it every request would
@@ -1630,12 +1630,12 @@ impl Freshness {
 
     /// The sync barrier: register one uniquely named cookie path per
     /// watched stream, create the files, then block until the watcher
-    /// delivered every one (or the wait bound ends). Per-stream
-    /// ordering means every change predating a cookie is in the journal
-    /// once it lands. Files are deleted on the way out, success or
-    /// timeout; a pending set left at timeout is cleared so a straggler
-    /// event can never resolve a later barrier.
-    fn sync(&mut self) -> Sync {
+    /// delivered every one (or `bound` ends). Per-stream ordering means
+    /// every change predating a cookie is in the journal once it lands.
+    /// Files are deleted on the way out, success or timeout; a pending
+    /// set left at timeout is cleared so a straggler event can never
+    /// resolve a later barrier.
+    fn sync(&mut self, bound: Duration) -> Sync {
         #[cfg(test)]
         if self.injected_journal {
             return Sync::Held;
@@ -1646,7 +1646,7 @@ impl Freshness {
         let Some((name, cookies)) = self.create_cookies() else {
             return Sync::Blocked;
         };
-        let deadline = (self.shared.now)() + self.wait_bound();
+        let deadline = (self.shared.now)() + bound;
         let mut journal = self.shared.journal.lock();
         let held = loop {
             if cookies.iter().all(|c| !journal.cookies.contains(c)) {
@@ -1695,7 +1695,7 @@ impl Freshness {
         // timed out) proves nothing about events during the walk —
         // inconclusive. Events it delivered stay for the next request;
         // a timeout here is the audit's miss, not a strike.
-        if self.sync() != Sync::Held {
+        if self.sync(self.wait_bound()) != Sync::Held {
             return None;
         }
         // Only dirty paths that can actually move the snapshot void the
@@ -1737,7 +1737,11 @@ impl Freshness {
     /// out-of-tree configs re-stat'ed as a check would) — the snapshot is
     /// the tree as of the cookies. Carries the event id read before the
     /// cookies were written and their name: the history mark the
-    /// freshness archive keeps (`0` off macOS).
+    /// freshness archive keeps (`0` off macOS). The barrier waits up to
+    /// [`WAIT_MAX`], not the adaptive bound: no answer waits on it (the
+    /// daemon asks after the reply), and a tiny tree's bound sits at
+    /// [`WAIT_MIN`], below `FSEvents` latency on a loaded host, where it
+    /// would refuse the proof of a tree that held still.
     pub(crate) fn quiet(&mut self) -> Result<(u64, String), &'static str> {
         if !self.primed || self.priming.is_some() {
             return Err("no baseline yet");
@@ -1749,7 +1753,7 @@ impl Freshness {
         let since = fsevents::current_event_id();
         #[cfg(not(target_os = "macos"))]
         let since = 0;
-        if self.sync() != Sync::Held {
+        if self.sync(WAIT_MAX) != Sync::Held {
             return Err("the sync barrier did not hold");
         }
         let cookie = cookie_file(self.seq);
@@ -3559,6 +3563,30 @@ mod tests {
             WAIT_MIN,
             "the floor holds under a tiny EWMA"
         );
+        fs::remove_dir_all(&tree.base).ok();
+    }
+
+    /// The quiet barrier outwaits the adaptive bound: under a clock 50 ms
+    /// behind, a tiny tree's bound (the 10 ms floor) has passed before
+    /// any cookie is written, yet a tree that held still proves quiet.
+    #[test]
+    fn the_quiet_barrier_outwaits_the_adaptive_bound() {
+        fn behind() -> Instant {
+            Instant::now()
+                .checked_sub(Duration::from_millis(50))
+                .expect("an uptime past 50 ms")
+        }
+        let _serial = serial();
+        let tree = Tree::build("quiet");
+        let mut freshness = Freshness::with_clock(&tree.roots(), None, &tree.sdk, behind);
+        freshness.settle_priming();
+        freshness.wait_ns = 0.0;
+        assert_eq!(freshness.wait_bound(), WAIT_MIN);
+        assert!(freshness.armed());
+        // Spends the arm's covering walk, which `quiet` refuses.
+        freshness.check(&tree.roots());
+        freshness.wait_ns = 0.0;
+        assert_eq!(freshness.quiet().err(), None);
         fs::remove_dir_all(&tree.base).ok();
     }
 

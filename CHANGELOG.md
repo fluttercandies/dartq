@@ -626,6 +626,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analysis universe while warm-up work is queued: the queued step ran
   against the closed context, logged a panic and dropped the warm-up
   until the next settle. It now continues on the rebuilt context.
+- A resident daemon on a busy host writes its library cache entries and
+  reports an early answer its settle contradicts again. Both wait for the
+  file watcher to prove the tree held still since the analysis, and that
+  wait was the one a run's answer allows: 10 ms on a small tree, less than
+  the watcher takes to deliver on a loaded host, so the entries went
+  unwritten (`library cache not saved (the sync barrier did not hold)`)
+  and a contradicted early answer was logged as inconclusive and kept its
+  entries until the next write. The proof is taken after the reply, and
+  now waits up to 1 s.
 
 ## [0.1.38] - 2026-12-22
 
