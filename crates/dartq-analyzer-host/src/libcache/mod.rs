@@ -212,11 +212,28 @@ pub(crate) fn probe_pack(pack: Option<Arc<Pack>>, workspace: &Workspace, mode: &
     let Some(pack) = pack else {
         return Probe::Miss("no pack".into());
     };
-    let by_rel: rustc_hash::FxHashMap<&str, &workspace::File> = workspace
+    // A library's units are its own files; the non-Dart entry's are the
+    // non-Dart files, and only the rare row pointing into another file
+    // needs every file by path.
+    let inputs: rustc_hash::FxHashMap<&str, &workspace::File> = workspace
         .files
         .iter()
+        .filter(|file| !file.dart)
         .map(|file| (file.rel.as_str(), file))
         .collect();
+    let every = std::sync::OnceLock::new();
+    let by_rel = |rel: &str| -> Option<&workspace::File> {
+        every
+            .get_or_init(|| {
+                workspace
+                    .files
+                    .iter()
+                    .map(|file| (file.rel.as_str(), file))
+                    .collect::<rustc_hash::FxHashMap<&str, &workspace::File>>()
+            })
+            .get(rel)
+            .copied()
+    };
     // The non-Dart entry, then one per library, each looked up in turn up
     // to the first key the pack lacks; the entries found are checked all
     // at once, and the first miss in that order is the one a check one
@@ -244,7 +261,7 @@ pub(crate) fn probe_pack(pack: Option<Arc<Pack>>, workspace: &Workspace, mode: &
     let check = |at: usize, entry: &Entry| -> Result<Vec<CachedFile>, String> {
         for (rel, hash) in &entry.deps {
             let mut hex = [0u8; 32];
-            let moved = by_rel.get(rel.as_str()).is_none_or(|file| {
+            let moved = by_rel(rel).is_none_or(|file| {
                 hex::encode_to_slice(file.hash, &mut hex).is_err() || hex != hash.as_bytes()
             });
             if moved {
@@ -252,7 +269,8 @@ pub(crate) fn probe_pack(pack: Option<Arc<Pack>>, workspace: &Workspace, mode: &
             }
         }
         // `at` 0 is the non-Dart entry; library `at - 1` follows.
-        if let Some(library) = at.checked_sub(1).map(|at| &workspace.libraries()[at]) {
+        let library = at.checked_sub(1).map(|at| &workspace.libraries()[at]);
+        if let Some(library) = library {
             let expected = library
                 .units
                 .iter()
@@ -264,11 +282,14 @@ pub(crate) fn probe_pack(pack: Option<Arc<Pack>>, workspace: &Workspace, mode: &
             }
         }
         let mut files = Vec::with_capacity(entry.units.len());
-        for unit in &entry.units {
+        for (index, unit) in entry.units.iter().enumerate() {
             let Some(rows) = &unit.rows else { continue };
-            let file = by_rel
-                .get(unit.rel.as_str())
-                .ok_or_else(|| format!("an entry names {} the tree lacks", unit.rel))?;
+            let file = match library {
+                Some(library) => &workspace.files[library.units[index] as usize],
+                None => inputs
+                    .get(unit.rel.as_str())
+                    .ok_or_else(|| format!("an entry names {} the tree lacks", unit.rel))?,
+            };
             files.push(CachedFile {
                 path: file.path.display().to_string().into(),
                 rows: rows.clone(),
