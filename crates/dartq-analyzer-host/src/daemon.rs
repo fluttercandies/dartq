@@ -1175,7 +1175,7 @@ impl Host {
         };
         match self.early.take() {
             Some(early) => {
-                let settled = Settled::of(&early.wire, &reply);
+                let settled = Settled::of(&early.wire, &reply, || self.freshness.quiet().err());
                 self.files.event(&format!(
                     "dartq analyze: answered from the library cache ahead of the settle ({} ms; {})",
                     early.ms,
@@ -3526,24 +3526,40 @@ impl Early {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Settled {
     Matched,
+    /// The answers differ over a tree that held still since the check:
+    /// the early answer's entries are wrong.
     Differed,
+    /// The answers differ, but the tree moved since the check (why): the
+    /// server may have read a newer edit than the capture's keys hold —
+    /// no verdict on the entries.
+    Moved(&'static str),
     NoAnswer,
 }
 
 impl Settled {
-    fn of(early: &crate::server::Wire, settled: &Reply) -> Self {
+    /// The verdict; `moved` names why the tree is not provably the one
+    /// the check answered ([`crate::watch::Freshness::quiet`]), asked
+    /// only of answers that differ.
+    fn of(
+        early: &crate::server::Wire,
+        settled: &Reply,
+        moved: impl FnOnce() -> Option<&'static str>,
+    ) -> Self {
         match settled {
             Reply::Wire(wire) if wire.pieces() == early.pieces() => Self::Matched,
-            Reply::Wire(_) => Self::Differed,
+            Reply::Wire(_) => moved().map_or(Self::Differed, Self::Moved),
             Reply::Answer(_) => Self::NoAnswer,
         }
     }
 
-    fn text(self) -> &'static str {
+    fn text(self) -> String {
         match self {
-            Self::Matched => "the settled answer matched",
-            Self::Differed => "the settled answer differed",
-            Self::NoAnswer => "the settle did not answer",
+            Self::Matched => "the settled answer matched".into(),
+            Self::Differed => "the settled answer differed".into(),
+            Self::Moved(why) => {
+                format!("the settled answer differed, inconclusive: the tree moved ({why})")
+            }
+            Self::NoAnswer => "the settle did not answer".into(),
         }
     }
 }
@@ -5597,7 +5613,8 @@ mod tests {
     fn the_settled_answer_is_held_to_the_early_one() {
         let line = |text: &str| crate::server::Wire::Line(Arc::from(text.as_bytes()));
         let early = line("{\"Report\":1}\n");
-        let verdict = |reply: Reply| Settled::of(&early, &reply);
+        let still = || -> Option<&'static str> { None };
+        let verdict = |reply: Reply| Settled::of(&early, &reply, still);
         assert_eq!(
             verdict(Reply::Wire(line("{\"Report\":1}\n"))),
             Settled::Matched
@@ -5607,6 +5624,19 @@ mod tests {
             Settled::Differed
         );
         assert_eq!(verdict(Reply::Answer(Answer::Yield)), Settled::NoAnswer);
+        // An edit racing the settle: the answers differ over a tree that
+        // moved, no verdict — and a match never asks.
+        let moved = || Some("the tree moved after the analysis");
+        assert_eq!(
+            Settled::of(&early, &Reply::Wire(line("{\"Report\":2}\n")), moved),
+            Settled::Moved("the tree moved after the analysis")
+        );
+        assert_eq!(
+            Settled::of(&early, &Reply::Wire(line("{\"Report\":1}\n")), || {
+                unreachable!("a match needs no barrier")
+            }),
+            Settled::Matched
+        );
         assert_eq!(
             answer_diff((b"{1}\n", b"[a, b]\n"), (b"{2}\n", b"[a, c, d]\n")),
             "11 bytes early, 14 settled; the answer first differs at byte 4: \

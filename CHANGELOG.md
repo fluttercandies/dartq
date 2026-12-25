@@ -108,7 +108,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the events log says how the two differ, the library cache entries of
   that tree are dropped (and written afresh from the settle) along with
   the answered-turn record of the same key, so they never answer again,
-  and `--stats` warns with the count over the daemon's life.
+  and `--stats` warns with the count over the daemon's life. Answers that
+  differ while the tree moved since the ask's check (an edit racing the
+  settle, which the server may have read) are no verdict: the events log
+  says so, and nothing is dropped or counted.
 - A live resident daemon's ask re-stats the pinned inputs (the pub-cache
   packages and the SDK's `lib/`) without listing their folders again:
   a folder whose mtime, ctime and inode still hold has the entries it
