@@ -514,15 +514,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every diagnostic; an absent asset's variant folders are told by their
   directory entries, as the validator lists them. Nothing is stat'ed
   more than before.
-- Freshness sees a recorded file written in place through a hard link
-  outside the watched trees when the link was made after the walk:
-  making it moves only the file's ctime and link count and raises no
-  event under the file's folder, so the recorded single link let every
-  later write through it go unseen. Every check (the resident daemon,
-  the IDE route, the daemon-less restore) now re-stats every recorded
-  file and merges those that moved, without the walk a moved linked file
-  used to cost: one stat per recorded file, about 1 ms per 1,600 files
-  and 37 ms per 77,000 on an Apple Silicon Mac (in parallel, warm).
 - A folder created empty (or holding other names) beside a missing
   `flutter.assets` file no longer restarts the resident daemon's
   analysis server or refuses the IDE session: only a folder holding a
