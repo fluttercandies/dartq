@@ -450,15 +450,12 @@ mod tests {
         assert_eq!(grown(10, |_| None), None);
     }
 
-    /// The kernel's list holds every live child, with its parent; a
-    /// reaped one is gone. A few children only: spawning hundreds while
-    /// the ledger tests run beside this one hands their lock files to
-    /// children mid-spawn ([`grown`] covers a list that outgrows its
-    /// buffer).
+    /// The kernel's list holds every live child, with its parent, while
+    /// hundreds of them run; a reaped one is gone.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_kernel_list_holds_every_child() {
-        let mut children: Vec<std::process::Child> = (0..8)
+        let mut children: Vec<std::process::Child> = (0..200)
             .map(|_| Command::new("sleep").arg("30").spawn().expect("spawn"))
             .collect();
         let rows = listed().expect("the kernel list");
