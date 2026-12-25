@@ -2,8 +2,9 @@
 # the server was not handed yet: an edit followed by a run over a nested
 # root (`analyze lib`, `analyze lib/b.dart`) or a sibling worktree joins
 # that root, and every run — over the package, the nested root, one file,
-# either worktree — reports the rows and the exit tier `dart analyze`
-# reports for the tree as it stands. No early answer differs from its
+# either worktree — prints the bytes and exits with the tier of
+# `dart analyze --format=json` over the same aims and the tree as it
+# stands. No early answer differs from its
 # settle, and no library cache entry the daemon writes answers a state
 # with another state's rows.
 #
@@ -20,10 +21,10 @@ join_check() {
   ( cd "$dir" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json "$@" ) \
     >"$EVIDENCE/r20-$id-oracle.out" 2>/dev/null || oracle_rc=$?
   assert_eq "$rc" "$oracle_rc" "$what: the exit tier matches dart analyze"
-  if [ "$(history_rows "$EVIDENCE/r20-$id.out")" = "$(history_rows "$EVIDENCE/r20-$id-oracle.out")" ]; then
-    ok "$what: the rows match dart analyze"
+  if cmp -s "$EVIDENCE/r20-$id.out" "$EVIDENCE/r20-$id-oracle.out"; then
+    ok "$what: the output is dart analyze's, byte for byte"
   else
-    bad "$what: the rows match dart analyze" \
+    bad "$what: the output is dart analyze's, byte for byte" \
       "$(diff <(history_rows "$EVIDENCE/r20-$id.out") <(history_rows "$EVIDENCE/r20-$id-oracle.out") | head -5)"
   fi
   # The entries are written past the reply: the next run's edit lands
