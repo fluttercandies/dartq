@@ -5,8 +5,9 @@
 # package, a folder inside a package (the root package's `lib` too), one
 # file, several targets at once, and the `--scope` tiers — prints the
 # bytes and exits with the tier of `dart analyze --format=json` over the
-# same targets. `dart analyze` runs the plugins only when a context it
-# builds for the targets holds the options file that configures them: a
+# same targets (the row set on 3.12; see below). `dart analyze` runs the
+# plugins only when a context it builds for the targets holds the
+# options file that configures them: a
 # folder inside a package is a context of its own whose root does not,
 # so no plugin reports there unless another target in the run builds
 # one that does. Each target is asked cold, again (a live daemon), after
@@ -41,7 +42,14 @@ targets_check() {
   ( cd "$ws" && "$DARTQ" analyze --format json "$@" ) \
     >"$EVIDENCE/r22-$id.out" 2>"$EVIDENCE/r22-$id.err" || rc=$?
   assert_eq "$rc" "$(cat "$EVIDENCE/r22-oracle-$key.rc")" "$what: the exit tier matches dart analyze"
-  if cmp -s "$EVIDENCE/r22-$id.out" "$EVIDENCE/r22-oracle-$key.out"; then
+  if [ "$exact" = 0 ]; then
+    if [ "$(history_rows "$EVIDENCE/r22-$id.out")" = "$(history_rows "$EVIDENCE/r22-oracle-$key.out")" ]; then
+      ok "$what: the rows are dart analyze's"
+    else
+      bad "$what: the rows are dart analyze's" \
+        "$(diff <(history_rows "$EVIDENCE/r22-$id.out") <(history_rows "$EVIDENCE/r22-oracle-$key.out") | head -5)"
+    fi
+  elif cmp -s "$EVIDENCE/r22-$id.out" "$EVIDENCE/r22-oracle-$key.out"; then
     ok "$what: the output is dart analyze's, byte for byte"
   else
     bad "$what: the output is dart analyze's, byte for byte" \
@@ -65,9 +73,16 @@ legs_22_run() {
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
     return
   fi
-  local asp analyzer
+  # On 3.12 the rows are compared as a set: that line's dartdev adds the
+  # errors of every `analysis.errors` notification it receives for a
+  # file (`server.onErrors.listen` … `errors.add`), and a server that
+  # runs plugins notifies each file again once the plugin isolate
+  # reported on it, so `dart analyze` prints the server's rows of such a
+  # file twice, in an order the plugin's timing decides. 3.13 keeps the
+  # latest list per file (`errorsByFile`), as dartq does on every line.
+  local asp analyzer exact=1
   case "$(head -1 "$DARTQ_DART_SDK/version")" in
-    3.12.*) asp='^0.3.14' analyzer='^12.1.0' ;;
+    3.12.*) asp='^0.3.14' analyzer='^12.1.0' exact=0 ;;
     3.13.*) asp='^0.3.26' analyzer='^14.7.0' ;;
     *)
       skip "Dart $(head -1 "$DARTQ_DART_SDK/version") is not a verified line (3.12, 3.13)"
