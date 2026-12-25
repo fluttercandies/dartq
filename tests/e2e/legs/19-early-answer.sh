@@ -4,6 +4,8 @@
 # file switched through its name outside the tree) answers each switch
 # with the rows `dart analyze` reports, the events log names the early
 # answer, and the settled answer the daemon renders after it matched it.
+# Each switch asks with the server stopped until the client returned, so
+# the early answer never races the settle.
 # Two clients asking at once after a switch both get the oracle's rows.
 # An entry injected into the library cache that answers early is
 # contradicted by the settle: reported as a bug, dropped, never again.
@@ -19,11 +21,41 @@ early_check() {
   local id="$1" what="$2"
   history_clear
   run_dartq_in "r19-$id" "$EARLY_APP" analyze --format json . >/dev/null
-  local rc=$DQ_RC
+  early_judge "$id" "$what"
+}
+
+# early_switch ID DESCRIPTION FILE CONTENT — writes CONTENT to FILE and
+# asks with the analysis server stopped, so the settle cannot return
+# before the library cache lookup (a loaded host otherwise lets a running
+# server settle first, and that ask has no early answer to check). The
+# server continues once the client returned; a client the cache never
+# answers gets the settle once the watchdog continues the server.
+early_switch() {
+  local id="$1" what="$2" file="$3" content="$4"
+  history_clear
+  kill -STOP "$EARLY_SERVER"
+  ( sleep 30; kill -CONT "$EARLY_SERVER" 2>/dev/null ) &
+  local watchdog=$!
+  wf "$file" "$content"
+  run_dartq_in "r19-$id" "$EARLY_APP" analyze --format json . >/dev/null
+  kill -CONT "$EARLY_SERVER"
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
+  early_judge "$id" "$what"
+}
+
+# early_judge ID DESCRIPTION — the run's exit tier and rows against the
+# oracle's, once its entries are written: the oracle runs after the
+# daemon's settle, never beside it.
+early_judge() {
+  local id="$1" what="$2" rc=$DQ_RC
+  early_settled
+  local started
+  started="$(history_events | sed -n 's/.*analyzer pid \([0-9][0-9]*\) started.*/\1/p' | tail -1)"
+  [ -n "$started" ] && EARLY_SERVER=$started
   early_oracle "$id"
   assert_eq "$rc" "$(cat "$EVIDENCE/r19-$id-oracle.rc")" "$what: the exit tier matches dart analyze"
   early_rows "$id" "$what"
-  early_settled
 }
 
 # early_oracle ID — `dart analyze` over the tree as it stands.
@@ -109,12 +141,10 @@ int b() => a() + 1;
   history_events >>"$EVIDENCE/r19-events.log"
   local round
   for round in 1 2 3; do
-    wf "$EARLY_APP/lib/a.dart" "$state_a"
-    early_check "a-$round" "back to the first state ($round)"
+    early_switch "a-$round" "back to the first state ($round)" "$EARLY_APP/lib/a.dart" "$state_a"
     history_events >>"$EVIDENCE/r19-events.log"
     early_answered "back to the first state ($round)"
-    wf "$EARLY_APP/lib/a.dart" "$state_b"
-    early_check "b-$round" "back to the edited state ($round)"
+    early_switch "b-$round" "back to the edited state ($round)" "$EARLY_APP/lib/a.dart" "$state_b"
     history_events >>"$EVIDENCE/r19-events.log"
     early_answered "back to the edited state ($round)"
   done
@@ -147,9 +177,15 @@ int b() => a() + 1;
     injected=1
   done
   assert_eq "$injected" 1 "the edited state's entry is in a pack to inject into"
+  kill -STOP "$EARLY_SERVER"
+  ( sleep 30; kill -CONT "$EARLY_SERVER" 2>/dev/null ) &
+  local watchdog=$!
   wf "$EARLY_APP/lib/a.dart" "$state_b"
   history_clear
   run_dartq_in r19-inj-b "$EARLY_APP" analyze --format json . >/dev/null
+  kill -CONT "$EARLY_SERVER"
+  kill "$watchdog" 2>/dev/null
+  wait "$watchdog" 2>/dev/null
   early_settled
   history_events >"$EVIDENCE/r19-inj-events.log"
   assert_contains "$(cat "$EVIDENCE/r19-inj-b.out")" "is an injected row" \
@@ -163,8 +199,7 @@ int b() => a() + 1;
   fi
   wf "$EARLY_APP/lib/a.dart" "$state_a"
   early_check inj-a2 "the first state after the injection"
-  wf "$EARLY_APP/lib/a.dart" "$state_b"
-  early_check inj-b2 "the edited state after the injection"
+  early_switch inj-b2 "the edited state after the injection" "$EARLY_APP/lib/a.dart" "$state_b"
   early_answered "the edited state after the injection"
   if grep -q "is an injected row" "$EVIDENCE/r19-inj-b2.out"; then
     bad "the injected row never answers again" "$(head -c 300 "$EVIDENCE/r19-inj-b2.out")"
