@@ -339,6 +339,7 @@ const CACHES: &str = "caches";
 const ROOTS_FILE: &str = "roots.json";
 
 /// The files of one daemon directory.
+#[derive(Clone)]
 pub(crate) struct Files {
     pub socket: PathBuf,
     pub spec: PathBuf,

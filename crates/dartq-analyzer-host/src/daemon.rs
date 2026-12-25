@@ -602,6 +602,10 @@ struct Host {
     /// The live server's capture, loading beside its analysis
     /// ([`Host::live_capture`]).
     capturing: Option<Capturing>,
+    /// The live server's entries being written after a reply
+    /// ([`Host::live_persist`]): the digest of the tree they were written
+    /// for, when they were.
+    persisting: Option<std::thread::JoinHandle<Option<[u8; 32]>>>,
     /// The in-flight ask's start, and whether it carried `metrics`.
     asked: (Instant, bool),
     /// What the capture thread already answered the in-flight ask with
@@ -733,6 +737,7 @@ impl Host {
             behind: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
+            persisting: None,
             asked: (Instant::now(), false),
             early: None,
             contradicted: None,
@@ -1610,6 +1615,7 @@ impl Host {
     /// keys hash. The same barrier marks the snapshot for the freshness
     /// archive.
     fn live_persist(&mut self) {
+        self.join_persisting();
         let due = std::mem::take(&mut self.persist_due);
         let captured = self.capturing.take().map(|capturing| {
             let (digest, serial, (loaded, facts)) = capturing.join();
@@ -1669,16 +1675,26 @@ impl Host {
                     "dartq analyze: library cache not saved (a pinned input moved under the server)",
                 );
             }
-            Some((digest, _, Ok(captured))) => match self.reload(&snapshot, &captured) {
-                Ok(workspace) => {
-                    if self.write_entries(&workspace, files) {
-                        self.live_saved = Some(digest);
-                    }
-                }
-                Err(why) => self
-                    .files
-                    .event(&format!("dartq analyze: library cache not saved ({why})")),
-            },
+            Some((digest, _, Ok(captured))) => {
+                let Some(mode) = self.sidecar.served_tag() else {
+                    self.files.event(UNPINNED);
+                    return;
+                };
+                let mark = crate::archive::mark_of(self.freshness.plan(), since, cookie);
+                self.persist_beside(Persist {
+                    spec: self.spec.clone(),
+                    roots,
+                    files: self.files.clone(),
+                    plan: self.freshness.plan().clone(),
+                    snapshot,
+                    captured,
+                    digest,
+                    mode,
+                    rows: files,
+                    mark,
+                });
+                return;
+            }
             Some((_, _, Err(why))) => self.files.event(&format!(
                 "dartq analyze: library cache not saved ({})",
                 why.0
@@ -1697,6 +1713,34 @@ impl Host {
                 plan,
                 &mark,
             );
+        }
+    }
+
+    /// Writes the live server's entries ([`Persist`]) on a thread of
+    /// their own, so the next ask does not queue behind the write: the
+    /// pinned inputs re-stat'ed, a second load derived from the capture's
+    /// and held to it, the entries and the freshness archive written.
+    /// Every file is renamed into place whole, so a daemon that dies
+    /// mid-write leaves the cache as it was.
+    fn persist_beside(&mut self, persist: Persist) {
+        let spawned = std::thread::Builder::new()
+            .name("dartq-analyzer-persist".into())
+            .spawn(move || persist.run());
+        match spawned {
+            Ok(handle) => self.persisting = Some(handle),
+            Err(_) => self
+                .files
+                .event("dartq analyze: library cache not saved (no persist thread)"),
+        }
+    }
+
+    /// Waits for the entries being written after the last reply, and
+    /// keeps the digest of the tree they were written for.
+    fn join_persisting(&mut self) {
+        if let Some(handle) = self.persisting.take()
+            && let Ok(Some(digest)) = handle.join()
+        {
+            self.live_saved = Some(digest);
         }
     }
 
@@ -1760,6 +1804,7 @@ impl Host {
     fn retire(&mut self) {
         self.persist_due |= self.server.is_some();
         self.live_persist();
+        self.join_persisting();
         if self.server.is_none()
             && let Some(tree) = self.tree.as_mut()
             && let Some(mark) = tree.mark.as_ref()
@@ -3324,6 +3369,113 @@ fn load_workspace(
 
 /// What the live persist keys its elision on: the tree's every path and
 /// identity under the mode the rows are served in.
+/// The live server's entries after a served render, written beside the
+/// next ask ([`Host::persist_beside`]): the error map's rows as the
+/// settle left them, the capture's load, and the tree and mark a sync
+/// barrier proved held from the capture's check up to the reply.
+struct Persist {
+    spec: Spec,
+    roots: Vec<PathBuf>,
+    files: Files,
+    plan: crate::snapshot::WalkPlan,
+    snapshot: crate::snapshot::Snapshot,
+    captured: crate::libcache::workspace::Workspace,
+    /// The capture's [`live_digest`].
+    digest: [u8; 32],
+    mode: Vec<u8>,
+    rows: Vec<crate::server::CachedFile>,
+    mark: Option<crate::archive::Mark>,
+}
+
+impl Persist {
+    /// Holds the tree as it stood at the reply to the capture's load and
+    /// keys — the pinned inputs re-stat'ed, the load derived from the
+    /// capture's ([`crate::libcache::workspace::Workspace::derive`];
+    /// one that does not derive moved) — writes the entries, then the
+    /// freshness archive. The digest when the entries were written.
+    fn run(self) -> Option<[u8; 32]> {
+        let held = self.reload();
+        let written = match held {
+            Ok(workspace) => {
+                match crate::libcache::persist(
+                    &crate::libcache::root(),
+                    &workspace,
+                    &self.mode,
+                    self.rows,
+                ) {
+                    Ok(written) => {
+                        self.files.event(&format!(
+                            "dartq analyze: library cache saved ({written} new of {} entries)",
+                            workspace.libraries().len() + 1
+                        ));
+                        Some(self.digest)
+                    }
+                    Err(why) => {
+                        self.files.event(&format!(
+                            "dartq analyze: library cache not saved ({})",
+                            why.0
+                        ));
+                        None
+                    }
+                }
+            }
+            Err(why) => {
+                self.files
+                    .event(&format!("dartq analyze: library cache not saved ({why})"));
+                None
+            }
+        };
+        if let Some(mark) = &self.mark {
+            crate::archive::save(
+                &crate::archive::path(&self.roots, self.spec.packages.as_deref()),
+                &self.roots,
+                self.spec.packages.as_deref(),
+                &self.spec.sdk_home(),
+                &self.snapshot,
+                &self.plan,
+                mark,
+            );
+        }
+        written
+    }
+
+    /// [`Host::reload`] off the daemon's facts: a load derived from the
+    /// capture's, held to its proof and keys.
+    fn reload(&self) -> Result<crate::libcache::workspace::Workspace, String> {
+        let moved = || "the tree moved during the analysis".to_owned();
+        let base = crate::libcache::base(&self.roots).ok_or_else(moved)?;
+        let pinned = pinned_of(&self.spec, &self.snapshot);
+        let sdk_home = self.spec.sdk_home();
+        let inputs = crate::libcache::workspace::Inputs {
+            base: &base,
+            roots: &self.roots,
+            packages: self.spec.packages.as_deref(),
+            sdk_root: &self.spec.sdk_root,
+            sdk_version: &self.spec.sdk_version,
+            sdk_home: &sdk_home,
+            pinned: &pinned,
+        };
+        let reloaded = self
+            .captured
+            .derive_again(&inputs, &self.snapshot)
+            .ok_or_else(moved)?;
+        if reloaded.proof != self.captured.proof {
+            return Err(moved());
+        }
+        let same = reloaded.env() == self.captured.env()
+            && reloaded.inputs_key() == self.captured.inputs_key()
+            && reloaded
+                .libraries()
+                .iter()
+                .map(|library| library.key)
+                .eq(self.captured.libraries().iter().map(|library| library.key));
+        if !same {
+            return Err("the keys moved during the analysis".into());
+        }
+        Ok(reloaded)
+    }
+}
+
 /// The live server's capture ([`Host::live_capture`]): the thread loading
 /// the tree the check answered, with the digest it was started for and
 /// its early answer's gate.

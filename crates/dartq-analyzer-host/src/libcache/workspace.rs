@@ -985,8 +985,7 @@ impl Workspace {
         Self::derive(&Memo::read(root, inputs)?, inputs, snapshot)
     }
 
-    /// The load of `snapshot` derived from this one.
-    #[cfg(test)]
+    /// The load of `snapshot` derived from this one ([`Workspace::derive`]).
     pub(crate) fn derive_again(&self, inputs: &Inputs<'_>, snapshot: &Snapshot) -> Option<Self> {
         Self::derive(&self.memo, inputs, snapshot)
     }

@@ -228,6 +228,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   archive first; the archive is written from the tree as it is held
   instead of from a copy.
 
+- A resident daemon writes a live server's library-cache entries after
+  the reply on a thread of its own: the next run no longer queues behind
+  the pinned inputs' re-stat, the second load and the pack write. The
+  second load derives from the capture's instead of going through the
+  daemon's facts table, and every file is still renamed into place
+  whole, so a daemon that dies mid-write leaves the cache as it was.
+
 ### Fixed
 
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide
