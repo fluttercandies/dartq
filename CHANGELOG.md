@@ -207,6 +207,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   much cheaper. A process the kernel does not let dartq read (another
   user's) is still measured through `ps`.
 
+- A resident daemon keeps the library-cache pack it last read or wrote
+  and answers from it while the pack file carries the identity it had:
+  an early answer no longer parses the 5 MB pack (10 ms over 23k
+  libraries), nor does the write after the settle. That write is skipped
+  when every entry is already in the pack and was referenced within the
+  newer half of the generations a pack keeps, instead of rewriting the
+  whole pack to move the entries' generation.
+
 ### Fixed
 
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide

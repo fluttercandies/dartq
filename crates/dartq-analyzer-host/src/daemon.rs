@@ -3454,7 +3454,7 @@ impl Early {
     fn answer(
         &self,
         workspace: Result<&crate::libcache::workspace::Workspace, &str>,
-        pack: Option<crate::libcache::Pack>,
+        pack: Option<std::sync::Arc<crate::libcache::Pack>>,
         filed: Option<&(PathBuf, crate::libcache::Hash)>,
     ) {
         let ticket = {

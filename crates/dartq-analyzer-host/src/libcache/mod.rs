@@ -32,6 +32,7 @@ pub(crate) mod signature;
 pub(crate) mod workspace;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -75,7 +76,7 @@ const TMP_GRACE: Duration = Duration::from_secs(3600);
 const PLACEHOLDER: &str = "\\u0000dartq-base\\u0000/";
 
 /// One file's stored rows.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Unit {
     rel: String,
     /// `None` when the error map held no entry for the file.
@@ -85,7 +86,7 @@ struct Unit {
 }
 
 /// One stored entry: a library's units, or the non-Dart files.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Entry {
     units: Vec<Unit>,
     /// The files the rows point into beside the units, with the content
@@ -110,14 +111,14 @@ const KEEP_TREES: usize = 4;
 /// to the base — every worktree of a repository shares it), each with
 /// the generation that last referenced it: one file, so a probe pays one
 /// read however many libraries the tree holds.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Pack {
     v: u32,
     generation: u64,
     entries: rustc_hash::FxHashMap<String, Packed>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Packed {
     generation: u64,
     entry: Entry,
@@ -131,20 +132,48 @@ impl Pack {
 
     /// The pack of `workspace`'s shape with its rows spelled under its
     /// base; `None` when there is none this binary can read.
-    fn read(root: &Path, workspace: &Workspace) -> Option<Self> {
+    fn read(root: &Path, workspace: &Workspace) -> Option<Arc<Self>> {
         Self::read_shape(root, &workspace.base, &workspace.shape)
     }
 
     /// The pack of the served shape `shape` ([`workspace::shape`]) with
     /// its rows spelled under `base`: what [`Pack::read`] reads for a
-    /// load of that shape, read before the load.
-    pub(crate) fn read_shape(root: &Path, base: &Path, shape: &Hash) -> Option<Self> {
-        let text = std::fs::read_to_string(Self::path(root, shape)).ok()?;
-        let base = json_text(&format!("{}/", base.display()));
-        let pack: Self = serde_json::from_str(&text.replace(PLACEHOLDER, &base)).ok()?;
-        (pack.v == PACK_VERSION).then_some(pack)
+    /// load of that shape, read before the load. A pack this process read
+    /// or wrote is kept ([`Kept`]) and answers again while its file
+    /// carries the identity it was read from or written to.
+    pub(crate) fn read_shape(root: &Path, base: &Path, shape: &Hash) -> Option<Arc<Self>> {
+        let path = Self::path(root, shape);
+        let identity = workspace::identity(&path)?;
+        if let Some(kept) = KEPT.lock().get(&(path.clone(), base.to_path_buf()))
+            && kept.0 == identity
+        {
+            return Some(Arc::clone(&kept.1));
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
+        let spelled = json_text(&format!("{}/", base.display()));
+        let pack: Self = serde_json::from_str(&text.replace(PLACEHOLDER, &spelled)).ok()?;
+        if pack.v != PACK_VERSION {
+            return None;
+        }
+        let pack = Arc::new(pack);
+        // Kept only while the file still carries the identity it was read
+        // under: a write between the stat and the read is never kept.
+        if workspace::identity(&path) == Some(identity) {
+            KEPT.lock()
+                .insert((path, base.to_path_buf()), (identity, Arc::clone(&pack)));
+        }
+        Some(pack)
     }
 }
+
+/// The packs this process read or wrote, by file and base, each with
+/// the identity its file had then: every write renames a new file into
+/// place, so a file that still carries the identity holds that pack.
+static KEPT: Kept = parking_lot::Mutex::new(rustc_hash::FxHashMap::with_hasher(
+    rustc_hash::FxBuildHasher,
+));
+
+type Kept = parking_lot::Mutex<rustc_hash::FxHashMap<(PathBuf, PathBuf), ([u64; 5], Arc<Pack>)>>;
 
 /// A workspace key under the plugin mode tag of the answer, spelled as a
 /// pack key with its entry kind.
@@ -177,10 +206,10 @@ pub(crate) fn probe(root: &Path, workspace: &Workspace, mode: &[u8]) -> Probe {
 
 /// [`probe`] in `pack`, the pack of `workspace`'s shape as
 /// [`Pack::read_shape`] read it.
-pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8]) -> Probe {
+pub(crate) fn probe_pack(pack: Option<Arc<Pack>>, workspace: &Workspace, mode: &[u8]) -> Probe {
     use rayon::prelude::*;
 
-    let Some(mut pack) = pack else {
+    let Some(pack) = pack else {
         return Probe::Miss("no pack".into());
     };
     let by_rel: rustc_hash::FxHashMap<&str, &workspace::File> = workspace
@@ -188,10 +217,10 @@ pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8])
         .iter()
         .map(|file| (file.rel.as_str(), file))
         .collect();
-    // The non-Dart entry, then one per library, each taken out of the
-    // pack in turn up to the first key it lacks; the entries taken are
-    // checked all at once, and the first miss in that order is the one
-    // a check one entry after another meets.
+    // The non-Dart entry, then one per library, each looked up in turn up
+    // to the first key the pack lacks; the entries found are checked all
+    // at once, and the first miss in that order is the one a check one
+    // entry after another meets.
     let keys: Vec<String> = std::iter::once(keyed(&workspace.inputs_key(), mode, "i"))
         .chain(
             workspace
@@ -204,15 +233,15 @@ pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8])
     let mut entries = Vec::with_capacity(keys.len());
     let mut lacked = None;
     for key in &keys {
-        match pack.entries.remove(key) {
-            Some(packed) => entries.push(packed.entry),
+        match pack.entries.get(key) {
+            Some(packed) => entries.push(&packed.entry),
             None => {
                 lacked = Some(format!("no entry {key}"));
                 break;
             }
         }
     }
-    let check = |at: usize, entry: Entry| -> Result<Vec<CachedFile>, String> {
+    let check = |at: usize, entry: &Entry| -> Result<Vec<CachedFile>, String> {
         for (rel, hash) in &entry.deps {
             let mut hex = [0u8; 32];
             let moved = by_rel.get(rel.as_str()).is_none_or(|file| {
@@ -235,14 +264,14 @@ pub(crate) fn probe_pack(pack: Option<Pack>, workspace: &Workspace, mode: &[u8])
             }
         }
         let mut files = Vec::with_capacity(entry.units.len());
-        for unit in entry.units {
-            let Some(rows) = unit.rows else { continue };
+        for unit in &entry.units {
+            let Some(rows) = &unit.rows else { continue };
             let file = by_rel
                 .get(unit.rel.as_str())
                 .ok_or_else(|| format!("an entry names {} the tree lacks", unit.rel))?;
             files.push(CachedFile {
                 path: file.path.display().to_string().into(),
-                rows,
+                rows: rows.clone(),
                 served: unit.served,
             });
         }
@@ -358,7 +387,20 @@ pub(crate) fn persist(
     // Concurrent persists (two daemons, worktrees of one repository)
     // merge into the pack one at a time.
     let _lock = lock(&root.join("packs")).map_err(|_| Uncacheable::new("the pack lock"))?;
-    let mut pack = Pack::read(root, workspace).unwrap_or_default();
+    let read = Pack::read(root, workspace);
+    // Nothing to write: every entry is the pack's already, each
+    // referenced within the newer half of the generations a pack keeps —
+    // so none ages out before a later write refreshes it.
+    if let Some(pack) = &read
+        && entries.iter().all(|(key, entry)| {
+            pack.entries.get(key).is_some_and(|packed| {
+                packed.entry == *entry && packed.generation + KEEP_GENERATIONS / 2 > pack.generation
+            })
+        })
+    {
+        return Ok(0);
+    }
+    let mut pack = read.map_or_else(Pack::default, Arc::unwrap_or_clone);
     pack.v = PACK_VERSION;
     pack.generation += 1;
     let generation = pack.generation;
@@ -386,12 +428,26 @@ pub(crate) fn persist(
         generation.saturating_sub(KEEP_GENERATIONS - 1)
     };
     pack.entries.retain(|_, packed| packed.generation >= oldest);
+    keep_writing(root, workspace, pack)?;
+    Ok(written)
+}
+
+/// Writes `pack` as the pack of `workspace`'s shape, and keeps it for
+/// [`Pack::read_shape`] under the identity of the file written.
+fn keep_writing(root: &Path, workspace: &Workspace, pack: Pack) -> Result<(), Uncacheable> {
     let mut value = serde_json::to_value(&pack).expect("a pack serializes");
     unbase(&mut value, &workspace.base.display().to_string())?;
     let text = serde_json::to_string(&value).expect("a pack serializes");
-    write(&Pack::path(root, &workspace.shape), text.as_bytes())
-        .map_err(|_| Uncacheable::new("the pack write"))?;
-    Ok(written)
+    let path = Pack::path(root, &workspace.shape);
+    let key = (path.clone(), workspace.base.clone());
+    // Dropped first: a failed write must not leave the old pack answering
+    // for a file that may have moved.
+    KEPT.lock().remove(&key);
+    write(&path, text.as_bytes()).map_err(|_| Uncacheable::new("the pack write"))?;
+    if let Some(identity) = workspace::identity(&path) {
+        KEPT.lock().insert(key, (identity, Arc::new(pack)));
+    }
+    Ok(())
 }
 
 /// Drops the entries `workspace` is looked up by under `mode` from its
@@ -403,9 +459,10 @@ pub(crate) fn forget(
     mode: &[u8],
 ) -> Result<usize, Uncacheable> {
     let _lock = lock(&root.join("packs")).map_err(|_| Uncacheable::new("the pack lock"))?;
-    let Some(mut pack) = Pack::read(root, workspace) else {
+    let Some(pack) = Pack::read(root, workspace) else {
         return Ok(0);
     };
+    let mut pack = Arc::unwrap_or_clone(pack);
     let dropped = std::iter::once(keyed(&workspace.inputs_key(), mode, "i"))
         .chain(
             workspace
@@ -416,11 +473,7 @@ pub(crate) fn forget(
         .filter(|key| pack.entries.remove(key).is_some())
         .count();
     if dropped > 0 {
-        let mut value = serde_json::to_value(&pack).expect("a pack serializes");
-        unbase(&mut value, &workspace.base.display().to_string())?;
-        let text = serde_json::to_string(&value).expect("a pack serializes");
-        write(&Pack::path(root, &workspace.shape), text.as_bytes())
-            .map_err(|_| Uncacheable::new("the pack write"))?;
+        keep_writing(root, workspace, pack)?;
     }
     Ok(dropped)
 }

@@ -309,6 +309,38 @@ fn entries_round_trip_and_pin_what_their_rows_point_at() {
         .expect("a pack");
     let text = std::fs::read_to_string(pack.path()).expect("pack");
     assert!(!text.contains(&workspace.base.display().to_string()));
+    // A persist with nothing new leaves the pack as it is; one by another
+    // writer replaces the file, and the pack kept for it answers no more.
+    let before = std::fs::read(pack.path()).expect("pack");
+    assert_eq!(
+        super::persist(store.path(), &workspace, b"mode", map.clone()).expect("persist"),
+        0
+    );
+    assert_eq!(
+        std::fs::read(pack.path()).expect("pack"),
+        before,
+        "not rewritten"
+    );
+    let foreign = super::Pack {
+        v: super::PACK_VERSION,
+        generation: 7,
+        ..super::Pack::default()
+    };
+    super::write(
+        &pack.path(),
+        serde_json::to_string(&foreign).expect("a pack").as_bytes(),
+    )
+    .expect("write");
+    let reread = super::Pack::read_shape(store.path(), &workspace.base, &shape).expect("a pack");
+    assert_eq!((reread.generation, reread.entries.len()), (7, 0));
+    assert!(matches!(
+        super::probe(store.path(), &workspace, b"mode"),
+        Probe::Miss(_)
+    ));
+    assert_eq!(
+        super::persist(store.path(), &workspace, b"mode", map.clone()).expect("persist"),
+        workspace.libraries().len() + 1
+    );
 
     // `b` keeps every key but `a`'s row points into it.
     fixture.write(

@@ -578,7 +578,7 @@ fn table_header() -> Vec<u8> {
 }
 
 /// A file's identity: size, mtime, ctime (ns), dev, ino.
-fn identity(path: &Path) -> Option<[u64; 5]> {
+pub(crate) fn identity(path: &Path) -> Option<[u64; 5]> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::metadata(path)
         .ok()
