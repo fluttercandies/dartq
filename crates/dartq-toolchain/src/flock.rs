@@ -6,10 +6,11 @@
 //! child spawned by any thread holds a duplicate of every descriptor —
 //! close-on-exec ones too — from its fork until its exec, so a lock left
 //! to the close stays held in that window and a peer reads a released
-//! lock as taken. [`Flock`] unlocks before the close (`LOCK_UN` releases
-//! the description's lock for every duplicate at once), and [`is_free`]
-//! lets go of a probe's lock the same way. Every flock in dartq goes
-//! through this module; clippy's `disallowed_methods` bans the raw calls.
+//! lock as taken. [`Flock`](crate::flock::Flock) unlocks before the close
+//! (`LOCK_UN` releases the description's lock for every duplicate at
+//! once), and [`is_free`](crate::flock::is_free) lets go of a probe's
+//! lock the same way. Every flock in dartq goes through this module;
+//! clippy's `disallowed_methods` bans the raw calls.
 #![allow(clippy::disallowed_methods)]
 
 use std::fs::{File, TryLockError};
