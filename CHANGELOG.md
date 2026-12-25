@@ -199,6 +199,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a server that took in every change up to the tree it is keyed by,
   and a server found to have missed a change restarts instead of
   answering.
+- The library cache's per-file facts table (`facts/*.bin`: each file's
+  directives and API signature, kept by its stat) is read only by the
+  dartq that wrote it: the file now starts with the cache format, the
+  version and the binary, and a table another dartq wrote is built
+  afresh, where an upgraded dartq trusted what the previous scanner and
+  parser had read of an unchanged file.
 - The in-process engine (`--engine`), `dartq daemon` and `dartq fix`
   run the analysis options' plugins under the run's own SDK — the one
   `--sdk-path`, `$DART_SDK`, `dartq.yaml`, `.fvmrc` or `PATH` resolved —

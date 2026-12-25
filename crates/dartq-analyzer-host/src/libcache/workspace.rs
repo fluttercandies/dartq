@@ -239,13 +239,17 @@ struct Known {
 
 impl Table {
     /// The table the cache at `root` keeps for `base`, empty when there
-    /// is none.
+    /// is none or another dartq wrote it ([`table_header`]).
     pub(crate) fn open(root: &Path, base: &Path) -> Self {
+        Self::open_under(root, base, &table_header())
+    }
+
+    fn open_under(root: &Path, base: &Path, header: &[u8]) -> Self {
         std::fs::read(Self::path(root, base))
             .ok()
             .and_then(|bytes| {
-                bincode_next::serde::decode_from_slice(&bytes, bincode_next::config::standard())
-                    .ok()
+                let body = bytes.strip_prefix(header)?;
+                bincode_next::serde::decode_from_slice(body, bincode_next::config::standard()).ok()
             })
             .map(|(table, _)| table)
             .unwrap_or_default()
@@ -253,11 +257,20 @@ impl Table {
 
     /// Persists the table when a load changed it.
     pub(crate) fn save(&mut self, root: &Path, base: &Path) {
+        self.save_under(root, base, &table_header());
+    }
+
+    fn save_under(&mut self, root: &Path, base: &Path, header: &[u8]) {
         if !self.dirty {
             return;
         }
-        let bytes = bincode_next::serde::encode_to_vec(&*self, bincode_next::config::standard())
-            .expect("the table serializes");
+        let mut bytes = header.to_vec();
+        bincode_next::serde::encode_into_std_write(
+            &*self,
+            &mut bytes,
+            bincode_next::config::standard(),
+        )
+        .expect("the table serializes");
         if super::write(&Self::path(root, base), &bytes).is_ok() {
             self.dirty = false;
         }
@@ -322,6 +335,20 @@ impl Table {
         }
         Ok(finish(&hasher))
     }
+}
+
+/// The facts table's first bytes: the cache format, the version and the
+/// binary of the dartq that computed its facts — another scanner or
+/// parser may read a file's directives otherwise, so a table any other
+/// dartq wrote is not read (and is replaced at the next save).
+fn table_header() -> Vec<u8> {
+    format!(
+        "{}\n{}\n{}\n",
+        String::from_utf8_lossy(FORMAT),
+        env!("CARGO_PKG_VERSION"),
+        crate::binary_identity()
+    )
+    .into_bytes()
 }
 
 /// A file's identity: size, mtime, ctime (ns), dev, ino.
@@ -1478,6 +1505,34 @@ fn libraries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A facts table is read only by the dartq that wrote it: under
+    /// another header — another format, version or binary — it opens
+    /// empty, as does one written before tables carried a header.
+    #[test]
+    fn a_facts_table_opens_under_its_own_header_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (root, base) = (dir.path().join("cache"), dir.path().join("base"));
+        let mut table = Table::default();
+        table.verified.push([7; 16]);
+        table.dirty = true;
+        table.save_under(&root, &base, b"one\n");
+        assert!(!table.dirty, "saved");
+        assert_eq!(
+            Table::open_under(&root, &base, b"one\n").verified,
+            vec![[7; 16]]
+        );
+        assert!(
+            Table::open_under(&root, &base, b"two\n")
+                .verified
+                .is_empty()
+        );
+        let bare = bincode_next::serde::encode_to_vec(&table, bincode_next::config::standard())
+            .expect("the table serializes");
+        std::fs::write(Table::path(&root, &base), bare).expect("a headerless table");
+        assert!(Table::open(&root, &base).verified.is_empty());
+        assert!(table_header().starts_with(FORMAT));
+    }
 
     /// A pubspec path whose stat fails for another reason than its
     /// absence keys apart from an absent one: the validators throw there
