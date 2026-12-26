@@ -461,7 +461,24 @@ int _e() => 0;
     "solo/lib/gen solo/lib solo solo/lib/gen"
     "solo/lib/s.dart solo/lib/gen/sg.dart solo/lib/s.dart solo/lib"
   )
-  local order step pool index at
+  local order step pool index at key recorded=" "
+  # Each step no target set above recorded is recorded once, on this
+  # run's edited tree (the evidence folder outlives runs).
+  for set in "${sets[@]}" "packages/m/lib" "packages/m/lib/a.dart"; do
+    # shellcheck disable=SC2086
+    recorded+="$(printf '%s_' $set | tr '/ .' '___') "
+  done
+  for order in "${orders[@]}"; do
+    for step in $order; do
+      step="${step//_/ }"
+      # shellcheck disable=SC2086
+      key="$(printf '%s_' $step | tr '/ .' '___')"
+      case "$recorded" in *" $key "*) continue ;; esac
+      # shellcheck disable=SC2086
+      targets_oracle $step
+      recorded+="$key "
+    done
+  done
   for pool in 0 1; do
     for sidecar in 1 0; do
       export DARTQ_PLUGIN_SIDECAR="$sidecar" DARTQ_POOL="$pool"
@@ -473,10 +490,6 @@ int _e() => 0;
         for step in $order; do
           at=$((at + 1))
           step="${step//_/ }"
-          # A step no target set above records is recorded here (the
-          # tree is the edited one either way).
-          # shellcheck disable=SC2086
-          [ -f "$EVIDENCE/r22-oracle-$(printf '%s_' $step | tr '/ .' '___').rc" ] || targets_oracle $step
           # shellcheck disable=SC2086
           targets_check "order-p$pool-sc$sidecar-$index-$at-$(printf '%s' "$step" | tr '/ .' '___')" \
             "pool $pool, sidecar $sidecar, [$order]: [$step]" $step
