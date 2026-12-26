@@ -218,6 +218,27 @@ impl Diff {
         self.inputs |= earlier.inputs;
     }
 
+    /// Keeps the paths `keep` admits. A flag a dropped path raised falls
+    /// with it; one no path raised stands.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Path) -> bool) {
+        let raised = !self.moved.is_empty() || !self.input_paths.is_empty();
+        let inputs_raised = !self.input_paths.is_empty();
+        for paths in [
+            &mut self.changed,
+            &mut self.moved,
+            &mut self.input_paths,
+            &mut self.touched,
+        ] {
+            paths.retain(|path| keep(path));
+        }
+        if inputs_raised && self.input_paths.is_empty() {
+            self.inputs = false;
+        }
+        if raised && self.moved.is_empty() && !self.inputs {
+            self.rebuild = false;
+        }
+    }
+
     /// Records a file whose stat went from `old` to `new`: a `.dart` file
     /// whose stamp moved is a `changed` row (a `touched` one when only
     /// its ctime did), a non-Dart analyzer input whose stamp moved an

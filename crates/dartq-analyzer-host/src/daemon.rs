@@ -598,8 +598,9 @@ struct Host {
     behind: Option<Behind>,
     /// The diff an ask checked but never handed the live server and the
     /// plugin host (its job slot was refused), with the serial the check
-    /// left: the next ask delivers it with its own.
-    undelivered: Option<(Diff, u64)>,
+    /// left and the roots it was taken over: the next ask delivers it
+    /// with its own.
+    undelivered: Option<(Diff, u64, Vec<PathBuf>)>,
     /// How the official server runs analyzer plugins over the roots
     /// ([`crate::sidecar::admit::plugins`]), with the roots it was read
     /// for and whether the freshness snapshot told (else a walk did):
@@ -2080,7 +2081,10 @@ impl Host {
             Some(behind) => behind.diff(self.freshness.snapshot(), &roots),
             None => diff,
         };
-        if let Some((earlier, _)) = undelivered {
+        if let Some((mut earlier, _, then)) = undelivered {
+            // A path under a root the set gained or lost since is the
+            // roots assignment's, as in `Behind::diff`.
+            earlier.retain(|path| under(&then, path) == under(&roots, path));
             diff.absorb(earlier);
         }
         if missed {
@@ -2166,7 +2170,7 @@ impl Host {
             {
                 // Nothing reached the server: the next ask hands it this
                 // diff beside its own, and checks the start overlays again.
-                self.undelivered = Some((diff, self.freshness.serial()));
+                self.undelivered = Some((diff, self.freshness.serial(), roots));
                 return Err(Answer::Budget(message));
             }
             if verified && let Some(server) = self.server.as_mut() {
@@ -2784,19 +2788,25 @@ impl Behind {
     /// server to read from disk, never served from bytes pushed before
     /// the root left.
     fn diff(&self, now: &crate::snapshot::Snapshot, roots: &[PathBuf]) -> Diff {
-        let under =
-            |roots: &[PathBuf], path: &Path| roots.iter().any(|root| path.starts_with(root));
         self.snapshot
             .diff_where(now, |path| under(&self.roots, path) == under(roots, path))
     }
+}
+
+/// Whether `path` lies under one of `roots`.
+fn under(roots: &[PathBuf], path: &Path) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
 }
 
 /// The freshness serial whose tree a live server holds every change of,
 /// counting an undelivered diff (`Host::undelivered`) as handed: it
 /// runs from the `absorbed` serial to the one it records, and the next
 /// ask delivers it.
-fn held_serial(absorbed: Option<u64>, undelivered: Option<&(Diff, u64)>) -> Option<u64> {
-    undelivered.map_or(absorbed, |(_, serial)| Some(*serial))
+fn held_serial(
+    absorbed: Option<u64>,
+    undelivered: Option<&(Diff, u64, Vec<PathBuf>)>,
+) -> Option<u64> {
+    undelivered.map_or(absorbed, |(_, serial, _)| Some(*serial))
 }
 
 /// The warm posture's decision for one server start, pure — the policy
@@ -4364,7 +4374,7 @@ mod tests {
             ..Diff::default()
         };
         // The refused ask checked serial 4 into 5; the server holds 4.
-        let undelivered = (earlier, 5);
+        let undelivered = (earlier, 5, vec![PathBuf::from("/w")]);
         assert_eq!(held_serial(Some(4), Some(&undelivered)), Some(5));
         assert_eq!(held_serial(Some(4), None), Some(4), "nothing pending");
         assert_eq!(held_serial(None, None), None);
@@ -4378,6 +4388,38 @@ mod tests {
         assert_eq!(next.changed, [path("a"), path("b"), path("c")]);
         assert_eq!(next.moved, [path("gone")]);
         assert!(next.inputs && next.rebuild);
+    }
+
+    /// An undelivered diff taken over other roots reaches the next ask
+    /// only for the paths the two root sets agree on: a path under a
+    /// root that left is the roots assignment's (`Behind::diff`), and so
+    /// is the flag only it raised.
+    #[test]
+    fn an_undelivered_diff_keeps_the_paths_of_roots_both_sets_hold() {
+        let (then, now) = (
+            vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")],
+            vec![PathBuf::from("/w/a")],
+        );
+        let mut earlier = Diff {
+            changed: vec![PathBuf::from("/w/a/x.dart"), PathBuf::from("/w/b/y.dart")],
+            moved: vec![PathBuf::from("/w/b/gone.dart")],
+            rebuild: true,
+            input_paths: vec![PathBuf::from("/w/b/pubspec.yaml")],
+            inputs: true,
+            ..Diff::default()
+        };
+        earlier.retain(|path| under(&then, path) == under(&now, path));
+        assert_eq!(earlier.changed, [PathBuf::from("/w/a/x.dart")]);
+        assert!(earlier.moved.is_empty() && earlier.input_paths.is_empty());
+        assert!(!earlier.inputs && !earlier.rebuild);
+        // A flag no path raised stands.
+        let mut diverged = Diff {
+            rebuild: true,
+            inputs: true,
+            ..Diff::default()
+        };
+        diverged.retain(|_| false);
+        assert!(diverged.inputs && diverged.rebuild);
     }
 
     /// The pooled admission: joins fill the capacity, evict
