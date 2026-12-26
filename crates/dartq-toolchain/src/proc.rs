@@ -34,10 +34,13 @@ pub(crate) fn table() -> Vec<Row> {
 /// process that has exited by its turn is not listed, nor is a zombie,
 /// whose info the kernel no longer answers (`ESRCH`, as for an exited
 /// one): it has exited, its children went to `launchd` and its RSS is
-/// `ps`'s `0`. Nor is a process whose info the kernel refuses this one
-/// for another reason (`EPERM`): no descendant of this process is one —
-/// it runs as this user, whose processes the kernel answers for — and
-/// this process could neither read its RSS nor kill it.
+/// `ps`'s `0`. A process whose info the kernel refuses for another
+/// reason (`EPERM`) is asked whether it lives and may be signaled
+/// (`kill(pid, 0)`): one that has exited since is not listed, nor is one
+/// this process may not signal — another user's, which it can neither
+/// measure nor kill — but one it may signal can be its descendant (a
+/// set-user-ID child keeps this user as its real user), so the list is
+/// `None` and the parents are read from `ps`.
 #[cfg(target_os = "macos")]
 fn listed() -> Option<Vec<Row>> {
     let pids = all_pids()?;
@@ -60,6 +63,10 @@ fn listed() -> Option<Vec<Row>> {
             // SAFETY: a full-size answer filled the (zeroed) struct.
             let info = unsafe { info.assume_init() };
             rows.push((u32::try_from(pid).ok()?, info.pbsi_ppid, None));
+        } else if std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            && u32::try_from(pid).is_ok_and(alive)
+        {
+            return None;
         }
     }
     Some(rows)
