@@ -41,6 +41,9 @@
 # PATH, as must ./target/release/dartq (cargo build -p dartq-cli
 # --release). DARTQ_CACHE_DIR is pointed at a fresh temp dir, so cold legs
 # are truly cold and warm legs share exactly the cold run's store.
+# DARTQ_DART (DARTQ_FLUTTER) is pinned to the PATH tool the oracle runs,
+# so every face runs that tool: on a machine with fvm, `dartq fvm` would
+# otherwise pick the fvm default and miss the cold leg's store.
 # Evidence (per-leg event streams, row sets, exit codes, tool versions)
 # lands under target/evidence/test-face/<mode>/.
 # Exit codes: 0 parity holds; 1 a parity leg diverged; 2 environment.
@@ -95,6 +98,7 @@ case "$mode" in
 dart)
   command -v dart >/dev/null 2>&1 || die "dart is not on PATH"
   ORACLE=(dart test -r json)
+  export DARTQ_DART="$(command -v dart)"
   DARTQ_LEG=("$DARTQ" test -r json --stats)
   PASS_SUITE=test/pass_test.dart
   FAIL_SUITE=test/fail_test.dart
@@ -102,6 +106,7 @@ dart)
 flutter)
   command -v flutter >/dev/null 2>&1 || die "flutter is not on PATH"
   ORACLE=(flutter test --machine)
+  export DARTQ_FLUTTER="$(command -v flutter)"
   DARTQ_LEG=("$DARTQ" test --flutter --machine --stats)
   PASS_SUITE=test/widget_test.dart
   FAIL_SUITE=test/fail_widget_test.dart
