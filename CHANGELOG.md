@@ -257,6 +257,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Dart 3.12, the plugin sidecar no longer reports plugin rows
+  `dart analyze` does not, or misses ones it reports, for targets where
+  the official plugin isolate's collection — built over the context
+  root, its rows then kept to the targets — differs from the targets'
+  own: a file an `analyzer: exclude:` glob or a dot-named folder
+  excludes (named on the command line, it was analyzed), a part whose
+  library lies outside the targets (a generated `part of` file analyzed
+  alone reported no plugin row), or a member package below more than one
+  options file. Such runs leave the plugins to the analysis server, as
+  `dart analyze` does; `--stats` names why. Dart 3.13's plugin isolate
+  works over the targets themselves and is unaffected.
 - A package resolved on its own (its own `.dart_tool/package_config.json`
   or `BUILD.gn`) inside a folder that `analyzer: exclude:` names no longer
   sends a run over the workspace to a per-run `dart analyze`: the

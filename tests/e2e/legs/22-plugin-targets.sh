@@ -445,7 +445,9 @@ int _e() => 0;
   # Files of one context share one pooled server: with no cold probe to
   # answer first, the files after the first join the server it started
   # (its plugin host moves with them) — every step the oracle's bytes.
-  local -a files=(packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart packages/m/lib/gen/g.dart)
+  # (An excluded file joins too, but on 3.12 its plugin rows are the
+  # server's own: the server restarts with its plugins, see the orders.)
+  local -a files=(packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart)
   local file started
   export DARTQ_PLUGIN_SIDECAR=1 DARTQ_CLIENT_PROBE=0
   history_stop

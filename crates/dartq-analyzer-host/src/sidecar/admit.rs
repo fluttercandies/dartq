@@ -355,6 +355,207 @@ pub(crate) fn file_context(paths: &[PathBuf]) -> Option<PathBuf> {
         .then_some(context.root)
 }
 
+/// Why a plugin host over `roots` may report other plugin rows than the
+/// isolate `dart analyze` runs where that isolate's collection is the
+/// context root's: `analysis_server_plugin` 0.3.14 (Dart 3.12) builds it
+/// over the context roots it is handed (`_handleAnalysisSetContextRoots`)
+/// and the server reports its rows under the targets only
+/// (`AbstractNotificationManager._isIncluded`), where the host's
+/// collection is the targets' own. `options` is the admitted options file,
+/// held by the run's one context root. The two agree unless
+///
+/// * a target lies where the root's walk analyzes nothing: below a
+///   dot-named folder, or matched — itself, or a folder above it — by an
+///   exclude glob in force there (`ContextRootImpl._isExcluded`; a target
+///   is analyzed whatever its own path's globs say, the root's walk is
+///   not). The globs read here are a superset of the locator's: every
+///   file of each include chain, and a pattern the matcher does not
+///   prove matches;
+/// * a folder target is a member package below more than one options
+///   file under the root: the target's own walk reads only the nearest
+///   (`_createContextRoots`), the root's walk every one on the way;
+/// * a part under the targets belongs to a library outside them: 0.3.14
+///   analyzes libraries only (`_computeAnalysisErrors`), so the host
+///   never reaches the part, where the root's collection reaches it
+///   through its library. A part whose library a target holds is reached
+///   by both; a `part of <name>` part, or one whose `part of` URI is not
+///   relative, is not proven.
+pub(crate) fn rooted_rows_unproven(roots: &[PathBuf], options: &Path) -> Option<String> {
+    let root = options.parent()?;
+    // With the root a target, the host's collection is the root's.
+    let rooted = roots.iter().any(|target| target == root);
+    let mut parts = Vec::new();
+    for target in roots.iter().filter(|target| *target != root) {
+        let Ok(rel) = target.strip_prefix(root) else {
+            return Some(format!(
+                "{} lies outside its context root",
+                target.display()
+            ));
+        };
+        let mut globs = match Superset::of(options, root) {
+            Ok(globs) => globs,
+            Err(why) => return Some(why),
+        };
+        let mut folder = root.to_path_buf();
+        let mut options_on_way = 0;
+        for component in rel.components() {
+            folder.push(component);
+            let dotted = component.as_os_str().as_encoded_bytes().first() == Some(&b'.');
+            if dotted || globs.matches(&folder) {
+                return Some(format!(
+                    "{} lies where the context root's walk analyzes nothing",
+                    target.display()
+                ));
+            }
+            if folder.is_dir() && folder.join(OPTIONS).is_file() {
+                options_on_way += 1;
+                let nested = folder.join(OPTIONS);
+                if let Err(why) = globs.add(&nested, &folder) {
+                    return Some(why);
+                }
+            }
+        }
+        if target.is_dir() {
+            let workspace = location(target)
+                .and_then(|(_, config)| config)
+                .map(|config| workspace_root(&config).to_path_buf());
+            if options_on_way > 1 && workspace.is_some_and(|ws| member(target, &ws) == Some(true)) {
+                return Some(format!(
+                    "{} is a member package below more than one options file",
+                    target.display()
+                ));
+            }
+            if !rooted && let Err(why) = dart_parts(target, &mut parts) {
+                return Some(why);
+            }
+        } else if !rooted && let Err(why) = part_of(target, &mut parts) {
+            return Some(why);
+        }
+    }
+    let held = |library: &Path| {
+        roots
+            .iter()
+            .any(|target| library == target || (target.is_dir() && library.starts_with(target)))
+    };
+    parts
+        .into_iter()
+        .find(|(_, library)| library.as_deref().is_none_or(|library| !held(library)))
+        .map(|(part, _)| {
+            format!(
+                "the part {} belongs to a library outside the targets",
+                part.display()
+            )
+        })
+}
+
+/// The exclude globs a context's walk may hold over a folder, as a
+/// superset ([`rooted_rows_unproven`]): `None` for a pattern the matcher
+/// does not prove, which matches everything.
+struct Superset(Vec<(PathBuf, Option<crate::ide::glob::Glob>)>);
+
+impl Superset {
+    fn of(options: &Path, base: &Path) -> Result<Self, String> {
+        let mut globs = Self(Vec::new());
+        globs.add(options, base)?;
+        Ok(globs)
+    }
+
+    /// The `exclude:` entries of `options` and of every file its include
+    /// chain names, located at `base` (the folder of the options file the
+    /// context reads: includes merge into it).
+    fn add(&mut self, options: &Path, base: &Path) -> Result<(), String> {
+        for (_, map) in include_chain(options)? {
+            let Some(map) = map else { continue };
+            let Some(exclude) = map
+                .get("analyzer")
+                .and_then(|analyzer| analyzer.get("exclude"))
+            else {
+                continue;
+            };
+            let Some(entries) = exclude.as_sequence() else {
+                self.0.push((base.to_path_buf(), None));
+                continue;
+            };
+            for entry in entries {
+                match entry.as_str() {
+                    Some(entry) => self.0.extend(
+                        crate::ide::glob::excluded_globs(entry)
+                            .into_iter()
+                            .map(|glob| (base.to_path_buf(), glob)),
+                    ),
+                    None => self.0.push((base.to_path_buf(), None)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        self.0.iter().any(|(base, glob)| {
+            path.strip_prefix(base)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|rel| {
+                    !rel.is_empty() && glob.as_ref().is_none_or(|glob| glob.matches(rel))
+                })
+        })
+    }
+}
+
+/// The parts among the Dart files under `dir` (dot-named entries
+/// skipped, links not followed — a linked folder is not proven), each
+/// with its library ([`part_of`]).
+fn dart_parts(dir: &Path, parts: &mut Vec<(PathBuf, Option<PathBuf>)>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.as_encoded_bytes().first() == Some(&b'.') {
+            continue;
+        }
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => dart_parts(&path, parts)?,
+            Ok(kind) if kind.is_symlink() => {
+                if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(format!("{} is a linked folder", path.display()));
+                }
+                if path.extension().is_some_and(|ext| ext == "dart") {
+                    part_of(&path, parts)?;
+                }
+            }
+            Ok(_) if path.extension().is_some_and(|ext| ext == "dart") => part_of(&path, parts)?,
+            Ok(_) => {}
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+/// `file` with its library when it is a part (a `part of` URI relative to
+/// the file; `None` for any other form), into `parts`. A file without the
+/// words `part of` is no part; one this module cannot parse is unproven.
+fn part_of(file: &Path, parts: &mut Vec<(PathBuf, Option<PathBuf>)>) -> Result<(), String> {
+    let bytes = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+    if !bytes.windows(4).any(|window| window == b"part") {
+        return Ok(());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", file.display()))?;
+    let facts = crate::libcache::signature::facts(&text, None)
+        .ok_or_else(|| format!("{} does not parse", file.display()))?;
+    if !facts.part {
+        return Ok(());
+    }
+    let library = facts
+        .uris
+        .iter()
+        .find(|(edge, _)| *edge == crate::libcache::signature::Edge::PartOf)
+        .map(|(_, uri)| uri)
+        .filter(|uri| !uri.contains(':'))
+        .and_then(|uri| file.parent().map(|dir| normalize(&dir.join(uri))));
+    parts.push((file.to_path_buf(), library));
+    Ok(())
+}
+
 /// Whether the options file `file` and its include chain configure no
 /// plugins of either kind.
 fn clean(file: &PathBuf) -> bool {
@@ -2070,6 +2271,84 @@ mod tests {
             &["pubspec.yaml"],
         ] {
             assert_eq!(file_context(&at(paths)), None, "{paths:?}");
+        }
+    }
+
+    /// Where the context root's collection (0.3.14) and the targets' own
+    /// report other plugin rows: a target the root's walk excludes, a
+    /// part whose library lies outside the targets, a member below two
+    /// options files. Anything else is proven.
+    #[test]
+    fn rooted_rows_follow_the_root_walk_and_the_parts() {
+        let (_dir, root) = tree(&[
+            (
+                "pubspec.yaml",
+                "name: ws\nworkspace:\n  - packages/m\n  - packages/deep/n\n",
+            ),
+            (
+                "analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - packages/m/lib/gen/**\nplugins:\n  p:\n    path: tools/p\n",
+            ),
+            (".dart_tool/package_config.json", "{}"),
+            ("packages/m/pubspec.yaml", MEMBER),
+            ("packages/m/lib/a.dart", "part 'sub/p.dart';\nvar a = 1;\n"),
+            (
+                "packages/m/lib/sub/p.dart",
+                "part of '../a.dart';\nvar p = 1;\n",
+            ),
+            ("packages/m/lib/sub/q.dart", "var q = 1;\n"),
+            (
+                "packages/m/legacy/named.dart",
+                "library m.named;\npart 'np.dart';\n",
+            ),
+            ("packages/m/legacy/np.dart", "part of m.named;\n"),
+            ("packages/m/lib/gen/g.dart", "var g = 1;\n"),
+            ("packages/m/lib/.hidden/h.dart", "var h = 1;\n"),
+            (
+                "packages/deep/analysis_options.yaml",
+                "include: ../analysis_options.yaml\n",
+            ),
+            ("packages/deep/n/pubspec.yaml", MEMBER),
+            ("packages/deep/n/analysis_options.yaml", INCLUDE_ROOT_2),
+            ("packages/deep/n/lib/c.dart", "var c = 1;\n"),
+        ]);
+        let options = root.join("analysis_options.yaml");
+        let of = |paths: &[&str]| {
+            let paths: Vec<PathBuf> = paths
+                .iter()
+                .map(|path| {
+                    if *path == "." {
+                        root.clone()
+                    } else {
+                        root.join(path)
+                    }
+                })
+                .collect();
+            rooted_rows_unproven(&paths, &options)
+        };
+        for proven in [
+            &["."][..],
+            &["packages/m/lib"],
+            &["packages/m/lib/a.dart"],
+            &["packages/m/lib/sub/q.dart"],
+            &["packages/m/lib/sub", "packages/m/lib/a.dart"],
+            &[".", "packages/m/legacy/np.dart"],
+        ] {
+            assert_eq!(of(proven), None, "{proven:?}");
+        }
+        for unproven in [
+            &["packages/m/lib/gen/g.dart"][..],
+            &["packages/m/lib/gen"],
+            &["packages/m/lib/.hidden/h.dart"],
+            &["packages/m/lib/sub/p.dart"],
+            &["packages/m/lib/sub"],
+            &["packages/m/legacy/np.dart"],
+            // A `part of <name>` part's library is not proven.
+            &["packages/m"],
+            &["packages/deep/n"],
+            &[".", "packages/m/lib/gen/g.dart"],
+        ] {
+            assert!(of(unproven).is_some(), "{unproven:?}");
         }
     }
 }

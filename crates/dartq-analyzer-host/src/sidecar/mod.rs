@@ -388,6 +388,11 @@ impl Sidecar {
         if !build::verified_sdk(&version) {
             return Decision::Main(format!("Dart {version} is not a verified SDK line"));
         }
+        if build::rooted_collection(&version)
+            && let Some(reason) = admit::rooted_rows_unproven(roots, &plan.options)
+        {
+            return Decision::Main(reason);
+        }
         let (key, inputs) = match build::key(&plan, sdk) {
             Ok(key) => key,
             Err(reason) => return Decision::Main(reason),

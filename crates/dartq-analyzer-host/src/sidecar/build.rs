@@ -796,6 +796,15 @@ pub(crate) fn verified_sdk(version: &str) -> bool {
         .any(|(line, _, _)| version.starts_with(line))
 }
 
+/// Whether the plugin isolate `dart analyze` runs on `version`'s line
+/// builds its collection over the context roots, not the targets (0.3.14:
+/// [`crate::sidecar::admit::rooted_rows_unproven`]).
+pub(crate) fn rooted_collection(version: &str) -> bool {
+    VERIFIED
+        .iter()
+        .any(|(line, _, hooks)| version.starts_with(line) && *hooks == Hooks::Cache)
+}
+
 /// Takes `artifact`'s in-use lock (shared) for a host's life and marks
 /// it used: [`gc`] never deletes an artifact a host holds. `Err` when a
 /// collection took the artifact first.
