@@ -202,9 +202,17 @@ pub fn analyze(request: &Request) -> Outcome {
     // must be order-free — sorted and deduplicated.
     roots.sort();
     roots.dedup();
-    if request.packages.is_none() {
-        roots = plugin_roots(roots, &request.targets);
-    }
+    let roots = match plugin_roots(roots, &request.targets) {
+        Ok(roots) => roots,
+        Err(reason) => {
+            return Outcome::PerRun {
+                reason: request
+                    .stats
+                    .then(|| format!("dartq analyze: `dart analyze` runs per run: {reason}")),
+                sdk: Some(sdk),
+            };
+        }
+    };
     let spec = Spec {
         sdk_root: sdk.root.clone(),
         sdk_version: version,
@@ -631,19 +639,27 @@ fn ide_report(
                 .map_or_else(String::new, |root| root.display().to_string())
         )
     })?;
-    // The IDE's server runs the plugins its folder's contexts enable; an
-    // answer for aims whose own contexts enable others would carry the
-    // wrong plugin rows ([`plugin_roots`]).
+    // The IDE answers for a folder no plugin runs over, or one whose
+    // plugins its sidecar runs over the folder: aims other than the
+    // folder itself are answered only when no plugin runs over them
+    // either ([`plugin_roots`]), and only from a plugin-free folder.
     let paths: Vec<PathBuf> = aims
         .iter()
         .map(|aim| match aim {
             crate::Aim::Dir(path) | crate::Aim::File(path) => path.clone(),
         })
         .collect();
-    if !crate::sidecar::admit::same_plugins(&paths, std::slice::from_ref(&folder)) {
-        return Err("the targets' analyzer plugins differ from the IDE workspace's".into());
+    let whole = paths == std::slice::from_ref(&folder);
+    if !whole && !crate::sidecar::admit::plugin_free(&paths) {
+        return Err(
+            "the targets run analyzer plugins over other roots than the IDE workspace".into(),
+        );
     }
-    crate::ide::ask_with_plugins(&folder, &aims, sdk, timeout)
+    let (report, plugins) = crate::ide::ask_with_plugins(&folder, &aims, sdk, timeout)?;
+    if plugins && !whole {
+        return Err("the IDE workspace's plugins run over other roots than the targets".into());
+    }
+    Ok((report, plugins))
 }
 
 /// The `DARTQ_IDE=shadow` verdict: the IDE's answer against the one this
@@ -755,28 +771,36 @@ fn cold(
 }
 
 /// The analysis roots that answer `targets` with the plugin rows
-/// `dart analyze <targets>` reports: `roots` (the targets' package
-/// contexts), unless their contexts run other analyzer plugins than the
-/// targets' own — a folder inside a package under a workspace whose
-/// options configure them runs none, say
-/// ([`crate::sidecar::admit::plugin_contexts`]) — and then the targets
-/// themselves, the `included` set `dart analyze` hands its server. Their
-/// contexts are then the oracle's, and so is every key the roots shape
-/// (the daemon, the answer record, the library cache).
-fn plugin_roots(roots: Vec<PathBuf>, targets: &[PathBuf]) -> Vec<PathBuf> {
+/// `dart analyze <targets>` reports — `roots` (the scope's), unless a
+/// plugin may run over either set ([`crate::sidecar::admit::plugins`]),
+/// and then the targets themselves, the `included` set `dart analyze`
+/// hands its server: its contexts are then the oracle's, and so is every
+/// key the roots shape (the daemon, the answer record, the library
+/// cache). `Err` names why no resident answer is proven: the targets'
+/// contexts may each run a plugin isolate, and `dart analyze` reports
+/// the rows of whichever settles first. With the roots the targets
+/// already, the locator's own contexts are counted here, for a few
+/// stats; what lies below them is the daemon's to read off its
+/// freshness snapshot.
+fn plugin_roots(roots: Vec<PathBuf>, targets: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    use crate::sidecar::admit::{Plugins, one_context, plugin_free, plugins_walked};
+
     let Ok(mut aimed) = targets
         .iter()
         .map(std::fs::canonicalize)
         .collect::<Result<Vec<_>, _>>()
     else {
-        return roots;
+        return Ok(roots);
     };
     aimed.sort();
     aimed.dedup();
-    if crate::sidecar::admit::same_plugins(&aimed, &roots) {
-        roots
-    } else {
-        aimed
+    if roots == aimed && one_context(&aimed) {
+        return Ok(roots);
+    }
+    match plugins_walked(&aimed) {
+        Plugins::None if plugin_free(&roots) => Ok(roots),
+        Plugins::None | Plugins::One(_) => Ok(aimed),
+        Plugins::Unproven(reason) => Err(reason),
     }
 }
 

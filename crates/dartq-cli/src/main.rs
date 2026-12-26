@@ -858,22 +858,14 @@ struct AnalyzeArgs {
     #[arg(long)]
     no_resident: bool,
     /// Analysis scope of a file or directory aim (official backend only).
-    /// `package` — the default — roots the analysis at the aim's package
-    /// context (the nearest ancestor `pubspec.yaml`), so a file in a pub
-    /// workspace member analyzes that package instead of the whole
-    /// workspace, the scope `dart analyze <file>` itself uses. `workspace`
-    /// roots it at the aim's pub workspace root (the whole-workspace
-    /// posture). `file` (alias `dir`) roots it at the aims themselves —
-    /// the server's included set is the aim paths (files or directories),
-    /// the universe `dart analyze <paths>`'s own root spelling opens. An
-    /// aim that is a workspace root resolves to that root either way.
-    ///
-    /// Unset — the default — resolves per shape at run time (see
-    /// [`resolve_scope`]): aims — files or directories — whose package
-    /// context is their workspace root — the single-pubspec shape, where
-    /// the package tier would root at the whole repo and gain nothing —
-    /// take the file tier; every other default keeps the package tier. An
-    /// explicit `--scope` never re-resolves.
+    /// `file` (alias `dir`) — the default — roots the analysis at the aims
+    /// themselves: the server's included set is the aim paths (files or
+    /// directories), the run `dart analyze <paths>` itself makes.
+    /// `package` roots it at the aim's package context (the nearest
+    /// ancestor `pubspec.yaml`), `workspace` at the aim's pub workspace
+    /// root: wider runs that more aims share, but whose contexts — and so
+    /// a folder's options, excludes and plugins — need not be the
+    /// oracle's (see [`resolve_scope`]).
     #[arg(long, value_enum)]
     scope: Option<AnalyzeScope>,
     /// Print one stderr line naming the engine that answered (and, for
@@ -1074,9 +1066,9 @@ enum AnalyzeScope {
     /// workspace member resolves to its own package directory, not the
     /// workspace root: the analyzer keeps resolving `package:` URIs and
     /// reading `analysis_options.yaml` through the workspace but analyzes
-    /// only the package's files, which is the universe `dart analyze <file>`
-    /// builds.
-    #[default]
+    /// only the package's files. Not the oracle's run for a folder inside
+    /// the package (see [`resolve_scope`]); analyzer plugins move the
+    /// roots back to the aims.
     Package,
     /// The aim's pub workspace root — one analysis universe per worktree
     /// (the pre-`--scope` posture).
@@ -1091,7 +1083,8 @@ enum AnalyzeScope {
     /// oracle-class cold start — and a directory aim analyzes the
     /// directory's tree instead of the whole package. The aim set keys its
     /// own resident (the roots key the daemon, so an aim never drags the
-    /// whole package's server in or shares its context).
+    /// whole package's server in or shares its context). The default.
+    #[default]
     #[value(alias = "dir")]
     File,
 }
@@ -1911,8 +1904,7 @@ struct OfficialFace {
 
 /// What the resident server needs beyond the targets: the forwarded
 /// flags it honors, and the analysis scope its roots resolve under — the
-/// explicit `--scope` verbatim, `None` the shape-resolved default
-/// ([`resolve_scope`]).
+/// explicit `--scope` verbatim, `None` the default ([`resolve_scope`]).
 struct ResidentAsk {
     packages: Option<PathBuf>,
     fatal_warnings: bool,
@@ -1984,11 +1976,9 @@ fn official_face(
             (&face.resident, &dart, settings.resident, gate_nested())
         {
             // The resident server is keyed on the aim's analysis roots (the
-            // package contexts by default — see [`scope_roots`]): a
-            // single-file aim analyzes its package, not the whole
-            // workspace, while the aims scope its report. Every
-            // `dartq analyze` over the same roots shares the daemon and
-            // its cache.
+            // aims themselves by default — see [`scope_roots`]), and the
+            // aims scope its report. Every `dartq analyze` over the same
+            // roots shares the daemon and its cache.
             let warm = warm_posture(yaml);
             let request = dartq_analyzer_host::Request {
                 dart: dart.clone(),
@@ -1998,11 +1988,7 @@ fn official_face(
                         TargetKind::Dir(dir) | TargetKind::File(dir) => dir.clone(),
                     })
                     .collect(),
-                roots: scope_roots(
-                    &resolved,
-                    resolve_scope(ask.scope, &resolved, &mut roots),
-                    &mut roots,
-                ),
+                roots: scope_roots(&resolved, resolve_scope(ask.scope), &mut roots),
                 packages: ask.packages.clone(),
                 budget: settings.memory_budget_bytes,
                 idle: Duration::from_secs(settings.idle_minutes.max(1) * 60),
@@ -2803,38 +2789,22 @@ impl RootMemo {
     }
 }
 
-/// The scope one run resolves: an explicit `--scope` verbatim — it never
-/// re-resolves — and the default per shape: every aim — file or directory —
-/// whose package context is its workspace root (the single-pubspec shape,
-/// where the package tier roots at the whole repo and gains nothing:
-/// package == workspace == repo) takes the file tier `dart analyze <paths>`
-/// itself opens; anything else — a pub workspace member's aim (its package
-/// tier is genuinely narrower) — keeps the package tier. A no-pubspec aim
-/// fires too: its package tier floors at the aim's own directory while the
-/// file tier is the oracle's own posture.
-fn resolve_scope(
-    explicit: Option<AnalyzeScope>,
-    targets: &[TargetKind],
-    roots: &mut RootMemo,
-) -> AnalyzeScope {
-    explicit.unwrap_or_else(|| {
-        let aims_over_their_workspace_root = targets.iter().all(|target| {
-            let dir = target.package_dir();
-            roots.package_root(dir) == roots.workspace_root(dir)
-        });
-        if aims_over_their_workspace_root {
-            AnalyzeScope::File
-        } else {
-            AnalyzeScope::Package
-        }
-    })
+/// The scope one run resolves: an explicit `--scope` verbatim, else the
+/// aims themselves — the `included` set `dart analyze <paths>` hands its
+/// server. A wider default is not the oracle's run: a folder inside a
+/// member package is a context of its own under its nearest options file,
+/// so the workspace root's `analyzer: exclude:` does not reach it when the
+/// member has options of its own, and the contexts decide which analyzer
+/// plugins run.
+fn resolve_scope(explicit: Option<AnalyzeScope>) -> AnalyzeScope {
+    explicit.unwrap_or(AnalyzeScope::File)
 }
 
 /// The distinct analysis roots one resident request opens for `targets`: the
-/// package context of every aim (`--scope package`, the default), the aim's
-/// pub workspace root (`--scope workspace`), or the aims themselves
-/// (`--scope file` — the resident server's `included` set is the aim paths,
-/// the universe `dart analyze <paths>` itself opens).
+/// package context of every aim (`--scope package`), the aim's pub
+/// workspace root (`--scope workspace`), or the aims themselves (`--scope
+/// file`, the default — the resident server's `included` set is the aim
+/// paths, the universe `dart analyze <paths>` itself opens).
 ///
 /// Aims sharing a root share the request — and the daemon, which keys on its
 /// roots — so one invocation stays one resident however many aims cover the
@@ -6800,174 +6770,18 @@ mod tests {
         );
     }
 
-    /// The default scope resolves per shape (see [`resolve_scope`]): aims
-    /// — files or directories — whose package context is their workspace
-    /// root — the single-pubspec repo, a workspace root's own package, a
-    /// no-pubspec bare aim — take the file tier, where the package tier
-    /// would root at the whole repo and gain nothing (a directory aim
-    /// then analyzes its own tree, the universe `dart analyze <dir>`
-    /// opens). A pub workspace member's aim (its package tier is
-    /// genuinely narrower) keeps the package tier, alone or mixed with
-    /// whole-repo aims. An explicit `--scope` passes verbatim and never
-    /// re-resolves.
+    /// The default scope is the aims themselves; an explicit `--scope`
+    /// passes verbatim.
     #[test]
-    fn resolve_scope_takes_the_file_tier_for_whole_repo_aims() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().canonicalize().expect("canonical root");
-        let outer = tempfile::tempdir().expect("tempdir");
-        let bare = outer.path().canonicalize().expect("canonical").join("bare");
-        let a = root.join("packages/a");
-        let standalone = root.join("standalone");
-        for package in [&a, &standalone] {
-            fs::create_dir_all(package.join("lib")).expect("mkdir");
-            fs::write(package.join("lib/x.dart"), "").expect("write");
-        }
-        fs::create_dir_all(root.join("tool")).expect("mkdir");
-        fs::write(root.join("tool/main.dart"), "").expect("write");
-        fs::create_dir_all(bare.join("lib")).expect("mkdir");
-        fs::write(bare.join("lib/x.dart"), "").expect("write");
-        fs::write(
-            root.join("pubspec.yaml"),
-            "name: root\nenvironment:\n  sdk: ^3.5.0\nworkspace:\n  - packages/a\n",
-        )
-        .expect("workspace root");
-        fs::write(
-            a.join("pubspec.yaml"),
-            "name: a\nenvironment:\n  sdk: ^3.5.0\nresolution: workspace\n",
-        )
-        .expect("member pubspec");
-        fs::write(standalone.join("pubspec.yaml"), "name: standalone\n").expect("pubspec");
-
-        let resolved = |paths: &[PathBuf]| resolve_targets(paths).expect("targets");
-        // The single-pubspec shape: the file tier.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[standalone.join("lib/x.dart")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File,
-            "a single-pubspec file aim: package == workspace == the repo"
-        );
-        // The workspace root's own package is that shape too: its package
-        // tier roots at the whole workspace.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[root.join("tool/main.dart")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File,
-            "a workspace root's own file aim: the package tier is the whole repo"
-        );
-        // A no-pubspec bare file: the package tier floors at the parent
-        // directory while the file tier is the oracle's own posture.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[bare.join("lib/x.dart")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File
-        );
-        // A member's file keeps the package tier — it is genuinely
-        // narrower than the workspace.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[a.join("lib/x.dart")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::Package,
-            "a member file aim keeps its narrower package tier"
-        );
-        // A single-pubspec directory aim takes the aims tier too — the
-        // package tier would pay the whole repo for one module tree (the
-        // aim directory is what `dart analyze <dir>` passes verbatim).
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(std::slice::from_ref(&standalone)),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File,
-            "a single-pubspec directory aim analyzes its own tree"
-        );
-        // A nested module dir inside it: the same shape one level down.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[standalone.join("lib")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File,
-            "a nested module dir takes the aims tier"
-        );
-        // A mixed file + dir aim set over the same whole-repo shape: the
-        // oracle passes both verbatim, so the closure covers both.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[standalone.join("lib/x.dart"), standalone.clone()]),
-                &mut RootMemo::default(),
-            ),
-            AnalyzeScope::File,
-            "a mixed file + dir aim set over one whole-repo shape fires together"
-        );
-        // A member directory keeps the package tier just the same — the
-        // member package is genuinely narrower than the workspace.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(std::slice::from_ref(&a)),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::Package,
-            "a member directory aim keeps its narrower package tier"
-        );
-        // A no-pubspec bare directory aim: both tiers floor at the aim
-        // itself — firing is the oracle's own posture and changes nothing.
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[bare.join("lib")]),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File
-        );
-        // The workspace root aimed as a directory: firing is harmless —
-        // both tiers root at the identical tree (held end-to-end by the
-        // root-aim byte gates).
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(std::slice::from_ref(&root)),
-                &mut RootMemo::default()
-            ),
-            AnalyzeScope::File,
-            "the workspace root aim fires on the identical-tree shape"
-        );
-        assert_eq!(
-            resolve_scope(
-                None,
-                &resolved(&[standalone.join("lib/x.dart"), a.join("lib/x.dart")]),
-                &mut RootMemo::default(),
-            ),
-            AnalyzeScope::Package,
-            "one member aim beside a whole-repo file aim keeps the package tier"
-        );
-        // An explicit scope passes verbatim on the firing shape.
+    fn resolve_scope_defaults_to_the_aims() {
+        assert_eq!(resolve_scope(None), AnalyzeScope::File);
         for scope in [
             AnalyzeScope::Package,
             AnalyzeScope::Workspace,
             AnalyzeScope::File,
         ] {
             assert_eq!(
-                resolve_scope(
-                    Some(scope),
-                    &resolved(&[standalone.join("lib/x.dart")]),
-                    &mut RootMemo::default(),
-                ),
+                resolve_scope(Some(scope)),
                 scope,
                 "an explicit --scope never re-resolves"
             );

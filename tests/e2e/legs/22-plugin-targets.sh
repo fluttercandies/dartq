@@ -14,6 +14,21 @@
 # an edit, and with no daemon up (the answered-turn record and the
 # library cache), with the plugin sidecar on and off.
 #
+# Beside the workspace sit a package of its own (`ext/`, resolved on its
+# own, no options), a folder whose own options configure the plugin
+# (`tool/`), and a member whose options include a shared file that makes
+# the plugin's rule an error (`packages/q`). A run whose targets build
+# more than one analysis context starts one plugin isolate per context
+# that enables plugins — through the options map the contexts share, a
+# context whose root holds no options file may too — and `dart analyze`
+# stops at the first status that reports nothing analyzing, so it prints
+# the rows of whichever isolate settled first. dartq runs those per run
+# (`racy` below): the output is `dart analyze`'s own, matched against
+# the oracle's runs. Then the same target sets run in orders that leave
+# a daemon or a pooled server over other roots behind — the whole tree
+# before a member, a mixed set before one of its targets — each step
+# matched against the oracle.
+#
 # Needs the real Dart SDK on a verified line (3.12.x or 3.13.x) and that
 # line's analysis_server_plugin in the pub cache; otherwise SKIP.
 
@@ -39,8 +54,12 @@ targets_check() {
   local key
   key="$(printf '%s_' "${targets[@]}" | tr '/ .' '___')"
   local rc=0
-  ( cd "$ws" && "$DARTQ" analyze --format json "$@" ) \
+  ( cd "$ws" && "$DARTQ" analyze --stats --format json "$@" ) \
     >"$EVIDENCE/r22-$id.out" 2>"$EVIDENCE/r22-$id.err" || rc=$?
+  if is_racy "${targets[*]}"; then
+    racy_check "$id" "$what" "$rc" "${targets[@]}"
+    return
+  fi
   assert_eq "$rc" "$(cat "$EVIDENCE/r22-oracle-$key.rc")" "$what: the exit tier matches dart analyze"
   if [ "$exact" = 0 ]; then
     if [ "$(history_rows "$EVIDENCE/r22-$id.out")" = "$(history_rows "$EVIDENCE/r22-oracle-$key.out")" ]; then
@@ -54,6 +73,64 @@ targets_check() {
   else
     bad "$what: the output is dart analyze's, byte for byte" \
       "$(diff <(history_rows "$EVIDENCE/r22-$id.out") <(history_rows "$EVIDENCE/r22-oracle-$key.out") | head -5)"
+  fi
+}
+
+# is_racy "TARGETS" — whether the target set builds several analysis
+# contexts that may each run a plugin isolate ($racy).
+is_racy() {
+  local set
+  for set in "${racy[@]}"; do
+    [ "$set" = "$1" ] && return 0
+  done
+  return 1
+}
+
+# racy_check ID DESCRIPTION RC TARGETS... — a run over targets whose
+# plugin rows `dart analyze` decides by timing: dartq says it ran
+# `dart analyze` per run, and its output is one the oracle gives (the
+# recorded run, else one of two more).
+racy_check() {
+  local id="$1" what="$2" rc="$3"
+  shift 3
+  local per_run=0
+  if grep -q -e 'runs per run' -e 'no resident answer' "$EVIDENCE/r22-$id.err"; then
+    per_run=1
+    ok "$what: dart analyze runs per run"
+  else
+    bad "$what: dart analyze runs per run" "$(head -3 "$EVIDENCE/r22-$id.err")"
+  fi
+  local key try orc
+  key="$(printf '%s_' "$@" | tr '/ .' '___')"
+  cp "$EVIDENCE/r22-oracle-$key.out" "$EVIDENCE/r22-$id-oracle.out"
+  orc="$(cat "$EVIDENCE/r22-oracle-$key.rc")"
+  for try in 1 2 3; do
+    if [ "$rc" = "$orc" ] && rows_match "$EVIDENCE/r22-$id.out" "$EVIDENCE/r22-$id-oracle.out"; then
+      ok "$what: the output is one dart analyze gives (oracle run $try)"
+      return
+    fi
+    [ "$try" = 3 ] && break
+    orc=0
+    ( cd "$ws" && "$dart" analyze --format=json "$@" ) \
+      >"$EVIDENCE/r22-$id-oracle.out" 2>/dev/null || orc=$?
+  done
+  # A run that was `dart analyze` itself prints whichever isolate's rows
+  # settled first: a sample that differs is one more outcome of the
+  # same race.
+  if [ "$per_run" = 1 ]; then
+    ok "$what: the output is dart analyze's own (per run); none of 3 oracle runs printed it — dart analyze varies by timing here"
+  else
+    bad "$what: the output is one dart analyze gives" \
+      "rc $rc vs $orc; $(diff <(history_rows "$EVIDENCE/r22-$id.out") <(history_rows "$EVIDENCE/r22-$id-oracle.out") | head -5)"
+  fi
+}
+
+# rows_match A B — the bytes on 3.13, the row set on 3.12 (see below).
+rows_match() {
+  if [ "$exact" = 0 ]; then
+    [ "$(history_rows "$1")" = "$(history_rows "$2")" ]
+  else
+    cmp -s "$1" "$2"
   fi
 }
 
@@ -97,6 +174,7 @@ environment:
 workspace:
   - packages/m
   - packages/n
+  - packages/q
   - tools/probe
 '
   wf "$ws/analysis_options.yaml" 'analyzer:
@@ -201,7 +279,42 @@ void g() {
 '
   wf "$ws/lib/r.dart" 'var fooRoot = 1;
 '
-  if ! ( cd "$ws" && "$dart" pub get --offline ) >"$EVIDENCE/r22-pubget.log" 2>&1; then
+  # A package of its own below the workspace root: no member, resolved on
+  # its own, no options file — its context reads the root's plugins
+  # through the options map the workspace context registers.
+  wf "$ws/ext/pubspec.yaml" 'name: ext
+environment:
+  sdk: ^3.12.0
+'
+  wf "$ws/ext/lib/e.dart" 'var fooExt = 1;
+int _x() => 0;
+'
+  # A plain folder whose own options configure the plugin.
+  wf "$ws/tool/analysis_options.yaml" 'plugins:
+  probe:
+    path: ../tools/probe
+'
+  wf "$ws/tool/t.dart" 'var fooTool = 1;
+'
+  # A member whose options include a shared file that makes the
+  # plugin's rule an error.
+  wf "$ws/shared.yaml" 'plugins:
+  probe:
+    path: tools/probe
+    diagnostics:
+      no_foo: error
+'
+  wf "$ws/packages/q/pubspec.yaml" 'name: q
+resolution: workspace
+environment:
+  sdk: ^3.12.0
+'
+  wf "$ws/packages/q/analysis_options.yaml" 'include: ../../shared.yaml
+'
+  wf "$ws/packages/q/lib/d.dart" 'var fooQ = 1;
+'
+  if ! { ( cd "$ws" && "$dart" pub get --offline ) && ( cd "$ws/ext" && "$dart" pub get --offline ); } \
+    >"$EVIDENCE/r22-pubget.log" 2>&1; then
     skip "the fixture does not resolve offline (see r22-pubget.log)"
     return
   fi
@@ -222,6 +335,23 @@ void g() {
     "packages/m/lib packages/m/lib/a.dart"
     "packages/m/lib/sub packages/m/lib/a.dart"
     "lib packages/m"
+    "ext"
+    "tool"
+    "packages/q"
+    "packages/q/lib"
+    "packages/q packages/m"
+    "packages/m ext"
+    "packages/m tool"
+    "packages/q/lib packages/m"
+  )
+  # The sets whose targets build several contexts that may each run the
+  # plugin (`.` holds `ext/`, a context of its own).
+  local -a racy=(
+    "."
+    "packages/m/lib/sub packages/m/lib/a.dart"
+    "packages/m ext"
+    "packages/m tool"
+    "packages/q/lib packages/m"
   )
   # The --scope tiers over a folder inside a package and one file.
   local -a scoped=(
@@ -255,6 +385,35 @@ int _e() => 0;
       done
     done
   done
+  # Orders that leave a daemon, or a pooled server, over other roots
+  # behind: the whole tree before a member and a folder inside it, a
+  # mixed set before one of its targets — on the edited tree, every step
+  # against the oracle.
+  local -a orders=(
+    ". packages/m"
+    "packages/m packages/m/lib"
+    "lib_packages/m packages/m"
+    "packages/m_ext packages/m"
+    "packages/q/lib_packages/m packages/q/lib packages/m"
+    "packages/q_packages/m packages/q"
+    "packages/m_tool tool packages/m"
+  )
+  local order step pool
+  for pool in 0 1; do
+    for sidecar in 1 0; do
+      export DARTQ_PLUGIN_SIDECAR="$sidecar" DARTQ_POOL="$pool"
+      for order in "${orders[@]}"; do
+        history_stop
+        for step in $order; do
+          step="${step//_/ }"
+          # shellcheck disable=SC2086
+          targets_check "order-p$pool-sc$sidecar-$(printf '%s' "$order" | tr '/ .' '___')-$(printf '%s' "$step" | tr '/ .' '___')" \
+            "pool $pool, sidecar $sidecar, [$order]: [$step]" $step
+        done
+      done
+    done
+  done
+  unset DARTQ_POOL
   if history_has 'BUG'; then
     bad "no early answer differed and no diff went missing" "$(history_events | grep BUG | tail -3)"
   else

@@ -366,7 +366,7 @@ impl Sidecar {
         self.decision = None;
     }
 
-    fn decide(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<Vec<PathBuf>>) -> Decision {
+    fn decide(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<admit::Nested>) -> Decision {
         if let Some(decision) = &self.decision {
             return decision.clone();
         }
@@ -378,7 +378,7 @@ impl Sidecar {
         decision
     }
 
-    fn admit(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<Vec<PathBuf>>) -> Decision {
+    fn admit(&mut self, roots: &[PathBuf], sdk: &Sdk, nested: Option<admit::Nested>) -> Decision {
         let plan = match admit::admit_with(roots, nested) {
             Ok(None) => return Decision::Idle,
             Ok(Some(plan)) => plan,
@@ -429,7 +429,7 @@ impl Sidecar {
         &mut self,
         roots: &[PathBuf],
         sdk: &Sdk,
-        nested: Option<Vec<PathBuf>>,
+        nested: Option<admit::Nested>,
     ) -> Result<Vec<u8>, NoTag> {
         match self.decide(roots, sdk, nested) {
             Decision::Host { key, .. } => {

@@ -600,6 +600,11 @@ struct Host {
     /// plugin host (its job slot was refused), with the serial the check
     /// left: the next ask delivers it with its own.
     undelivered: Option<(Diff, u64)>,
+    /// How the official server runs analyzer plugins over the roots
+    /// ([`crate::sidecar::admit::plugins`]), with the roots it was read
+    /// for and whether the freshness snapshot told (else a walk did):
+    /// kept until an analyzer input moves.
+    plugins: Option<(Vec<PathBuf>, bool, crate::sidecar::admit::Plugins)>,
     /// What the last ask's re-stat of the pinned inputs read of their
     /// directories: the next one reads only those that moved.
     pinned_listings: crate::pinned::Listings,
@@ -740,6 +745,7 @@ impl Host {
             absorbed: None,
             behind: None,
             undelivered: None,
+            plugins: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
             persisting: None,
@@ -937,10 +943,14 @@ impl Host {
             );
             return Reply::Answer(Answer::NotServed);
         }
-        // One server's plugin isolates analyze every root it holds
-        // (`crate::sidecar::admit::reaches`): roots whose own contexts run
-        // other analyzer plugins never share one.
-        if !joining.is_empty() && !crate::sidecar::admit::same_plugins(&ask.roots, &self.roots()) {
+        // Which contexts run plugins, and which of their isolates
+        // `dart analyze` waits for, move with the roots: a server over
+        // other roots than the ask's — a joiner's, or a set this ask's
+        // roots are only part of — answers for it only when no plugin
+        // runs over either.
+        let mut served = self.roots();
+        served.sort();
+        if ask.roots != served && !self.same_plugins(&ask.roots, &served) {
             note(
                 client,
                 "dartq analyze: the pooled analyzer's roots run other analyzer plugins — running these roots' own analyzer".into(),
@@ -1050,6 +1060,65 @@ impl Host {
             }
         }
         self.analyze_scoped(client, &ask.aims, &ask.roots, ask.face.as_ref())
+    }
+
+    /// Whether no answer over `roots` is proven
+    /// ([`crate::sidecar::admit::Plugins::Unproven`]): which plugin rows
+    /// `dart analyze` reports there depends on timing, so the client runs
+    /// it per run. Read off the freshness snapshot once it is primed (a
+    /// walk before), and kept until an analyzer input moves; the reason
+    /// goes to the client and the events file.
+    fn unproven(&mut self, client: &UnixStream, roots: &[PathBuf]) -> bool {
+        use crate::sidecar::admit;
+
+        let primed = self.freshness.primed();
+        let kept = self
+            .plugins
+            .as_ref()
+            .is_some_and(|(at, told, _)| at == roots && (*told || !primed));
+        if !kept {
+            let nested = primed
+                .then(|| {
+                    admit::nested_in(
+                        self.freshness.snapshot(),
+                        roots,
+                        &self.freshness.plan().links,
+                    )
+                })
+                .flatten();
+            let told = nested.is_some();
+            let nested = nested.unwrap_or_else(|| admit::nested_options(roots));
+            self.plugins = Some((roots.to_vec(), told, admit::plugins(roots, &nested)));
+        }
+        let Some((_, _, admit::Plugins::Unproven(why))) = &self.plugins else {
+            return false;
+        };
+        let line = format!("dartq analyze: no resident answer: {why}");
+        self.files.event(&line);
+        note(client, line);
+        true
+    }
+
+    /// [`crate::sidecar::admit::same_plugins`] of an ask's roots and the
+    /// served ones, the served snapshot read for what lies below roots it
+    /// covers (a walk for the others).
+    fn same_plugins(&self, asked: &[PathBuf], served: &[PathBuf]) -> bool {
+        use crate::sidecar::admit;
+
+        let free = |roots: &[PathBuf]| {
+            let covered = roots.iter().all(|root| served.contains(root));
+            let nested = (covered && self.freshness.primed())
+                .then(|| {
+                    admit::nested_in(
+                        self.freshness.snapshot(),
+                        roots,
+                        &self.freshness.plan().links,
+                    )
+                })
+                .flatten();
+            admit::plugin_free_with(roots, nested)
+        };
+        free(asked) && free(served)
     }
 
     /// Writes the roots the live server analyzes for the clients
@@ -1268,6 +1337,10 @@ impl Host {
     }
 
     fn analyze(&mut self, client: &UnixStream, aims: &[crate::Aim], face: Option<&Face>) -> Reply {
+        let roots = self.roots();
+        if self.unproven(client, &roots) {
+            return Reply::Answer(Answer::NotServed);
+        }
         if let Some(wire) = self.record_probe(aims, face) {
             return Reply::Wire(wire);
         }
@@ -2013,6 +2086,15 @@ impl Host {
         if missed {
             self.files
                 .event("dartq analyze: BUG: the analyzer missed a freshness diff; it restarts");
+        }
+        // The contexts move only with an analyzer input.
+        if diff.inputs {
+            self.plugins = None;
+        }
+        if self.unproven(client, &roots) {
+            // The diff reached no server: none is left to miss it.
+            self.stop(Stop::Rebuild);
+            return Err(Answer::NotServed);
         }
         let pinned = pinned.or_else(|| {
             (live && self.freshness.primed())

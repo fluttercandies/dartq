@@ -275,6 +275,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serve the targets as `dart analyze` hands them to its server, the
   pooled daemon takes no root whose plugins differ from its own, and the
   IDE route refuses such targets.
+- `dartq analyze` over targets whose run builds more than one analysis
+  context that may run analyzer plugins now runs `dart analyze` per run,
+  where it reported the plugin rows of every context, or of none: the
+  official server starts one plugin isolate per context whose options
+  enable plugins — a context reads them through the options map every
+  context shares, so a package of its own below the workspace root, or a
+  folder target beside a member package, runs the root's plugins too —
+  and `dart analyze` stops at the first status that reports nothing
+  analyzing, printing the rows of whichever isolate finished first. The
+  resident server, its plugin sidecar, the pooled daemon, the
+  answered-turn record, the library cache and the IDE route now serve
+  only runs that build one context (or run no plugin at all), read for
+  the package configs and `BUILD.gn` files below the targets; a pooled
+  daemon or an IDE session over other roots than a run's answers it only
+  when no plugin runs over either, and `--stats` names why a run went
+  per run. The results no longer depend on which runs came before.
+- `dartq analyze <folder inside a member package>` and
+  `dartq analyze <file of a member package>` analyze the targets as
+  `dart analyze` hands them to its server, by default (`--scope file`;
+  was `--scope package`): the package's root skewed what the folder's
+  context reads — a member whose own options do not include the
+  workspace root's no longer drops the files the root's
+  `analyzer: exclude:` names, which `dart analyze <folder>` reports.
+  `--scope package` and `--scope workspace` remain for runs that share a
+  wider server.
 - A resident daemon whose ask could not take its job slot (the wait
   timed out, or the host stayed short of memory) no longer restarts its
   analysis server on the next ask, logging a missed diff as a bug: the

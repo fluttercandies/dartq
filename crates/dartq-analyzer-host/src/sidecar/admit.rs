@@ -35,11 +35,13 @@
 //! Anything else refuses with the reason, and the main server keeps
 //! running the plugins as `dart analyze` does.
 //!
-//! Roots none of whose contexts enables plugins ([`reaches`]: a folder
+//! Roots over which no plugin isolate starts ([`plugins`]: a folder
 //! inside a package, under options that configure them, is a context of
 //! its own whose root does not hold that options file) admit nothing:
 //! `dart analyze` runs no plugin over them, and neither does the
-//! sidecar.
+//! sidecar. Roots whose run builds more than one context are unproven
+//! and refuse: which isolate's rows `dart analyze` reports there depends
+//! on timing.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -92,38 +94,43 @@ pub(crate) fn admit(roots: &[PathBuf]) -> Result<Option<Plan>, String> {
     admit_with(roots, None)
 }
 
-/// [`admit`] with the nested options files given (`None`: walked for).
+/// [`admit`] with what the walk under the roots finds given (`None`:
+/// walked for).
 pub(crate) fn admit_with(
     roots: &[PathBuf],
-    nested: Option<Vec<PathBuf>>,
+    nested: Option<Nested>,
 ) -> Result<Option<Plan>, String> {
-    // No context of these roots enables plugins (`reaches`): the server
-    // runs none, and neither may the sidecar — unless a nested options
-    // file configures some, whose context is not modeled.
-    if !reaches(roots) {
-        let nested = nested.unwrap_or_else(|| nested_options(roots));
-        return if nested.iter().all(clean) {
-            Ok(None)
-        } else {
-            Err("a nested options file configures plugins under roots that run none".into())
-        };
-    }
+    let nested = nested.unwrap_or_else(|| nested_options(roots));
+    let enabling = match plugins(roots, &nested) {
+        // No plugin isolate starts: neither may the sidecar's — and a
+        // nested options file that configures plugins is not taken off
+        // the main server, where they run as under `dart analyze`.
+        Plugins::None => {
+            return if nested.options.iter().all(clean) {
+                Ok(None)
+            } else {
+                Err("a nested options file configures plugins under roots that run none".into())
+            };
+        }
+        Plugins::Unproven(reason) => return Err(reason),
+        Plugins::One(options) => options,
+    };
     let found = roots
         .iter()
         .map(|root| nearest_options(root))
         .collect::<Result<Vec<_>, _>>()?;
-    let first = found.first().cloned().flatten();
-    if found.iter().any(|other| *other != first) {
+    if found.iter().any(|other| other.as_ref() != Some(&enabling)) {
         return Err("the analysis roots sit under different options files".into());
     }
-    let Some(options) = first else {
-        return Ok(None);
-    };
+    let options = enabling;
     let text = std::fs::read_to_string(&options)
         .map_err(|error| format!("{}: {error}", options.display()))?;
     let map = parse(&text, &options)?;
     let Some(plugins) = map.get("plugins") else {
-        return Ok(None);
+        return Err(format!(
+            "{} enables plugins through an include",
+            options.display()
+        ));
     };
     let plugins = plugins_of(plugins, options.parent().expect("a file has a parent"))?;
     if legacy_plugins(&map) {
@@ -139,8 +146,8 @@ pub(crate) fn admit_with(
     }
     // Each nested file's chain on its own, all at once; the first
     // failure in path order is the reason.
-    let nested = nested.unwrap_or_else(|| nested_options(roots));
     let checked: Vec<Result<(), String>> = nested
+        .options
         .par_iter()
         .filter(|nested| **nested != options)
         .map(|nested| {
@@ -175,25 +182,131 @@ pub(crate) fn admit_with(
     }))
 }
 
-/// Whether the server runs no plugins over `roots`: no options file the
-/// analysis reads configures plugins of either kind — the nearest one
-/// above each root and every nested one under them, include chains
-/// followed — or none of the contexts enables the ones configured
-/// ([`reaches`]) and no nested file configures any. A file that cannot
-/// be read or parsed, or a candidate path that is no file, counts as
-/// configuring them.
+/// Whether the server runs no plugins over `roots` ([`Plugins::None`]):
+/// no options file the analysis reads configures plugins of either kind
+/// — the nearest one above each root and every nested one under them,
+/// include chains followed — or the run's one context enables none of
+/// those configured. A file that cannot be read or parsed, or a
+/// candidate path that is no file, counts as configuring them.
 pub(crate) fn plugin_free(roots: &[PathBuf]) -> bool {
-    if !reaches(roots) {
-        return nested_options(roots).iter().all(clean);
-    }
-    let Ok(nearest) = roots
+    plugin_free_with(roots, None)
+}
+
+/// [`plugin_free`] with what the walk under the roots finds given
+/// (`None`: walked for).
+pub(crate) fn plugin_free_with(roots: &[PathBuf], nested: Option<Nested>) -> bool {
+    let nested = nested.unwrap_or_else(|| nested_options(roots));
+    plugins(roots, &nested) == Plugins::None
+}
+
+/// Whether a server over `a` reports the plugin rows a server over `b`
+/// does: the same roots, or roots over which no plugin runs at all. Any
+/// other pair is not proven: which contexts enable plugins, and which of
+/// their isolates `dart analyze` waits for, move with the `included` set
+/// ([`plugins`]).
+pub(crate) fn same_plugins(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a == b || (plugin_free(a) && plugin_free(b))
+}
+
+/// How the official server runs analyzer plugins over `paths` (canonical
+/// directories and files), handed as its `included` set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Plugins {
+    /// No plugin isolate starts.
+    None,
+    /// The run builds one context, and it enables the plugins this
+    /// options file configures: one isolate, whose rows the run reports.
+    One(PathBuf),
+    /// Anything else, with why: several contexts, each of which may start
+    /// an isolate of its own, legacy plugins, or an options file that
+    /// cannot be read.
+    Unproven(String),
+}
+
+/// [`Plugins`] over `paths`, `nested` what the walk under them finds.
+///
+/// The server starts one plugin isolate per context whose root options
+/// file enables plugins (`PluginWatcher._addPlugins`, its state folder
+/// keyed by the context root), and `dart analyze` stops at the first
+/// `server.status` that reports neither the server nor the plugins
+/// analyzing (`AnalysisServer.analysisFinished`). The plugin status is
+/// one flag the latest isolate notification sets
+/// (`AbstractNotificationManager._setPluginStatus`), so with two
+/// isolates the first one to finish ends the run, the other's rows
+/// missing; which one that is depends on timing. Which contexts enable
+/// plugins is not the root options file's own reading either: the
+/// options map is shared by every context of the collection
+/// (`ContextBuilderImpl._optionsMap`), so a context whose root does not
+/// hold its options file reads the plugins another context's root
+/// registered (`AnalysisDriver.pluginsOptions`). Only a run that builds
+/// one context is proven: [`contexts_of`] locates it, and no folder
+/// under the roots roots another (a package config or a `BUILD.gn` of
+/// its own — `ContextLocator._createContextRoots` — or a nested options
+/// file with legacy plugins, which the locator compares). Its own
+/// registrations are its root and folders below it, so the isolate
+/// starts exactly when the root holds the options file and its chain
+/// configures plugins ([`enables`]).
+pub(crate) fn plugins(paths: &[PathBuf], nested: &Nested) -> Plugins {
+    let clean_all = paths
         .iter()
-        .map(|root| nearest_options(root))
+        .map(|path| nearest_options(path))
         .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
+        .is_ok_and(|nearest| nearest.iter().flatten().all(clean))
+        && nested.options.iter().all(clean);
+    if clean_all {
+        return Plugins::None;
+    }
+    let Some(contexts) = contexts_of(paths) else {
+        return Plugins::Unproven(
+            "a Blaze or GN workspace, an options path that is no file, or workspace members the model does not read"
+                .into(),
+        );
     };
-    nearest.iter().flatten().all(clean) && nested_options(roots).iter().all(clean)
+    let located = |dir: &PathBuf| contexts.iter().any(|context| context.root == *dir);
+    if contexts.len() > 1 || nested.contexts.iter().any(|dir| !located(dir)) {
+        return Plugins::Unproven(
+            "the targets span several analysis contexts, each of which may run its own plugin isolate"
+                .into(),
+        );
+    }
+    let legacy = nested.options.iter().any(|file| {
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| parse(&text, file).ok())
+            .is_none_or(|map| legacy_plugins(&map))
+    });
+    if legacy {
+        return Plugins::Unproven(
+            "a nested options file configures legacy analyzer plugins".into(),
+        );
+    }
+    match contexts.as_slice() {
+        [context] => match enables(&context.root, context.options.as_deref()) {
+            Some(true) => Plugins::One(
+                context
+                    .options
+                    .clone()
+                    .expect("an enabling context has an options file"),
+            ),
+            Some(false) => Plugins::None,
+            None => Plugins::Unproven(
+                "legacy analyzer plugins, or an options file that cannot be read".into(),
+            ),
+        },
+        _ => Plugins::None,
+    }
+}
+
+/// [`plugins`] over `paths`, walked for what lies below them.
+pub(crate) fn plugins_walked(paths: &[PathBuf]) -> Plugins {
+    plugins(paths, &nested_options(paths))
+}
+
+/// Whether the locator builds at most one context for `paths` itself
+/// ([`contexts_of`]) — what [`plugins`] needs beyond the walk below them,
+/// for a few stats and no options chain.
+pub(crate) fn one_context(paths: &[PathBuf]) -> bool {
+    contexts_of(paths).is_some_and(|contexts| contexts.len() <= 1)
 }
 
 /// Whether the options file `file` and its include chain configure no
@@ -526,17 +639,30 @@ fn package_file(config: &Path, uri: &str) -> Option<PathBuf> {
     Some(root.join(lib).join(rest))
 }
 
-/// Every options file under `roots`, through the directories the
-/// analyzer's walk enters (dot-prefixed names skipped) and symlinked
-/// directories followed once — in path order. Real directories are walked
-/// first, in parallel (a real subdirectory of a canonical directory is
-/// canonical under the parent's spelling, so only links pay a
-/// `realpath`, and `d_type` spares a stat per entry); the symlinked
-/// directories they hold follow in path order, each once per canonical
-/// target, until none is new.
-fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
+/// What the context locator reads below a run's roots, as a walk finds
+/// it ([`nested_options`], [`nested_in`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Nested {
+    /// Every options file under the roots, in path order.
+    pub options: Vec<PathBuf>,
+    /// The folders under the roots (a root itself included) holding a
+    /// `.dart_tool/package_config.json` or a `BUILD.gn`: each the root of
+    /// a context of its own, unless the locator rooted one there already.
+    pub contexts: Vec<PathBuf>,
+}
+
+/// [`Nested`] under `roots`, through the directories the analyzer's walk
+/// enters (dot-prefixed names skipped, but a folder's `.dart_tool`
+/// looked into for its package config) and symlinked directories
+/// followed once — in path order. Real directories are walked first, in
+/// parallel (a real subdirectory of a canonical directory is canonical
+/// under the parent's spelling, so only links pay a `realpath`, and
+/// `d_type` spares a stat per entry); the symlinked directories they
+/// hold follow in path order, each once per canonical target, until none
+/// is new.
+pub(crate) fn nested_options(roots: &[PathBuf]) -> Nested {
     let visited = parking_lot::Mutex::new(FxHashSet::default());
-    let mut found = Vec::new();
+    let mut found = Nested::default();
     let mut links: Vec<PathBuf> = roots.iter().filter(|root| root.is_dir()).cloned().collect();
     while !links.is_empty() {
         links.sort();
@@ -550,59 +676,85 @@ fn nested_options(roots: &[PathBuf]) -> Vec<PathBuf> {
                 walked.push((dir, canonical));
             }
         }
-        let (files, more): (Vec<Vec<PathBuf>>, Vec<Vec<PathBuf>>) = walked
+        let (found_now, more): (Vec<Nested>, Vec<Vec<PathBuf>>) = walked
             .par_iter()
             .map(|(dir, canonical)| {
-                let (mut files, mut links) = (Vec::new(), Vec::new());
-                walk(dir, canonical, &visited, &mut files, &mut links);
-                (files, links)
+                let (mut found, mut links) = (Nested::default(), Vec::new());
+                walk(dir, canonical, &visited, &mut found, &mut links);
+                (found, links)
             })
             .unzip();
-        found.extend(files.into_iter().flatten());
+        for nested in found_now {
+            found.options.extend(nested.options);
+            found.contexts.extend(nested.contexts);
+        }
         links = more.into_iter().flatten().collect();
     }
-    found.sort();
+    found.options.sort();
+    found.contexts.sort();
     found
 }
 
-/// The options files [`nested_options`] finds under `roots`, read off a
-/// freshness snapshot that covers them (its walk enters the same
-/// directories and records every `.yaml` file). `None` when the snapshot
-/// cannot tell: an options file under a symlinked directory's target
-/// outside the roots (the walk records it under the target's spelling),
-/// or a directory under that name.
+/// [`Nested`] under `roots`, read off a freshness snapshot that covers
+/// them: its walk enters the same directories and records every `.yaml`
+/// file, every `BUILD.gn` and every folder's
+/// `.dart_tool/package_config.json`. `None` when the snapshot cannot
+/// tell: a file under a symlinked directory's target outside the roots
+/// (the walk records it under the target's spelling), or a directory
+/// under an options file's name.
 pub(crate) fn nested_in(
     snapshot: &crate::snapshot::Snapshot,
     roots: &[PathBuf],
     links: &[(PathBuf, PathBuf)],
-) -> Option<Vec<PathBuf>> {
-    let mut found = Vec::new();
+) -> Option<Nested> {
+    let mut found = Nested::default();
+    let under = |path: &Path| roots.iter().any(|root| path.starts_with(root));
     for (path, _) in snapshot.entries() {
         let mut components = path.components().rev();
-        let last = components.next();
+        let last = components.next().map(|last| last.as_os_str());
         if components.any(|part| part.as_os_str() == OPTIONS) {
             return None;
         }
-        if last.is_none_or(|last| last.as_os_str() != OPTIONS) {
+        let context = match last {
+            Some(name) if name == OPTIONS => None,
+            Some(name) if name == "BUILD.gn" => path.parent(),
+            Some(name) if name == "package_config.json" => {
+                match path
+                    .parent()
+                    .filter(|dir| dir.file_name().is_some_and(|name| name == ".dart_tool"))
+                    .and_then(Path::parent)
+                {
+                    Some(dir) => Some(dir),
+                    None => continue,
+                }
+            }
+            _ => continue,
+        };
+        let marked = context.unwrap_or(path);
+        if !under(marked) {
+            if links.iter().any(|(target, _)| path.starts_with(target)) {
+                return None;
+            }
             continue;
         }
-        if roots.iter().any(|root| path.starts_with(root)) {
-            found.push(path.to_path_buf());
-        } else if links.iter().any(|(target, _)| path.starts_with(target)) {
-            return None;
+        match context {
+            Some(dir) => found.contexts.push(dir.to_path_buf()),
+            None => found.options.push(path.to_path_buf()),
         }
     }
+    found.contexts.sort();
+    found.contexts.dedup();
     Some(found)
 }
 
 /// One real directory (`canonical` its canonical spelling, already
-/// visited): its options files into `found`, its real subdirectories in
+/// visited): what it holds into `found`, its real subdirectories in
 /// parallel, its symlinked ones into `links` for the next round.
 fn walk(
     dir: &Path,
     canonical: &Path,
     visited: &parking_lot::Mutex<FxHashSet<PathBuf>>,
-    found: &mut Vec<PathBuf>,
+    found: &mut Nested,
     links: &mut Vec<PathBuf>,
 ) {
     use rayon::prelude::*;
@@ -611,14 +763,23 @@ fn walk(
         return;
     };
     let mut dirs = Vec::new();
+    let mut context = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
+        if name == ".dart_tool" {
+            context |= entry.path().join("package_config.json").is_file();
+            continue;
+        }
         if name.as_encoded_bytes().first() == Some(&b'.') {
             continue;
         }
         let path = entry.path();
         if name == OPTIONS {
-            found.push(path);
+            found.options.push(path);
+            continue;
+        }
+        if name == "BUILD.gn" {
+            context = true;
             continue;
         }
         match entry.file_type() {
@@ -641,16 +802,20 @@ fn walk(
             }
         }
     }
-    let nested: Vec<(Vec<PathBuf>, Vec<PathBuf>)> = dirs
+    if context {
+        found.contexts.push(dir.to_path_buf());
+    }
+    let nested: Vec<(Nested, Vec<PathBuf>)> = dirs
         .par_iter()
         .map(|(dir, real)| {
-            let (mut files, mut links) = (Vec::new(), Vec::new());
-            walk(dir, real, visited, &mut files, &mut links);
-            (files, links)
+            let (mut found, mut links) = (Nested::default(), Vec::new());
+            walk(dir, real, visited, &mut found, &mut links);
+            (found, links)
         })
         .collect();
-    for (files, more) in nested {
-        found.extend(files);
+    for (nested, more) in nested {
+        found.options.extend(nested.options);
+        found.contexts.extend(nested.contexts);
         links.extend(more);
     }
 }
@@ -699,72 +864,12 @@ pub(crate) fn blank(text: &str, key: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether the official server, handed `paths` (canonical directories
-/// and files) as its `included` set, runs analyzer plugins: whether a
-/// context root its locator builds for them enables any. `true` whenever
-/// the answer is not proven, which keeps the plugins where they ran.
-///
-/// The server starts a context's plugin isolate from the context root's
-/// options file read through the context's own options map
-/// (`AnalysisDriver.pluginsOptions`: `getAnalysisOptionsForFile` of that
-/// file), and the map only holds folders under the context root, so the
-/// `plugins:` of an options file outside the root are not that
-/// context's. Which root a path gets is `ContextLocator._locateRoots`':
-///
-/// * the paths are taken shortest first (`_uniqueSortedPaths`), the
-///   folders before the files;
-/// * a folder that is a pub workspace member (its pubspec declares
-///   `resolution: workspace` and the workspace root lists it) gets the
-///   workspace root's context, those first;
-/// * any other folder — the workspace root itself among them — gets a
-///   context rooted at itself, unless a root built before it contains it
-///   under the same options file, package config and workspace root;
-/// * a file gets such a containing root too, else one at the deepest of
-///   its options file's folder and its workspace root.
-///
-/// Once one context enables plugins, the isolate analyzes every
-/// `included` path (`PluginIsolate._updatePluginRoots`), so the rows a
-/// run reports are the union's. Legacy `analyzer: plugins:` are read off
-/// the options file directly, under any root: they are unproven.
-/// Nested contexts (another package config below a root) are not
-/// modeled: the admission refuses every nested options file that
-/// configures plugins, and the main server then runs them as
-/// `dart analyze` does.
-pub(crate) fn reaches(paths: &[PathBuf]) -> bool {
-    plugin_contexts(paths).is_none_or(|enabling| !enabling.is_empty())
-}
-
-/// Whether the official server runs the same plugins over `a` as over
-/// `b` ([`plugin_contexts`]); unproven counts as the same.
-pub(crate) fn same_plugins(a: &[PathBuf], b: &[PathBuf]) -> bool {
-    a == b
-        || match (plugin_contexts(a), plugin_contexts(b)) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-}
-
-/// The options files whose plugins the official server runs over `paths`
-/// ([`reaches`]): one per context that enables them, sorted — the plugin
-/// isolates it starts. `None` when unproven (legacy plugins among them).
-pub(crate) fn plugin_contexts(paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let mut enabling: Vec<PathBuf> = contexts_of(paths)?
-        .into_iter()
-        .filter(|context| context.enabled)
-        .filter_map(|context| context.options)
-        .collect();
-    enabling.sort();
-    enabling.dedup();
-    Some(enabling)
-}
-
-/// One context root the model built: its folder, how its location reads
-/// (options file, package config) and whether it enables plugins.
+/// One context root the model built: its folder and how its location
+/// reads (options file, package config).
 struct Context {
     root: PathBuf,
     options: Option<PathBuf>,
     config: Option<PathBuf>,
-    enabled: bool,
 }
 
 /// What `ContextLocator._contextRootLocation` reads for `dir`: the
@@ -797,8 +902,11 @@ fn workspace_root(config: &Path) -> &Path {
 }
 
 /// Whether a context rooted at `root` whose options file is `options`
-/// enables plugins; `None` when its include chain cannot be read or
-/// configures legacy plugins, which every context runs.
+/// enables plugins when it is the run's only context: the options map
+/// then holds its root and folders below it only, so the options file
+/// reads its own plugins exactly when the root holds it. `None` when
+/// its include chain cannot be read or configures legacy plugins, which
+/// every context runs.
 fn enables(root: &Path, options: Option<&Path>) -> Option<bool> {
     let Some(options) = options else {
         return Some(false);
@@ -838,8 +946,23 @@ fn member(dir: &Path, root: &Path) -> Option<bool> {
     Some(workspace_members(root)?.contains(dir))
 }
 
-/// The context roots `ContextLocator` builds for `paths` ([`reaches`]),
-/// `None` when unproven.
+/// The context roots `ContextLocator._locateRoots` builds for `paths`
+/// (canonical directories and files) — not the ones its walk below them
+/// adds ([`Nested::contexts`]) — `None` when unproven:
+///
+/// * the paths are taken shortest first (`_uniqueSortedPaths`), the
+///   folders before the files;
+/// * a folder that is a pub workspace member (its pubspec declares
+///   `resolution: workspace` and the workspace root lists it) gets the
+///   workspace root's context, those first;
+/// * any other folder — the workspace root itself among them — gets a
+///   context rooted at itself, unless a root built before it contains it
+///   under the same options file, package config and workspace root;
+/// * a file gets such a containing root too, else one at the deepest of
+///   its options file's folder and its workspace root.
+///
+/// Legacy `analyzer: plugins:` in a context's options chain are
+/// unproven.
 fn contexts_of(paths: &[PathBuf]) -> Option<Vec<Context>> {
     let mut paths: Vec<&PathBuf> = paths.iter().collect();
     paths.sort();
@@ -866,12 +989,10 @@ fn contexts_of(paths: &[PathBuf]) -> Option<Vec<Context>> {
             continue;
         }
         let (options, config) = location(&root)?;
-        let enabled = enables(&root, options.as_deref())?;
         contexts.push(Context {
             root,
             options,
             config,
-            enabled,
         });
     }
     // A root built earlier that contains `path` under the same location
@@ -888,12 +1009,10 @@ fn contexts_of(paths: &[PathBuf]) -> Option<Vec<Context>> {
         if member || covers(&contexts, dir, &options, &config) {
             continue;
         }
-        let enabled = enables(dir, options.as_deref())?;
         contexts.push(Context {
             root: dir.clone(),
             options,
             config,
-            enabled,
         });
     }
     for file in files {
@@ -912,12 +1031,10 @@ fn contexts_of(paths: &[PathBuf]) -> Option<Vec<Context>> {
         .flatten()
         .max_by_key(|dir| dir.components().count())
         .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
-        let enabled = enables(&root, options.as_deref())?;
         contexts.push(Context {
             root,
             options,
             config,
-            enabled,
         });
     }
     Some(contexts)
@@ -1429,16 +1546,21 @@ mod tests {
         }
     }
 
-    /// The official runs `reaches` models, over a pub workspace whose
-    /// root options configure a plugin: a member package, the workspace
-    /// root and a file run it; a folder inside a package (the root's
-    /// own `lib` too) runs none, unless another target in the run builds
-    /// a context that does — a file elsewhere, the member itself — or
-    /// the folder holds its own options file.
+    /// How `plugins` reads the official runs over a pub workspace whose
+    /// root options configure a plugin: one context that holds the
+    /// options file runs it (a member package, the workspace root, a
+    /// file); a folder inside a package (the root's own `lib` too) is a
+    /// context of its own that runs none, unless it holds its own
+    /// options file; two contexts are unproven — each may start an
+    /// isolate, through the options map they share — and so is a folder
+    /// under the roots with its own package config.
     #[test]
-    fn reaches_follows_the_context_roots_dart_analyze_builds() {
+    fn plugins_follow_the_context_roots_dart_analyze_builds() {
         let (_dir, root) = tree(&[
-            ("pubspec.yaml", "name: ws\nworkspace:\n  - packages/m\n"),
+            (
+                "pubspec.yaml",
+                "name: ws\nworkspace:\n  - packages/m\n  - packages/n\n",
+            ),
             (
                 "analysis_options.yaml",
                 "plugins:\n  p:\n    path: tools/p\n",
@@ -1458,42 +1580,56 @@ mod tests {
             ("tool/t.dart", ""),
         ]);
         let at = |paths: &[&str]| paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
-        for (paths, runs) in [
-            (&["."][..], true),
-            (&["packages/m"], true),
-            (&["packages/m/lib/a.dart"], true),
-            (&["lib/r.dart"], true),
-            (&["packages/m/lib"], false),
-            (&["packages/m/lib/sub"], false),
-            (&["lib"], false),
-            (&["packages/m/lib", "packages/m/lib/sub"], false),
+        let of = |paths: &[&str]| {
+            let paths = at(paths);
+            plugins(&paths, &nested_options(&paths))
+        };
+        let one = |file: &str| Plugins::One(root.join(file));
+        let several = || {
+            Plugins::Unproven(
+                "the targets span several analysis contexts, each of which may run its own plugin isolate"
+                    .into(),
+            )
+        };
+        for (paths, expected) in [
+            (&["."][..], one("analysis_options.yaml")),
+            (&["packages/m"], one("analysis_options.yaml")),
+            (&["packages/m/lib/a.dart"], one("analysis_options.yaml")),
+            (&["lib/r.dart"], one("analysis_options.yaml")),
+            (&["packages/m/lib"], Plugins::None),
+            (&["packages/m/lib/sub"], Plugins::None),
+            (&["lib"], Plugins::None),
+            (&["packages/m/lib", "packages/m/lib/sub"], Plugins::None),
             // A file under a folder target shares the folder's context.
-            (&["packages/m/lib", "packages/m/lib/a.dart"], false),
-            (&["packages/m/lib/sub", "packages/m/lib/a.dart"], true),
-            (&["lib", "packages/m/lib/a.dart"], true),
-            (&["packages/m/lib", "packages/m"], true),
-            (&["lib/r.dart", "packages/m/lib"], true),
+            (&["packages/m/lib", "packages/m/lib/a.dart"], Plugins::None),
+            (
+                &["packages/m/lib", "packages/m"],
+                one("analysis_options.yaml"),
+            ),
+            // Two contexts: the folder's reads the root's plugins through
+            // the options map the file's context registered.
+            (&["packages/m/lib/sub", "packages/m/lib/a.dart"], several()),
+            (&["lib", "packages/m/lib/a.dart"], several()),
+            (&["lib/r.dart", "packages/m/lib"], several()),
+            (&["tool", "packages/m"], several()),
             // A member with options of its own including the root's: the
             // member folder's context is the workspace root's, a file's
             // the member's own, which holds the file; a folder inside it
             // holds neither.
-            (&["packages/n"], true),
-            (&["packages/n/lib/c.dart"], true),
-            (&["packages/n/lib"], false),
+            (&["packages/n"], one("analysis_options.yaml")),
+            (
+                &["packages/n/lib/c.dart"],
+                one("packages/n/analysis_options.yaml"),
+            ),
+            (&["packages/n/lib"], Plugins::None),
             // A folder holding its own options file.
-            (&["tool"], true),
+            (&["tool"], one("tool/analysis_options.yaml")),
         ] {
-            assert_eq!(reaches(&at(paths)), runs, "{paths:?}");
+            assert_eq!(of(paths), expected, "{paths:?}");
         }
-        // Which plugins: the contexts' own options files.
-        assert_eq!(
-            plugin_contexts(&at(&["tool", "packages/m"])),
-            Some(vec![
-                root.join("analysis_options.yaml"),
-                root.join("tool/analysis_options.yaml")
-            ])
-        );
-        assert!(same_plugins(
+        assert!(same_plugins(&at(&["packages/m"]), &at(&["packages/m"])));
+        assert!(same_plugins(&at(&["packages/m/lib"]), &at(&["lib"])));
+        assert!(!same_plugins(
             &at(&["packages/m/lib/a.dart"]),
             &at(&["packages/m"])
         ));
@@ -1501,24 +1637,82 @@ mod tests {
             &at(&["packages/m/lib"]),
             &at(&["packages/m"])
         ));
-        assert!(!same_plugins(&at(&["tool/t.dart"]), &at(&["."])));
+        // A folder below the roots with its own package config roots a
+        // context of its own (a package outside the workspace, or a
+        // member's stale resolution).
+        std::fs::create_dir_all(root.join("ext/.dart_tool")).expect("mkdir");
+        std::fs::write(root.join("ext/.dart_tool/package_config.json"), "{}").expect("write");
+        assert_eq!(of(&["."]), several());
+        assert_eq!(of(&["packages/m"]), one("analysis_options.yaml"));
+        assert_eq!(of(&["ext"]), Plugins::None);
+        std::fs::create_dir_all(root.join("packages/m/.dart_tool")).expect("mkdir");
+        std::fs::write(root.join("packages/m/.dart_tool/package_config.json"), "{}")
+            .expect("write");
+        std::fs::remove_dir_all(root.join("ext")).expect("rm");
+        assert_eq!(of(&["."]), several());
+        // Its own package config makes the member a workspace of its own,
+        // rooted at itself, away from the options file.
+        assert_eq!(of(&["packages/m"]), Plugins::None);
+        std::fs::remove_dir_all(root.join("packages/m/.dart_tool")).expect("rm");
+        // So does a `BUILD.gn`.
+        std::fs::write(root.join("packages/m/lib/BUILD.gn"), "").expect("write");
+        assert_eq!(of(&["packages/m"]), several());
+        std::fs::remove_file(root.join("packages/m/lib/BUILD.gn")).expect("rm");
         // Legacy plugins are unproven: they run under any root.
         std::fs::write(
             root.join("analysis_options.yaml"),
             "analyzer:\n  plugins: [x]\n",
         )
         .expect("write");
-        assert!(reaches(&at(&["packages/m/lib"])));
-        assert_eq!(plugin_contexts(&at(&["packages/m/lib"])), None);
-        // No plugins: nothing runs anywhere.
+        assert!(matches!(of(&["packages/m/lib"]), Plugins::Unproven(_)));
+        // No plugins: nothing runs anywhere, whatever the contexts.
         std::fs::write(root.join("analysis_options.yaml"), "linter: {}\n").expect("write");
-        assert!(!reaches(&at(&["."])));
+        std::fs::write(root.join("tool/analysis_options.yaml"), "linter: {}\n").expect("write");
+        assert_eq!(of(&["."]), Plugins::None);
+        assert_eq!(of(&["tool", "packages/m"]), Plugins::None);
         assert!(plugin_free(&at(&["packages/m/lib"])));
     }
 
-    /// Roots whose contexts run no plugins admit nothing and are plugin
-    /// free, though the options above them configure some; a nested
-    /// options file that configures plugins under them refuses.
+    /// The snapshot's reading of what lies below the roots is the walk's:
+    /// the options files, and the folders holding a package config or a
+    /// `BUILD.gn`.
+    #[test]
+    fn the_snapshot_finds_what_the_walk_finds() {
+        let (_dir, root) = tree(&[
+            ("pubspec.yaml", "name: ws\n"),
+            ("analysis_options.yaml", "linter: {}\n"),
+            (".dart_tool/package_config.json", "{}"),
+            ("lib/a.dart", ""),
+            ("ext/pubspec.yaml", "name: ext\n"),
+            ("ext/.dart_tool/package_config.json", "{}"),
+            ("ext/lib/analysis_options.yaml", "linter: {}\n"),
+            ("gn/BUILD.gn", ""),
+            ("gn/x.dart", ""),
+            // A package config outside `.dart_tool` roots nothing.
+            ("data/package_config.json", "{}"),
+        ]);
+        let roots = vec![root.clone()];
+        let walked = nested_options(&roots);
+        assert_eq!(
+            walked.contexts,
+            vec![root.clone(), root.join("ext"), root.join("gn")]
+        );
+        assert_eq!(
+            walked.options,
+            vec![
+                root.join("analysis_options.yaml"),
+                root.join("ext/lib/analysis_options.yaml")
+            ]
+        );
+        let snapshot = crate::snapshot::Snapshot::take(&roots, None, &root.join("sdk"));
+        assert_eq!(nested_in(&snapshot, &roots, &[]), Some(walked));
+    }
+
+    /// Roots over which no isolate starts admit nothing and are plugin
+    /// free, though the options above them configure some — and though a
+    /// nested options file configures some too: the context's options
+    /// map never reads it for the root options file. That nested file's
+    /// plugins are left to the main server.
     #[test]
     fn roots_that_run_no_plugins_admit_nothing() {
         let (_dir, root) = tree(&[
@@ -1542,6 +1736,6 @@ mod tests {
         )
         .expect("write");
         assert!(admit(&lib).is_err());
-        assert!(!plugin_free(&lib));
+        assert!(plugin_free(&lib));
     }
 }

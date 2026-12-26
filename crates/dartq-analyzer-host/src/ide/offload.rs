@@ -109,7 +109,7 @@ pub(super) struct Admitted {
 /// line and host build the sidecar serves, and no recorded build failure.
 pub(super) fn admit(
     root: &Path,
-    nested: Option<Vec<PathBuf>>,
+    nested: Option<admit::Nested>,
     sdk: &Sdk,
 ) -> Result<Option<Admitted>, String> {
     let roots = [root.to_path_buf()];

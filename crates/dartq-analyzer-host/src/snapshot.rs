@@ -261,9 +261,11 @@ impl Diff {
 /// Whether a changed non-Dart file can change analysis results: every
 /// `.yaml`/`.yml` (options include chains, pubspec, data-driven fix
 /// files), the `package_config.json` a resolution depends on, the files
-/// named `AndroidManifest.xml` the manifest checks read, and the Blaze
+/// named `AndroidManifest.xml` the manifest checks read, the Blaze
 /// `BUILD` files whose change rebuilds the analysis server's contexts
-/// (`ContextManagerImpl._handleWatchEvent`). Other `.json`/`.xml` —
+/// (`ContextManagerImpl._handleWatchEvent`), and the `BUILD.gn` files
+/// that root contexts of their own (`ContextLocator._createContextRoots`).
+/// Other `.json`/`.xml` —
 /// build output, assets, IDE state — are not inputs.
 fn analyzer_input(path: &Path) -> bool {
     match path.extension().and_then(|ext| ext.to_str()) {
@@ -274,6 +276,7 @@ fn analyzer_input(path: &Path) -> bool {
         Some("json") => path
             .file_name()
             .is_some_and(|name| name == "package_config.json"),
+        Some("gn") => path.file_name().is_some_and(|name| name == "BUILD.gn"),
         Some(_) => false,
         None => path.file_name().is_some_and(|name| name == "BUILD"),
     }
