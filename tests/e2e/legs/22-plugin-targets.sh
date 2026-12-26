@@ -26,8 +26,10 @@
 # (`racy` below): the output is `dart analyze`'s own, matched against
 # the oracle's runs. Then the same target sets run in orders that leave
 # a daemon or a pooled server over other roots behind — the whole tree
-# before a member, a mixed set before one of its targets — each step
-# matched against the oracle.
+# before a member, a mixed set before one of its targets, files of one
+# context in turn (the pooled server of that context holds them all), a
+# file of another context and a `part of <name>` file among them — each
+# step matched against the oracle.
 #
 # Needs the real Dart SDK on a verified line (3.12.x or 3.13.x) and that
 # line's analysis_server_plugin in the pub cache; otherwise SKIP.
@@ -261,6 +263,24 @@ void f() {
   wf "$ws/packages/m/lib/gen/g.dart" 'var fooGen = 1;
 int _g() => 0;
 '
+  # A package resolved on its own inside the excluded folder: the
+  # locator's walk skips the folder, so it roots no context of its own.
+  wf "$ws/packages/m/lib/gen/vendor/pubspec.yaml" 'name: vendor
+environment:
+  sdk: ^3.12.0
+'
+  wf "$ws/packages/m/lib/gen/vendor/.dart_tool/package_config.json" '{"configVersion":2,"packages":[{"name":"vendor","rootUri":"../","packageUri":"lib/","languageVersion":"3.9"}]}'
+  # A library with a `part of <name>` part: the part finds its library
+  # among the files the analyzer knows, so it never joins a pooled
+  # server over other files.
+  wf "$ws/packages/m/lib/named.dart" 'library m_named;
+part '"'"'np.dart'"'"';
+var fooNamed = 1;
+'
+  wf "$ws/packages/m/lib/np.dart" 'part of m_named;
+var fooPart = 1;
+int _p() => 0;
+'
   wf "$ws/packages/n/pubspec.yaml" 'name: n
 resolution: workspace
 environment:
@@ -343,6 +363,9 @@ environment:
     "packages/m ext"
     "packages/m tool"
     "packages/q/lib packages/m"
+    "packages/m/lib/gen/g.dart"
+    "packages/m/lib/np.dart"
+    "packages/m/lib/a.dart lib/r.dart"
   )
   # The sets whose targets build several contexts that may each run the
   # plugin (`.` holds `ext/`, a context of its own).
@@ -397,23 +420,49 @@ int _e() => 0;
     "packages/q/lib_packages/m packages/q/lib packages/m"
     "packages/q_packages/m packages/q"
     "packages/m_tool tool packages/m"
+    "packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart packages/m/lib/gen/g.dart packages/m/lib/a.dart packages/m/lib/a.dart_lib/r.dart packages/n/lib/c.dart packages/m/lib/sub/b.dart packages/m/lib/np.dart packages/m/lib/a.dart"
   )
-  local order step pool
+  local order step pool index at
   for pool in 0 1; do
     for sidecar in 1 0; do
       export DARTQ_PLUGIN_SIDECAR="$sidecar" DARTQ_POOL="$pool"
+      index=0
       for order in "${orders[@]}"; do
+        index=$((index + 1))
+        at=0
         history_stop
         for step in $order; do
+          at=$((at + 1))
           step="${step//_/ }"
           # shellcheck disable=SC2086
-          targets_check "order-p$pool-sc$sidecar-$(printf '%s' "$order" | tr '/ .' '___')-$(printf '%s' "$step" | tr '/ .' '___')" \
+          targets_check "order-p$pool-sc$sidecar-$index-$at-$(printf '%s' "$step" | tr '/ .' '___')" \
             "pool $pool, sidecar $sidecar, [$order]: [$step]" $step
         done
       done
     done
   done
   unset DARTQ_POOL
+  # Files of one context share one pooled server: with no cold probe to
+  # answer first, the files after the first join the server it started
+  # (its plugin host moves with them) — every step the oracle's bytes.
+  local -a files=(packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart packages/m/lib/gen/g.dart)
+  local file started
+  export DARTQ_PLUGIN_SIDECAR=1 DARTQ_CLIENT_PROBE=0
+  history_stop
+  history_clear
+  for file in "${files[@]}" packages/m/lib/a.dart; do
+    targets_check "context-pool-$(printf '%s' "$file" | tr '/ .' '___')" \
+      "one context's files, no cold probe: [$file]" "$file"
+  done
+  started="$(history_events | grep -c 'analyzer pid .* started' || true)"
+  assert_eq "$started" 1 "one context's files share one analysis server"
+  unset DARTQ_CLIENT_PROBE
+  # The package inside the excluded folder roots no context: the member
+  # is one context, answered by the resident server.
+  targets_check context-excluded "a member over an excluded nested package" packages/m
+  assert_not_contains "$(cat "$EVIDENCE/r22-context-excluded.err")" "per run" \
+    "a member over an excluded nested package is answered resident"
+
   if history_has 'BUG'; then
     bad "no early answer differed and no diff went missing" "$(history_events | grep BUG | tail -3)"
   else

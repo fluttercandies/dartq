@@ -213,6 +213,13 @@ pub struct Spec {
     /// default (on). A set switch keys its own daemon.
     #[serde(default)]
     pub plugin_sidecar: Option<bool>,
+    /// A pooled daemon's analysis context: the root `.dart` file aims
+    /// share when they are one context that runs plugins
+    /// ([`crate::sidecar::admit::file_context`]). It keys a pool of its
+    /// own, which only file aims of that context join; `None` is the
+    /// SDK-wide pool.
+    #[serde(default)]
+    pub context: Option<PathBuf>,
 }
 
 impl Spec {
@@ -267,6 +274,10 @@ impl Spec {
             add(&mut hasher, b"pool");
             if let Some(packages) = self.packages.as_deref() {
                 add(&mut hasher, packages.as_os_str().as_encoded_bytes());
+            }
+            if let Some(context) = self.context.as_deref() {
+                add(&mut hasher, b"context");
+                add(&mut hasher, context.as_os_str().as_encoded_bytes());
             }
         } else {
             for root in &self.roots {
@@ -576,6 +587,7 @@ mod tests {
             warm: 0,
             warm_ttl_secs: 0,
             plugin_sidecar: None,
+            context: None,
         };
         let a = spec("/sdks/a", &["/w/a"], true);
         let b = spec("/sdks/a", &["/w/b"], true);
@@ -587,6 +599,21 @@ mod tests {
         assert_ne!(a.dir(), spec("/sdks/b", &["/w/a"], true).dir());
         // Pooled and one-worktree specs of the same roots never collide.
         assert_ne!(a.dir(), spec("/sdks/a", &["/w/a"], false).dir());
+        // A context's pool is its own, whatever files founded it, and no
+        // other context's or the SDK-wide pool's.
+        let context = |root: &str, roots: &[&str]| Spec {
+            context: Some(PathBuf::from(root)),
+            ..spec("/sdks/a", roots, true)
+        };
+        assert_eq!(
+            context("/w/a", &["/w/a/lib/x.dart"]).dir(),
+            context("/w/a", &["/w/a/lib/y.dart"]).dir()
+        );
+        assert_ne!(context("/w/a", &["/w/a/lib/x.dart"]).dir(), a.dir());
+        assert_ne!(
+            context("/w/a", &["/w/a/lib/x.dart"]).dir(),
+            context("/w/b", &["/w/a/lib/x.dart"]).dir()
+        );
     }
 
     /// A pooled spec with an explicit `--packages` override never joins
@@ -609,6 +636,7 @@ mod tests {
             warm: 0,
             warm_ttl_secs: 0,
             plugin_sidecar: None,
+            context: None,
         };
         let mut override_1 = plain.clone();
         override_1.packages = Some(PathBuf::from("/w/a/.dart_tool/package_config.json"));

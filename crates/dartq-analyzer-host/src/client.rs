@@ -213,6 +213,15 @@ pub fn analyze(request: &Request) -> Outcome {
             };
         }
     };
+    let pool = request.pool.is_some();
+    // `.dart` file aims of one context that runs plugins pool in a daemon
+    // of that context: the SDK-wide pool refuses them (its roots would
+    // move the plugins' contexts), and a daemon per aim set would start a
+    // server per edited file.
+    let context = pool
+        .then(|| crate::sidecar::admit::file_context(&roots))
+        .flatten()
+        .filter(|_| !crate::sidecar::admit::plugin_free(&roots));
     let spec = Spec {
         sdk_root: sdk.root.clone(),
         sdk_version: version,
@@ -222,7 +231,7 @@ pub fn analyze(request: &Request) -> Outcome {
         idle_secs: request.idle.as_secs(),
         max_percent: request.max_percent,
         max_concurrent: request.max_concurrent,
-        pool: request.pool.is_some(),
+        pool,
         max_roots: request.pool.unwrap_or(0),
         // The warm posture resolves daemon-side (env over spec over
         // default); the CLI passes the resolved YAML knobs through, `0`
@@ -230,6 +239,7 @@ pub fn analyze(request: &Request) -> Outcome {
         warm: request.warm,
         warm_ttl_secs: request.warm_ttl_secs,
         plugin_sidecar: sidecar_switch(),
+        context,
     };
     #[cfg(unix)]
     {
@@ -286,6 +296,7 @@ fn resident(
     let asked = if spec.pool {
         let mut own = spec.clone();
         own.pool = false;
+        own.context = None;
         if up(&own.dir()) {
             if let Some(outcome) = from_ide(request, spec, &sdk, aims, ide) {
                 return outcome;
@@ -371,6 +382,7 @@ fn resident(
         unserved @ (Ok(Answered::Cooling) | Err(_)) => {
             let mut own = spec.clone();
             own.pool = false;
+            own.context = None;
             direct_drive(&own, &sdk, aims, metrics, unserved.err())
         }
     }
@@ -460,6 +472,7 @@ fn from_ide(
 fn daemon_dirs(spec: &Spec) -> Vec<PathBuf> {
     let mut own = spec.clone();
     own.pool = false;
+    own.context = None;
     let mut dirs = vec![own.dir()];
     if spec.pool {
         dirs.push(spec.dir());
@@ -1737,6 +1750,7 @@ mod tests {
             warm: 0,
             warm_ttl_secs: 0,
             plugin_sidecar: None,
+            context: None,
         };
         let request = direct_lease_request("/repo:a", &spec, 1 << 30, true);
         assert_eq!(

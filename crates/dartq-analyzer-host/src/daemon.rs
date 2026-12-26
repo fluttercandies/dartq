@@ -945,11 +945,31 @@ impl Host {
             .filter(|root| !self.active.iter().any(|(served, _)| served == *root))
             .cloned()
             .collect();
+        // `.dart` file aims of the pool's one context share its server
+        // whichever of them it holds ([`crate::sidecar::admit::file_context`]):
+        // the files of one context are one context however many, so the
+        // refusals below — which guard contexts and plugin isolates moving
+        // with the roots — do not apply.
+        let mut served = self.roots();
+        served.sort();
+        let context = self.spec.context.is_some() && {
+            // A pooled file deleted since is no included path the locator
+            // reads.
+            let mut union: Vec<PathBuf> = served
+                .iter()
+                .filter(|root| root.exists())
+                .cloned()
+                .collect();
+            union.extend(ask.roots.iter().cloned());
+            union.sort();
+            union.dedup();
+            crate::sidecar::admit::file_context(&union) == self.spec.context
+        };
         // A server under the plugin sidecar serves the roots its host was
         // started over; a joiner (another package, or another worktree with
         // its own options file and plugin paths) gets its own daemon, which
         // runs its own sidecar.
-        if !joining.is_empty() && self.sidecar.serving() {
+        if !joining.is_empty() && self.sidecar.serving() && !context {
             note(
                 client,
                 "dartq analyze: the pooled analyzer runs the plugin sidecar over other roots — running these roots' own analyzer".into(),
@@ -961,9 +981,7 @@ impl Host {
         // other roots than the ask's — a joiner's, or a set this ask's
         // roots are only part of — answers for it only when no plugin
         // runs over either.
-        let mut served = self.roots();
-        served.sort();
-        if ask.roots != served && !self.same_plugins(&ask.roots, &served) {
+        if ask.roots != served && !context && !self.same_plugins(&ask.roots, &served) {
             note(
                 client,
                 "dartq analyze: the pooled analyzer's roots run other analyzer plugins — running these roots' own analyzer".into(),
@@ -994,10 +1012,19 @@ impl Host {
             // A server that runs analyzer plugins over the new set
             // restarts over it instead: no status it reports marks a
             // re-analysis' plugin run complete (see `crate::server`).
-            let restart = self.server.as_ref().is_some_and(|server| {
-                server.runs_plugins()
-                    || (!joining.is_empty() && !crate::sidecar::admit::plugin_free(&roots))
-            });
+            // A server under the plugin sidecar over one context's files
+            // keeps running: its plugin host follows the new set.
+            let follow = context
+                && self
+                    .server
+                    .as_ref()
+                    .is_some_and(|server| !server.runs_plugins())
+                && self.sidecar.serving();
+            let restart = !follow
+                && self.server.as_ref().is_some_and(|server| {
+                    server.runs_plugins()
+                        || (!joining.is_empty() && !crate::sidecar::admit::plugin_free(&roots))
+                });
             if restart {
                 self.stop(Stop::Rebuild);
             }
@@ -1029,6 +1056,17 @@ impl Host {
                 let _rebased = self.freshness.check(&roots);
                 self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
             }
+            // The plugin host restarts over the new set and reads it after
+            // the rebase, as the server does; a set that decides another
+            // mode restarts the server, whose overlay is the old mode's.
+            let launch = self.launch.clone();
+            let rerooted = follow
+                && launch
+                    .as_ref()
+                    .is_some_and(|launch| self.sidecar.reroot(&roots, &launch.sdk));
+            if follow && !rerooted {
+                self.stop(Stop::Rebuild);
+            }
             // The served set changed: the server re-analyzes over it.
             let (brake, disk) = (&mut self.brake, &self.disk);
             let outcome = match self.server.as_mut() {
@@ -1045,6 +1083,15 @@ impl Host {
                 self.ask_legs.roots_ms = roots_ms;
                 self.ask_legs.first_pass_ms = first_pass_ms;
             }
+            // The host's rows of the new set replace every plugin row
+            // before this ask's check: the edits it finds then reach a live
+            // host, never a fresh one that may have read the files before.
+            let outcome = match (outcome, launch.as_ref()) {
+                (Ok(()), Some(launch)) if rerooted && self.server.is_some() => {
+                    self.settle_sidecar(launch, client, true)
+                }
+                (outcome, _) => outcome,
+            };
             if let Err(fault) = outcome {
                 return match fault {
                     Fault::Budget { budget, measured } => {
@@ -2419,6 +2466,13 @@ impl Host {
         self.server_pinned = snapshot.map(|snapshot| {
             crate::libcache::workspace::pinned_digest(&pinned_of(&self.spec, snapshot))
         });
+        // The lease sizes on the tree's source bytes ([`Host::lease_slot`]):
+        // a first start knows them from the tree it reads, not only after a
+        // check — without them it borrows the largest analyzer peak of any
+        // workspace.
+        self.source_bytes = self
+            .source_bytes
+            .or_else(|| snapshot.map(crate::snapshot::Snapshot::dart_bytes));
         let overlay = self.sidecar.begin(&roots, &launch.sdk, diff);
         // A server that runs analyzer plugins itself is never protected
         // (see `crate::server`): only the sidecar's overlay, or no
@@ -4896,6 +4950,7 @@ mod tests {
             warm,
             warm_ttl_secs: ttl,
             plugin_sidecar: None,
+            context: None,
         };
         assert_eq!(
             warm_config_with(&spec(0, 0), None, None),
@@ -4992,6 +5047,7 @@ mod tests {
             warm: 0,
             warm_ttl_secs: 0,
             plugin_sidecar: None,
+            context: None,
         }
     }
 

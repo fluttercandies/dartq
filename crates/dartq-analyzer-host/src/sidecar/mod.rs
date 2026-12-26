@@ -536,6 +536,36 @@ impl Sidecar {
         Some(overlay)
     }
 
+    /// Moves the serving host to `roots` — a pooled context's file set
+    /// that changed under the same options file — in the background: a
+    /// fresh host over them, whose rows replace every plugin row at the
+    /// next settle. `false` when the new roots decide another mode or
+    /// key; the caller restarts the main server, whose overlay is the old
+    /// mode's.
+    pub(crate) fn reroot(&mut self, roots: &[PathBuf], sdk: &Sdk) -> bool {
+        self.decision = None;
+        let decided = self.decide(roots, sdk, None);
+        let Some(serving) = self.serving.as_mut() else {
+            return false;
+        };
+        let Decision::Host { plan, key, .. } = decided else {
+            return false;
+        };
+        if plan != serving.plan || key != serving.key {
+            return false;
+        }
+        let included = crate::server::analysis_included(roots);
+        serving.roots.clone_from(&included);
+        self.abandon();
+        if let Some(live) = self.live.take() {
+            live.host.shutdown();
+        }
+        self.broken = None;
+        self.results = None;
+        self.job = Some(self.fresh(&plan, &key, sdk, included));
+        true
+    }
+
     /// Whether [`Sidecar::refresh`] may rebuild the host: an input of the
     /// serving host no longer reads as recorded.
     pub(crate) fn stale(&mut self) -> bool {

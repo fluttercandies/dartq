@@ -635,6 +635,7 @@ mod tests {
             warm: 0,
             warm_ttl_secs: 0,
             plugin_sidecar: None,
+            context: None,
         };
         let files = Files::of(&daemon);
         fs::write(&files.spec, serde_json::to_vec(&spec).expect("spec")).expect("spec file");

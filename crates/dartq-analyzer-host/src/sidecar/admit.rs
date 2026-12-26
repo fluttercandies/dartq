@@ -319,6 +319,42 @@ pub(crate) fn one_context(paths: &[PathBuf]) -> bool {
     contexts_of(paths).is_some_and(|contexts| contexts.len() <= 1)
 }
 
+/// The context root `paths` share when they are `.dart` files the
+/// locator puts into one context, none of them a `part of <name>` file.
+///
+/// Such a set is one context whatever its size: `ContextLocator._locateRoots`
+/// joins a file to a root of the same location (options file, package
+/// config, workspace), adds it to the root's `included` list and walks
+/// nothing, so the options map is `{options file: root}` and the excludes
+/// are the options file's, whichever files of that location are
+/// included. With 3.13's plugins, the effective included paths
+/// (`PluginServer._computeEffectiveIncludedPaths`) are the files
+/// themselves, so the plugin's collection is located the same way. A file's
+/// rows — the server's and the plugin's, each reported only for analyzed
+/// files (`isAnalyzed`, `AbstractNotificationManager._isIncluded`) —
+/// depend on its library and what it imports, not on which other files are
+/// included, except where a `part of <name>` file finds its library among
+/// the files the driver already knows (`PartOfNameFileKind.library`). So a
+/// server over a superset answers a subset with exactly the rows
+/// `dart analyze <subset>` prints. A file this module cannot parse is
+/// refused.
+pub(crate) fn file_context(paths: &[PathBuf]) -> Option<PathBuf> {
+    let dart = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "dart") && path.is_file();
+    if paths.is_empty() || !paths.iter().all(dart) {
+        return None;
+    }
+    let [context] = contexts_of(paths)?.try_into().ok()?;
+    paths
+        .iter()
+        .all(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| crate::libcache::signature::facts(&text, None))
+                .is_some_and(|facts| !facts.part || facts.name.is_none())
+        })
+        .then_some(context.root)
+}
+
 /// Whether the options file `file` and its include chain configure no
 /// plugins of either kind.
 fn clean(file: &PathBuf) -> bool {
@@ -1982,5 +2018,58 @@ mod tests {
                 .contains(&root.join("tool/vendored/x"))
         );
         assert!(matches!(plugins_walked(&roots), Plugins::Unproven(_)));
+    }
+
+    /// `.dart` files the locator puts into one context share its root;
+    /// files of two contexts, a folder, a `part of <name>` file, or a file
+    /// that does not parse do not.
+    #[test]
+    fn files_of_one_location_share_a_context() {
+        let (_dir, root) = tree(&[
+            (
+                "pubspec.yaml",
+                "name: ws\nworkspace:\n  - packages/m\n  - packages/n\n",
+            ),
+            (
+                "analysis_options.yaml",
+                "plugins:\n  p:\n    path: tools/p\n",
+            ),
+            (".dart_tool/package_config.json", "{}"),
+            ("packages/m/pubspec.yaml", MEMBER),
+            ("packages/m/lib/a.dart", "var a = 1;\n"),
+            ("packages/m/lib/sub/b.dart", "part of '../a.dart';\n"),
+            ("packages/m/lib/named.dart", "part of m.named;\n"),
+            ("packages/m/lib/broken.dart", "var = ;\n"),
+            ("packages/n/pubspec.yaml", MEMBER),
+            ("packages/n/analysis_options.yaml", INCLUDE_ROOT_2),
+            ("packages/n/lib/c.dart", "var c = 1;\n"),
+            ("lib/r.dart", "library r;\n"),
+        ]);
+        let at = |paths: &[&str]| paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
+        let shared = Some(root.clone());
+        assert_eq!(file_context(&at(&["packages/m/lib/a.dart"])), shared);
+        assert_eq!(
+            file_context(&at(&[
+                "packages/m/lib/a.dart",
+                "packages/m/lib/sub/b.dart",
+                "lib/r.dart"
+            ])),
+            shared
+        );
+        assert_eq!(
+            file_context(&at(&["packages/n/lib/c.dart"])),
+            Some(root.join("packages/n"))
+        );
+        for paths in [
+            &["packages/m/lib/a.dart", "packages/n/lib/c.dart"][..],
+            &["packages/m/lib"],
+            &["packages/m/lib/a.dart", "packages/m/lib"],
+            &["packages/m/lib/named.dart"],
+            &["packages/m/lib/broken.dart"],
+            &["packages/m/lib/missing.dart"],
+            &["pubspec.yaml"],
+        ] {
+            assert_eq!(file_context(&at(paths)), None, "{paths:?}");
+        }
     }
 }
