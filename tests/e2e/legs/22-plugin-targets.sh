@@ -463,8 +463,8 @@ int _e() => 0;
   # Files of one context share one pooled server: with no cold probe to
   # answer first, the files after the first join the server it started
   # (its plugin host moves with them) — every step the oracle's bytes.
-  # (An excluded file joins too, but on 3.12 its plugin rows are the
-  # server's own: the server restarts with its plugins, see the orders.)
+  # (An excluded file joins too on 3.13; on 3.12, where the server runs
+  # the plugins over such a file, it keeps out of the pool — below.)
   local -a files=(packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart)
   local file started
   export DARTQ_PLUGIN_SIDECAR=1 DARTQ_CLIENT_PROBE=0
@@ -476,6 +476,19 @@ int _e() => 0;
   done
   started="$(history_events | grep -c 'analyzer pid .* started' || true)"
   assert_eq "$started" 1 "one context's files share one analysis server"
+  # An excluded file first: on 3.12 it runs its own server (the plugins
+  # in it), and the files after it still share one server that never
+  # restarts; on 3.13 it shares that server too.
+  local servers=1
+  [ "$exact" = 0 ] && servers=2
+  history_stop
+  history_clear
+  for file in packages/m/lib/gen/g.dart "${files[@]}"; do
+    targets_check "context-excluded-first-$(printf '%s' "$file" | tr '/ .' '___')" \
+      "an excluded file before one context's files: [$file]" "$file"
+  done
+  started="$(history_events | grep -c 'analyzer pid .* started' || true)"
+  assert_eq "$started" "$servers" "an excluded file first leaves one server for the context's files"
   unset DARTQ_CLIENT_PROBE
   # The package inside the excluded folder roots no context: the member
   # is one context, answered by the resident server.

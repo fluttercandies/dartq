@@ -219,7 +219,12 @@ pub fn analyze(request: &Request) -> Outcome {
     // move the plugins' contexts), and a daemon per aim set would start a
     // server per edited file.
     let context = pool
-        .then(|| crate::sidecar::admit::file_context(&roots))
+        .then(|| {
+            crate::sidecar::admit::file_context(
+                &roots,
+                crate::sidecar::build::rooted_collection(&version),
+            )
+        })
         .flatten()
         .filter(|_| !crate::sidecar::admit::plugin_free(&roots));
     let spec = Spec {

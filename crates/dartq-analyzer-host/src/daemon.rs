@@ -963,7 +963,10 @@ impl Host {
             union.extend(ask.roots.iter().cloned());
             union.sort();
             union.dedup();
-            crate::sidecar::admit::file_context(&union) == self.spec.context
+            crate::sidecar::admit::file_context(
+                &union,
+                crate::sidecar::build::rooted_collection(&self.spec.sdk_version),
+            ) == self.spec.context
         };
         // A server under the plugin sidecar serves the roots its host was
         // started over; a joiner (another package, or another worktree with

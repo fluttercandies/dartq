@@ -23,10 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server (were 35–48 s each, with up to three servers; `dart analyze`
   takes 15–34 s per file); the answers stay `dart analyze <files>`'s. A
   part keeps to a server of its own: its plugin rows come from its
-  library's run, which a server holding the library would add. A
-  daemon's first server start books memory by its tree's Dart source
-  size, as later starts do, instead of the largest analyzer peak of any
-  workspace.
+  library's run, which a server holding the library would add. On Dart
+  3.12, so does a file the context root's walk excludes (an
+  `analyzer: exclude:` glob, a dot-named folder): the server runs the
+  plugins over it, and in the shared server it restarted the server for
+  every next file. A daemon's first server start books memory by its
+  tree's Dart source size, as later starts do, instead of the largest
+  analyzer peak of any workspace.
 - An edit answered by a live daemon whose plugin host runs no longer
   waits for the host to re-check every analyzed file against the
   options' `exclude:` globs: a context root's answer for a path never

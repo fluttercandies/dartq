@@ -344,22 +344,33 @@ pub(crate) fn one_context(paths: &[PathBuf]) -> bool {
 /// already knows (`PartOfNameFileKind.library`). So a server over a
 /// superset answers a subset with exactly the rows `dart analyze
 /// <subset>` prints. A file
-/// this module cannot parse is refused.
-pub(crate) fn file_context(paths: &[PathBuf]) -> Option<PathBuf> {
+/// this module cannot parse is refused, and so, when `rooted`
+/// ([`crate::sidecar::build::rooted_collection`]), is a set where the
+/// plugin host's rows may differ from the isolate's
+/// ([`rooted_rows_unproven`]): over such a file the main server runs the
+/// plugins itself and would restart on every new set. Libraries that
+/// pass on their own pass together (each reason is a single target's).
+pub(crate) fn file_context(paths: &[PathBuf], rooted: bool) -> Option<PathBuf> {
     let dart = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "dart") && path.is_file();
     if paths.is_empty() || !paths.iter().all(dart) {
         return None;
     }
     let [context] = contexts_of(paths)?.try_into().ok()?;
-    paths
-        .iter()
-        .all(|path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| crate::libcache::signature::facts(&text, None))
-                .is_some_and(|facts| !facts.part)
-        })
-        .then_some(context.root)
+    let libraries = paths.iter().all(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| crate::libcache::signature::facts(&text, None))
+            .is_some_and(|facts| !facts.part)
+    });
+    // On a line whose plugin isolate collects over the context root, a
+    // file that root's walk does not analyze has the server run the
+    // plugins itself, restarted on every new set: it stays out.
+    let walked = !rooted
+        || context
+            .options
+            .as_deref()
+            .is_none_or(|options| rooted_rows_unproven(paths, options).is_none());
+    (libraries && walked).then_some(context.root)
 }
 
 /// Why a plugin host over `roots` may report other plugin rows than the
@@ -2241,11 +2252,12 @@ mod tests {
             ),
             (
                 "analysis_options.yaml",
-                "plugins:\n  p:\n    path: tools/p\n",
+                "analyzer:\n  exclude:\n    - packages/m/lib/gen/**\nplugins:\n  p:\n    path: tools/p\n",
             ),
             (".dart_tool/package_config.json", "{}"),
             ("packages/m/pubspec.yaml", MEMBER),
             ("packages/m/lib/a.dart", "var a = 1;\n"),
+            ("packages/m/lib/gen/g.dart", "var g = 1;\n"),
             ("packages/m/lib/sub/b.dart", "part of '../a.dart';\n"),
             ("packages/m/lib/named.dart", "part of m.named;\n"),
             ("packages/m/lib/broken.dart", "var = ;\n"),
@@ -2256,15 +2268,20 @@ mod tests {
         ]);
         let at = |paths: &[&str]| paths.iter().map(|path| root.join(path)).collect::<Vec<_>>();
         let shared = Some(root.clone());
-        assert_eq!(file_context(&at(&["packages/m/lib/a.dart"])), shared);
+        assert_eq!(file_context(&at(&["packages/m/lib/a.dart"]), false), shared);
         assert_eq!(
-            file_context(&at(&["packages/m/lib/a.dart", "lib/r.dart"])),
+            file_context(&at(&["packages/m/lib/a.dart", "lib/r.dart"]), true),
             shared
         );
         assert_eq!(
-            file_context(&at(&["packages/n/lib/c.dart"])),
+            file_context(&at(&["packages/n/lib/c.dart"]), true),
             Some(root.join("packages/n"))
         );
+        // An excluded file pools where the plugin isolate collects over
+        // the files (3.13), not where it collects over the context root.
+        let excluded = at(&["packages/m/lib/a.dart", "packages/m/lib/gen/g.dart"]);
+        assert_eq!(file_context(&excluded, false), shared);
+        assert_eq!(file_context(&excluded, true), None);
         for paths in [
             &["packages/m/lib/a.dart", "packages/n/lib/c.dart"][..],
             &["packages/m/lib"],
@@ -2276,7 +2293,7 @@ mod tests {
             &["packages/m/lib/missing.dart"],
             &["pubspec.yaml"],
         ] {
-            assert_eq!(file_context(&at(paths)), None, "{paths:?}");
+            assert_eq!(file_context(&at(paths), false), None, "{paths:?}");
         }
     }
 
