@@ -803,13 +803,20 @@ impl Server {
     /// baseline does not vouch for, as the overlays that replace them:
     /// a file whose baseline stat differs from the one it was read under
     /// is read again, and a file the baseline does not record drops its
-    /// overlay — no diff would ever report its edits. Checks each
-    /// overlay once.
+    /// overlay — no diff would ever report its edits. Each overlay is
+    /// checked until [`Server::overlays_verified`] says the replacements
+    /// reached the server.
     pub(crate) fn verify_overlays(
-        &mut self,
+        &self,
         baseline: &crate::snapshot::Snapshot,
     ) -> Vec<(PathBuf, Option<String>)> {
-        stale_overlays(std::mem::take(&mut self.unverified), baseline)
+        stale_overlays(&self.unverified, baseline)
+    }
+
+    /// The replacements [`Server::verify_overlays`] named are on their way
+    /// to the server: its overlays need no further check.
+    pub(crate) fn overlays_verified(&mut self) {
+        self.unverified.clear();
     }
 
     /// Whether [`Server::changed`] can take `overlays` in place: the
@@ -1206,18 +1213,18 @@ fn split_overlays(
 
 /// [`Server::verify_overlays`] over `unverified`.
 fn stale_overlays(
-    unverified: Vec<(PathBuf, Stat)>,
+    unverified: &[(PathBuf, Stat)],
     baseline: &crate::snapshot::Snapshot,
 ) -> Vec<(PathBuf, Option<String>)> {
     unverified
-        .into_iter()
-        .filter_map(|(path, stat)| match baseline.stat_of(&path) {
-            Some(now) if now == stat => None,
+        .iter()
+        .filter_map(|(path, stat)| match baseline.stat_of(path) {
+            Some(now) if now == *stat => None,
             Some(_) => {
-                let content = std::fs::read_to_string(&path).ok();
-                Some((path, content))
+                let content = std::fs::read_to_string(path).ok();
+                Some((path.clone(), content))
             }
-            None => Some((path, None)),
+            None => Some((path.clone(), None)),
         })
         .collect()
 }
@@ -2571,12 +2578,16 @@ mod tests {
         std::fs::write(&moved, "var moved = 1;\n").expect("rewrite");
         let baseline =
             crate::snapshot::Snapshot::take(&[root.join("pkg")], None, &root.join("sdk"));
-        let stale = stale_overlays(unverified, &baseline);
+        let stale = stale_overlays(&unverified, &baseline);
         assert_eq!(
             stale,
             vec![(moved, Some("var moved = 1;\n".into())), (untracked, None),],
             "the moved file reads again, the untracked one leaves the overlays"
         );
+        // A check whose replacements never reached the server (the ask's
+        // job slot was refused) names them again at the next ask: the
+        // overlays stay to check until `Server::overlays_verified`.
+        assert_eq!(stale_overlays(&unverified, &baseline), stale);
     }
 
     /// The overlay read keeps a file only as the walk saw it: an

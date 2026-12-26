@@ -304,6 +304,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timed out, or the host stayed short of memory) no longer restarts its
   analysis server on the next ask, logging a missed diff as a bug: the
   edits that ask found are handed to the server with the next ask's.
+  So are the files the server was started with whose bytes changed
+  before the ask checked them: the check is made again, where the refused
+  ask dropped it and the server kept answering the start-time bytes.
 - The library cache's per-file facts table (`facts/*.bin`: each file's
   directives and API signature, kept by its stat) is read only by the
   dartq that wrote it: the file now starts with the cache format, the

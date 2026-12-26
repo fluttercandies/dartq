@@ -2128,10 +2128,13 @@ impl Host {
             plan,
             &diff,
         );
-        let (mut edits, moves) = match self.server.as_mut() {
+        // The start overlays are checked against this ask's baseline; the
+        // check holds until the replacements it names reach the server.
+        let verified = self.freshness.primed();
+        let (mut edits, moves) = match self.server.as_ref() {
             Some(server) if !diff.inputs && !linked => {
                 let mut edits = crate::server::read_overlays(&diff.changed);
-                if self.freshness.primed() {
+                if verified {
                     edits.extend(server.verify_overlays(self.freshness.snapshot()));
                 }
                 (edits, crate::server::read_overlays(&moved))
@@ -2162,9 +2165,12 @@ impl Host {
                 && let Err(message) = self.run_slot(client)
             {
                 // Nothing reached the server: the next ask hands it this
-                // diff beside its own.
+                // diff beside its own, and checks the start overlays again.
                 self.undelivered = Some((diff, self.freshness.serial()));
                 return Err(Answer::Budget(message));
+            }
+            if verified && let Some(server) = self.server.as_mut() {
+                server.overlays_verified();
             }
             // The plugin host's own inputs — plugin sources the walk
             // above may not cover — re-stat'ed against its key.
