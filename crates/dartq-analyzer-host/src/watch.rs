@@ -106,6 +106,8 @@ const DIRTY_CAP: usize = 65_536;
 /// walk every request.
 const WAIT_MIN: Duration = Duration::from_millis(10);
 const WAIT_MAX: Duration = Duration::from_secs(1);
+/// How often a barrier asks whether to give up ([`Freshness::quiet`]).
+const ABANDON_POLL: Duration = Duration::from_millis(2);
 
 /// How long a cookie that outlived its own barrier keeps listening: a
 /// straggler's create OR delete event inside this window still proves
@@ -1636,6 +1638,13 @@ impl Freshness {
     /// set left at timeout is cleared so a straggler event can never
     /// resolve a later barrier.
     fn sync(&mut self, bound: Duration) -> Sync {
+        self.sync_unless(bound, || false)
+    }
+
+    /// [`Freshness::sync`] that gives up — as a timeout, its cookies
+    /// kept as late ones — the moment `abandon` says so, asked every
+    /// [`ABANDON_POLL`].
+    fn sync_unless(&mut self, bound: Duration, abandon: impl Fn() -> bool) -> Sync {
         #[cfg(test)]
         if self.injected_journal {
             return Sync::Held;
@@ -1652,11 +1661,18 @@ impl Freshness {
             if cookies.iter().all(|c| !journal.cookies.contains(c)) {
                 break true;
             }
+            if abandon() {
+                break false;
+            }
+            // The condvar waits on the real clock, as the deadline always
+            // did.
+            let wake = deadline.min(Instant::now() + ABANDON_POLL);
             if self
                 .shared
                 .delivered
-                .wait_until(&mut journal, deadline)
+                .wait_until(&mut journal, wake)
                 .timed_out()
+                && Instant::now() >= deadline
             {
                 break false;
             }
@@ -1741,20 +1757,31 @@ impl Freshness {
     /// [`WAIT_MAX`], not the adaptive bound: no answer waits on it (the
     /// daemon asks after the reply), and a tiny tree's bound sits at
     /// [`WAIT_MIN`], below `FSEvents` latency on a loaded host, where it
-    /// would refuse the proof of a tree that held still.
-    pub(crate) fn quiet(&mut self) -> Result<(u64, String), &'static str> {
+    /// would refuse the proof of a tree that held still. The next request
+    /// waits on it, though: `waiting` gives it up the moment one is.
+    pub(crate) fn quiet(
+        &mut self,
+        waiting: impl Fn() -> bool,
+    ) -> Result<(u64, String), &'static str> {
         if !self.primed || self.priming.is_some() {
             return Err("no baseline yet");
         }
         if !self.armed() {
             return Err("the watcher is unarmed");
         }
+        if waiting() {
+            return Err("a request is waiting");
+        }
         #[cfg(target_os = "macos")]
         let since = fsevents::current_event_id();
         #[cfg(not(target_os = "macos"))]
         let since = 0;
-        if self.sync(WAIT_MAX) != Sync::Held {
-            return Err("the sync barrier did not hold");
+        if self.sync_unless(WAIT_MAX, &waiting) != Sync::Held {
+            return Err(if waiting() {
+                "a request is waiting"
+            } else {
+                "the sync barrier did not hold"
+            });
         }
         let cookie = cookie_file(self.seq);
         // inotify arms a new dir's watch only after its first merge: a
@@ -3586,7 +3613,19 @@ mod tests {
         // Spends the arm's covering walk, which `quiet` refuses.
         freshness.check(&tree.roots());
         freshness.wait_ns = 0.0;
-        assert_eq!(freshness.quiet().err(), None);
+        assert_eq!(freshness.quiet(|| false).err(), None);
+        // A request waiting gives the barrier up, before it starts or
+        // while its cookies are in flight; the next barrier holds again.
+        assert_eq!(freshness.quiet(|| true).err(), Some("a request is waiting"));
+        let asked = std::cell::Cell::new(0);
+        let waiting = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let started = Instant::now();
+        assert_eq!(freshness.quiet(waiting).err(), Some("a request is waiting"));
+        assert!(started.elapsed() < WAIT_MAX, "given up, not timed out");
+        assert_eq!(freshness.quiet(|| false).err(), None);
         fs::remove_dir_all(&tree.base).ok();
     }
 

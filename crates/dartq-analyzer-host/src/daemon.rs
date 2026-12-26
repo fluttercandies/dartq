@@ -61,6 +61,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -355,8 +356,13 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     let _ = std::fs::remove_file(&files.gate_wait);
 
     let (tx, rx) = mpsc::channel::<UnixStream>();
+    // The connections accepted and not yet taken: work after a reply
+    // that waits on nothing but itself gives way to them.
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let queued = Arc::clone(&waiting);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            queued.fetch_add(1, Ordering::SeqCst);
             if tx.send(stream).is_err() {
                 break;
             }
@@ -364,6 +370,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     });
 
     let mut host = Host::new(&spec, dir, socket, renderer);
+    host.waiting = Arc::clone(&waiting);
     let idle = Duration::from_secs(spec.idle_secs.max(1));
     // The standby spawns before the first ask is read: its spawn overlaps
     // the client's connect and the ask's freshness walk, and the asking
@@ -392,6 +399,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 .min(dartq_toolchain::ledger::PRESSURE_TICK),
         ) {
             Ok(stream) => {
+                waiting.fetch_sub(1, Ordering::SeqCst);
                 host.answer(stream);
                 last = Instant::now();
                 last_wall = SystemTime::now();
@@ -601,6 +609,9 @@ struct Host {
     /// left and the roots it was taken over: the next ask delivers it
     /// with its own.
     undelivered: Option<(Diff, u64, Vec<PathBuf>)>,
+    /// The connections accepted and not yet answered: the barriers after
+    /// a reply ([`crate::watch::Freshness::quiet`]) give way to them.
+    waiting: Arc<AtomicUsize>,
     /// How the official server runs analyzer plugins over the roots
     /// ([`crate::sidecar::admit::plugins`]), with the roots it was read
     /// for and whether the freshness snapshot told (else a walk did):
@@ -746,6 +757,7 @@ impl Host {
             absorbed: None,
             behind: None,
             undelivered: None,
+            waiting: Arc::new(AtomicUsize::new(0)),
             plugins: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
@@ -1272,7 +1284,12 @@ impl Host {
         };
         match self.early.take() {
             Some(early) => {
-                let settled = Settled::of(&early.wire, &reply, || self.freshness.quiet().err());
+                let waiting = Arc::clone(&self.waiting);
+                let settled = Settled::of(&early.wire, &reply, || {
+                    self.freshness
+                        .quiet(|| waiting.load(Ordering::SeqCst) > 0)
+                        .err()
+                });
                 self.files.event(&format!(
                     "dartq analyze: answered from the library cache ahead of the settle ({} ms; {})",
                     early.ms,
@@ -1745,7 +1762,8 @@ impl Host {
             return;
         }
         let files = server.error_files();
-        let (since, cookie) = match self.freshness.quiet() {
+        let waiting = Arc::clone(&self.waiting);
+        let (since, cookie) = match self.freshness.quiet(|| waiting.load(Ordering::SeqCst) > 0) {
             Ok(quiet) => quiet,
             Err(why) => {
                 self.files
