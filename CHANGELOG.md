@@ -12,16 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `dartq analyze <file>…` over Dart files whose context runs analyzer
-  plugins shares one resident analysis server per context: files of one
-  analysis context (the same context root, options file and package
-  config, none of them a `part of <name>` file) join the server that
-  holds the others, its plugin host following them, where each new file
+  plugins shares one resident analysis server per context: library files
+  of one analysis context (the same context root, options file and
+  package config) join the server that holds the others, its plugin host
+  following them, where each new file
   set started a daemon and an analysis server of its own and waited for
   memory booked at the workspace's largest recorded peak. On a pub
   workspace of 22k libraries with plugins, five files of five packages in
   turn take 13 s for the first and about 4 s for each next one under one
   server (were 35–48 s each, with up to three servers; `dart analyze`
   takes 15–34 s per file); the answers stay `dart analyze <files>`'s. A
+  part keeps to a server of its own: its plugin rows come from its
+  library's run, which a server holding the library would add. A
   daemon's first server start books memory by its tree's Dart source
   size, as later starts do, instead of the largest analyzer peak of any
   workspace.

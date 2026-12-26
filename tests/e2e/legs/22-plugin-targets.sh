@@ -28,8 +28,9 @@
 # a daemon or a pooled server over other roots behind — the whole tree
 # before a member, a mixed set before one of its targets, files of one
 # context in turn (the pooled server of that context holds them all), a
-# file of another context and a `part of <name>` file among them — each
-# step matched against the oracle.
+# file of another context and a `part of <name>` file among them, a
+# library before its part and the other way round — each step matched
+# against the oracle.
 #
 # Needs the real Dart SDK on a verified line (3.12.x or 3.13.x) and that
 # line's analysis_server_plugin in the pub cache; otherwise SKIP.
@@ -281,6 +282,16 @@ var fooNamed = 1;
 var fooPart = 1;
 int _p() => 0;
 '
+  # A library and its part, the part's variable a plugin row: the part's
+  # plugin rows come from its library's run, so it never joins a pooled
+  # server that holds the library (nor the other way round).
+  wf "$ws/packages/m/lib/pa.dart" 'part '"'"'pp.dart'"'"';
+var pa = 1;
+'
+  wf "$ws/packages/m/lib/pp.dart" 'part of '"'"'pa.dart'"'"';
+var fooPp = 1;
+int _pp() => 0;
+'
   wf "$ws/packages/n/pubspec.yaml" 'name: n
 resolution: workspace
 environment:
@@ -421,6 +432,9 @@ int _e() => 0;
     "packages/q_packages/m packages/q"
     "packages/m_tool tool packages/m"
     "packages/m/lib/a.dart packages/m/lib/sub/b.dart lib/r.dart packages/m/lib/gen/g.dart packages/m/lib/a.dart packages/m/lib/a.dart_lib/r.dart packages/n/lib/c.dart packages/m/lib/sub/b.dart packages/m/lib/np.dart packages/m/lib/a.dart"
+    "packages/m/lib/pa.dart packages/m/lib/pp.dart packages/m/lib/pa.dart"
+    "packages/m/lib/pp.dart packages/m/lib/pa.dart packages/m/lib/pp.dart"
+    "packages/m/lib/a.dart packages/m/lib/pp.dart packages/m/lib/pa.dart packages/m/lib/a.dart"
   )
   local order step pool index at
   for pool in 0 1; do
@@ -434,6 +448,10 @@ int _e() => 0;
         for step in $order; do
           at=$((at + 1))
           step="${step//_/ }"
+          # A step no target set above records is recorded here (the
+          # tree is the edited one either way).
+          # shellcheck disable=SC2086
+          [ -f "$EVIDENCE/r22-oracle-$(printf '%s_' $step | tr '/ .' '___').rc" ] || targets_oracle $step
           # shellcheck disable=SC2086
           targets_check "order-p$pool-sc$sidecar-$index-$at-$(printf '%s' "$step" | tr '/ .' '___')" \
             "pool $pool, sidecar $sidecar, [$order]: [$step]" $step

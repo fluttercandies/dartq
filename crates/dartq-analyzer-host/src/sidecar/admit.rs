@@ -319,8 +319,8 @@ pub(crate) fn one_context(paths: &[PathBuf]) -> bool {
     contexts_of(paths).is_some_and(|contexts| contexts.len() <= 1)
 }
 
-/// The context root `paths` share when they are `.dart` files the
-/// locator puts into one context, none of them a `part of <name>` file.
+/// The context root `paths` share when they are `.dart` library files
+/// the locator puts into one context.
 ///
 /// Such a set is one context whatever its size: `ContextLocator._locateRoots`
 /// joins a file to a root of the same location (options file, package
@@ -329,15 +329,22 @@ pub(crate) fn one_context(paths: &[PathBuf]) -> bool {
 /// are the options file's, whichever files of that location are
 /// included. With 3.13's plugins, the effective included paths
 /// (`PluginServer._computeEffectiveIncludedPaths`) are the files
-/// themselves, so the plugin's collection is located the same way. A file's
-/// rows — the server's and the plugin's, each reported only for analyzed
-/// files (`isAnalyzed`, `AbstractNotificationManager._isIncluded`) —
-/// depend on its library and what it imports, not on which other files are
-/// included, except where a `part of <name>` file finds its library among
-/// the files the driver already knows (`PartOfNameFileKind.library`). So a
-/// server over a superset answers a subset with exactly the rows
-/// `dart analyze <subset>` prints. A file this module cannot parse is
-/// refused.
+/// themselves, so the plugin's collection is located the same way. A
+/// library's rows — the server's and the plugin's, each reported only for
+/// analyzed files (`isAnalyzed`, `AbstractNotificationManager._isIncluded`)
+/// — depend on the library, its parts and what it imports, not on which
+/// other files are included: every file is named, so analyzed whatever
+/// the excludes say, and a library's analysis reads its parts through its
+/// own `part` directives. A part is no such file: the plugin isolate runs
+/// a part's rules through its library only once its driver knows that
+/// library (`PluginServer._handleErrorsResult`, `PartFileKind.library`),
+/// which a pooled ask over the library makes it — so the part's plugin
+/// rows would follow which libraries other asks pooled — and a
+/// `part of <name>` part finds its library among the files the driver
+/// already knows (`PartOfNameFileKind.library`). So a server over a
+/// superset answers a subset with exactly the rows `dart analyze
+/// <subset>` prints. A file
+/// this module cannot parse is refused.
 pub(crate) fn file_context(paths: &[PathBuf]) -> Option<PathBuf> {
     let dart = |path: &PathBuf| path.extension().is_some_and(|ext| ext == "dart") && path.is_file();
     if paths.is_empty() || !paths.iter().all(dart) {
@@ -350,7 +357,7 @@ pub(crate) fn file_context(paths: &[PathBuf]) -> Option<PathBuf> {
             std::fs::read_to_string(path)
                 .ok()
                 .and_then(|text| crate::libcache::signature::facts(&text, None))
-                .is_some_and(|facts| !facts.part || facts.name.is_none())
+                .is_some_and(|facts| !facts.part)
         })
         .then_some(context.root)
 }
@@ -2221,9 +2228,10 @@ mod tests {
         assert!(matches!(plugins_walked(&roots), Plugins::Unproven(_)));
     }
 
-    /// `.dart` files the locator puts into one context share its root;
-    /// files of two contexts, a folder, a `part of <name>` file, or a file
-    /// that does not parse do not.
+    /// `.dart` library files the locator puts into one context share its
+    /// root; files of two contexts, a folder, a part (of a URI or of a
+    /// name, alone or beside its library), or a file that does not parse
+    /// do not.
     #[test]
     fn files_of_one_location_share_a_context() {
         let (_dir, root) = tree(&[
@@ -2250,11 +2258,7 @@ mod tests {
         let shared = Some(root.clone());
         assert_eq!(file_context(&at(&["packages/m/lib/a.dart"])), shared);
         assert_eq!(
-            file_context(&at(&[
-                "packages/m/lib/a.dart",
-                "packages/m/lib/sub/b.dart",
-                "lib/r.dart"
-            ])),
+            file_context(&at(&["packages/m/lib/a.dart", "lib/r.dart"])),
             shared
         );
         assert_eq!(
@@ -2266,6 +2270,8 @@ mod tests {
             &["packages/m/lib"],
             &["packages/m/lib/a.dart", "packages/m/lib"],
             &["packages/m/lib/named.dart"],
+            &["packages/m/lib/sub/b.dart"],
+            &["packages/m/lib/a.dart", "packages/m/lib/sub/b.dart"],
             &["packages/m/lib/broken.dart"],
             &["packages/m/lib/missing.dart"],
             &["pubspec.yaml"],
