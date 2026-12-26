@@ -25,6 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   daemon's first server start books memory by its tree's Dart source
   size, as later starts do, instead of the largest analyzer peak of any
   workspace.
+- An edit answered by a live daemon whose plugin host runs no longer
+  waits for the host to re-check every analyzed file against the
+  options' `exclude:` globs: a context root's answer for a path never
+  changes, so the host keeps it. On a 22k-library workspace an edit
+  followed at once by `dartq analyze .` takes about 75 ms (was about
+  620 ms). A library cache save still being written when the next
+  reply's is due skips that save rather than holding the next ask.
 - The IDE route survives new, deleted and renamed Dart files: a query pins
   each file that appeared or vanished since the IDE's analysis server took
   it in, adding it to its context itself instead of waiting on the server's

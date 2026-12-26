@@ -230,6 +230,20 @@ final _dartqServed = <String, ({String key, int changes})>{};
 /// The digest of each entry this process stored, by its key.
 final _dartqStored = <String, String>{};
 
+/// Per context root, whether it analyzes each path asked about: a context
+/// root's `isAnalyzed` reads its included and excluded paths and its
+/// exclude globs, which a root keeps for its life, and the path's spelling
+/// alone — no file — so its answer for a path never changes. A new context
+/// collection brings new roots, with nothing remembered.
+final _dartqAnalyzedBy = Expando<Map<String, bool>>();
+
+/// Whether [context]'s root analyzes [path], remembered
+/// ([_dartqAnalyzedBy]).
+bool _dartqIsAnalyzed(DriverBasedAnalysisContext context, String path) {
+  var root = context.contextRoot;
+  return (_dartqAnalyzedBy[root] ??= {})[path] ??= root.isAnalyzed(path);
+}
+
 /// A marker sent through the scheduler's events: completed when every
 /// event added before it reached the listener.
 final class _DartqMarker {
@@ -1092,11 +1106,10 @@ extension _DartqSettle on PluginServer {
     var libraries = <String>{};
     for (var context in collection.contexts) {
       var driver = context.driver;
-      var root = context.contextRoot;
       var mine = <String>{};
       for (var path in driver.addedFiles.toList()) {
         if (!file_paths.isDart(_resourceProvider.pathContext, path)) continue;
-        if (!root.isAnalyzed(path)) continue;
+        if (!_dartqIsAnalyzed(context, path)) continue;
         var kind = driver.fsState.getFileForPath(path).kind;
         mine.add(switch (kind) {
           PartFileKind(:var library?) => library.file.path,

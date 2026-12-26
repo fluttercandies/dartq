@@ -1774,8 +1774,19 @@ impl Host {
     /// before it settled, so its map holds the rows of the bytes the
     /// keys hash. The same barrier marks the snapshot for the freshness
     /// archive.
+    ///
+    /// The last reply's entries still being written skip this save: the
+    /// next ask does not queue behind that write (the save and its
+    /// barrier run on the ask's worker). A tree whose entries are to be
+    /// dropped waits for it — the write must not put them back.
     fn live_persist(&mut self) {
-        self.join_persisting();
+        let writing = self
+            .persisting
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished());
+        if !writing || self.contradicted.is_some() {
+            self.join_persisting();
+        }
         let due = std::mem::take(&mut self.persist_due);
         let captured = self.capturing.take().map(|capturing| {
             let (digest, serial, (loaded, facts)) = capturing.join();
@@ -1806,6 +1817,12 @@ impl Host {
             return;
         };
         if server.runs_plugins() || self.freshness.plan().roots() != roots.as_slice() {
+            return;
+        }
+        if self.persisting.is_some() {
+            self.files.event(
+                "dartq analyze: library cache not saved (the last reply's entries are still being written)",
+            );
             return;
         }
         let files = server.error_files();
@@ -1964,6 +1981,9 @@ impl Host {
     /// the tree as it stands.
     fn retire(&mut self) {
         self.persist_due |= self.server.is_some();
+        // The last word is no ask's to wait for: the write in flight
+        // first, so this one is not skipped.
+        self.join_persisting();
         self.live_persist();
         self.join_persisting();
         if self.server.is_none()
