@@ -29,8 +29,10 @@
 # before a member, a mixed set before one of its targets, files of one
 # context in turn (the pooled server of that context holds them all), a
 # file of another context and a `part of <name>` file among them, a
-# library before its part and the other way round — each step matched
-# against the oracle.
+# library before its part and the other way round, an excluded file (or
+# one below a dot-named folder, or an excluded folder) before a folder
+# that holds it and the other way round — each step matched against the
+# oracle.
 #
 # Needs the real Dart SDK on a verified line (3.12.x or 3.13.x) and that
 # line's analysis_server_plugin in the pub cache; otherwise SKIP.
@@ -320,6 +322,24 @@ environment:
   wf "$ws/ext/lib/e.dart" 'var fooExt = 1;
 int _x() => 0;
 '
+  # A package resolved on its own, its options excluding a folder and no
+  # plugins: a server pooled over an excluded file of it, a file below a
+  # dot-named folder, or a folder inside it must not report those to a
+  # folder that holds them.
+  wf "$ws/solo/pubspec.yaml" 'name: solo
+environment:
+  sdk: ^3.12.0
+'
+  wf "$ws/solo/analysis_options.yaml" 'analyzer:
+  exclude:
+    - lib/gen/**
+'
+  wf "$ws/solo/lib/s.dart" 'int _s() => 0;
+'
+  wf "$ws/solo/lib/gen/sg.dart" 'int _sg() => 0;
+'
+  wf "$ws/solo/lib/.hidden/h.dart" 'int _h() => 0;
+'
   # A plain folder whose own options configure the plugin.
   wf "$ws/tool/analysis_options.yaml" 'plugins:
   probe:
@@ -344,7 +364,7 @@ environment:
 '
   wf "$ws/packages/q/lib/d.dart" 'var fooQ = 1;
 '
-  if ! { ( cd "$ws" && "$dart" pub get --offline ) && ( cd "$ws/ext" && "$dart" pub get --offline ); } \
+  if ! { ( cd "$ws" && "$dart" pub get --offline ) && ( cd "$ws/ext" && "$dart" pub get --offline ) && ( cd "$ws/solo" && "$dart" pub get --offline ); } \
     >"$EVIDENCE/r22-pubget.log" 2>&1; then
     skip "the fixture does not resolve offline (see r22-pubget.log)"
     return
@@ -435,6 +455,11 @@ int _e() => 0;
     "packages/m/lib/pa.dart packages/m/lib/pp.dart packages/m/lib/pa.dart"
     "packages/m/lib/pp.dart packages/m/lib/pa.dart packages/m/lib/pp.dart"
     "packages/m/lib/a.dart packages/m/lib/pp.dart packages/m/lib/pa.dart packages/m/lib/a.dart"
+    "solo/lib/gen/sg.dart solo/lib/gen solo/lib solo solo/lib/gen/sg.dart"
+    "solo solo/lib/gen/sg.dart solo solo/lib"
+    "solo/lib/.hidden/h.dart solo/lib solo/lib/.hidden/h.dart_solo/lib/s.dart solo"
+    "solo/lib/gen solo/lib solo solo/lib/gen"
+    "solo/lib/s.dart solo/lib/gen/sg.dart solo/lib/s.dart solo/lib"
   )
   local order step pool index at
   for pool in 0 1; do

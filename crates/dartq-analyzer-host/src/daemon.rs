@@ -952,6 +952,16 @@ impl Host {
         // with the roots — do not apply.
         let mut served = self.roots();
         served.sort();
+        if let Some(root) = nested_root(&ask, &served) {
+            note(
+                client,
+                format!(
+                    "dartq analyze: the pooled analyzer holds {}, which may change what a folder target reports — running these roots' own analyzer",
+                    root.display()
+                ),
+            );
+            return Reply::Answer(Answer::NotServed);
+        }
         let context = self.spec.context.is_some() && {
             // A pooled file deleted since is no included path the locator
             // reads.
@@ -3008,6 +3018,51 @@ fn enters_tier2(warm: bool, standby: bool, serving_sdk: bool) -> bool {
 /// evicted list (possibly empty); `None` refuses — the join would need
 /// the primary's or a hot root's place, and `active` is then left
 /// untouched.
+/// A served root of another ask that may change the rows the server
+/// reports under a folder aim of `ask` (its roots stand in for absent
+/// aims, as in `analyze_scoped`). The folder aim reports every analyzed
+/// file below it, and the server analyzes a named file whatever the
+/// excludes say (`ContextRootImpl.isAnalyzed`), so a served file below
+/// the aim that the aim's own walk skips — excluded by a glob, below a
+/// dot-named folder — would add its rows; a file that walk analyzes
+/// anyway ([`crate::sidecar::admit::walk_analyzes`]) is never added by the
+/// locator, so it changes nothing. A served folder below the aim is
+/// walked under exclusions of its own: a glob that matches an included
+/// folder does not apply below it (`_isExcluded`). A served folder above
+/// the aim takes the aim's folder into its context; that context
+/// analyzes no file below the aim the aim's own walk does not unless a
+/// glob matches the served folder itself, which its walk then ignores.
+fn nested_root(ask: &Ask, served: &[PathBuf]) -> Option<PathBuf> {
+    use crate::sidecar::admit::walk_analyzes;
+
+    let dirs: Vec<&PathBuf> = if ask.aims.is_empty() {
+        ask.roots.iter().collect()
+    } else {
+        ask.aims
+            .iter()
+            .filter_map(|aim| match aim {
+                crate::Aim::Dir(dir) => Some(dir),
+                crate::Aim::File(_) => None,
+            })
+            .collect()
+    };
+    served
+        .iter()
+        .filter(|root| !ask.roots.contains(root))
+        .find(|root| {
+            dirs.iter().any(|dir| {
+                if root.starts_with(dir) && root != dir {
+                    !(root.is_file() && walk_analyzes(dir, root))
+                } else if dir.starts_with(root) && root != dir {
+                    !walk_analyzes(root, root)
+                } else {
+                    false
+                }
+            })
+        })
+        .cloned()
+}
+
 fn admit(
     active: &mut Vec<(PathBuf, Instant)>,
     joining: &[PathBuf],

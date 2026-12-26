@@ -373,6 +373,66 @@ pub(crate) fn file_context(paths: &[PathBuf], rooted: bool) -> Option<PathBuf> {
     (libraries && walked).then_some(context.root)
 }
 
+/// Whether `path`, at or below the folder `dir`, lies where no exclusion
+/// of `dir`'s context applies: no folder between the context root and
+/// `path`, nor `path` itself, is dot-named or matched by an exclude glob
+/// in force there (`ContextRootImpl._isExcluded`). A file below `dir`
+/// that passes is analyzed by `dir`'s walk, so naming it beside `dir`
+/// changes nothing (`ContextLocator._locateRoots` adds a named file to a
+/// context only where no included folder analyzes it); a folder that
+/// passes is one no glob the walk of a folder below it ignores applies
+/// to. Read as a superset: the walk starts at the shallowest of the
+/// options file's folder and the package config's workspace root, and
+/// takes every options file on the way down with its include chain (an
+/// unproven pattern matches everything). `false` when anything is not
+/// proven — a Blaze or GN workspace, an unreadable options file.
+pub(crate) fn walk_analyzes(dir: &Path, path: &Path) -> bool {
+    let Ok(below) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let Some((options, config)) = location(dir) else {
+        return false;
+    };
+    let Some(root) = [
+        options.as_deref().and_then(Path::parent),
+        config.as_deref().map(workspace_root),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|root| dir.starts_with(root))
+    .min_by_key(|root| root.components().count()) else {
+        // No options file and no package config: the context is the
+        // folder's own, with no globs.
+        return !below.components().any(dotted);
+    };
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut globs = Superset(Vec::new());
+    let options_at = |folder: &Path, globs: &mut Superset| {
+        let candidate = folder.join(OPTIONS);
+        !candidate.is_file() || globs.add(&candidate, folder).is_ok()
+    };
+    let mut at = root.to_path_buf();
+    if !options_at(&at, &mut globs) {
+        return false;
+    }
+    for component in rel.components() {
+        at.push(component);
+        if dotted(component) || globs.matches(&at) {
+            return false;
+        }
+        if at.is_dir() && !options_at(&at, &mut globs) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dotted(component: Component<'_>) -> bool {
+    component.as_os_str().as_encoded_bytes().first() == Some(&b'.')
+}
+
 /// Why a plugin host over `roots` may report other plugin rows than the
 /// isolate `dart analyze` runs where that isolate's collection is the
 /// context root's: `analysis_server_plugin` 0.3.14 (Dart 3.12) builds it
@@ -2294,6 +2354,53 @@ mod tests {
             &["pubspec.yaml"],
         ] {
             assert_eq!(file_context(&at(paths), false), None, "{paths:?}");
+        }
+    }
+
+    /// A folder's walk analyzes a file below it unless a dot-named folder
+    /// or an exclude glob — of the folder's options, an included file's,
+    /// or a nested options file's on the way — lies between them; a
+    /// folder passes unless such an exclusion holds it.
+    #[test]
+    fn a_folder_walk_analyzes_what_no_exclusion_holds() {
+        let (_dir, root) = tree(&[
+            ("pubspec.yaml", "name: ws\nworkspace:\n  - mem\n"),
+            (".dart_tool/package_config.json", "{}"),
+            (
+                "analysis_options.yaml",
+                "include: shared.yaml\nanalyzer:\n  exclude:\n    - lib/gen/**\n",
+            ),
+            ("shared.yaml", "analyzer:\n  exclude:\n    - tool/**\n"),
+            ("lib/a.dart", ""),
+            ("lib/gen/g.dart", ""),
+            ("lib/.hidden/h.dart", ""),
+            ("tool/t.dart", ""),
+            ("mem/pubspec.yaml", MEMBER),
+            (
+                "mem/analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - lib/skip.dart\n",
+            ),
+            ("mem/lib/m.dart", ""),
+            ("mem/lib/skip.dart", ""),
+        ]);
+        let walks = |dir: &str, path: &str| walk_analyzes(&root.join(dir), &root.join(path));
+        assert!(walks("", "lib/a.dart"));
+        assert!(walks("lib", "lib/a.dart"));
+        assert!(walks("mem", "mem/lib/m.dart"));
+        assert!(walks("", "mem/lib/m.dart"));
+        assert!(walks("lib", "lib"));
+        for (dir, path) in [
+            ("", "lib/gen/g.dart"),
+            ("lib", "lib/gen/g.dart"),
+            ("lib/gen", "lib/gen/g.dart"),
+            ("lib", "lib/.hidden/h.dart"),
+            ("", "tool/t.dart"),
+            ("mem", "mem/lib/skip.dart"),
+            ("", "mem/lib/skip.dart"),
+            ("lib/gen", "lib/gen"),
+            ("mem", "lib/a.dart"),
+        ] {
+            assert!(!walks(dir, path), "{dir} {path}");
         }
     }
 

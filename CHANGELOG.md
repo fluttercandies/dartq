@@ -262,6 +262,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A resident server shared by runs over other targets no longer reports
+  rows under a folder target that `dart analyze <folder>` leaves out: a
+  file analyzed before on its own (named, it is analyzed whatever
+  `analyzer: exclude:` says) below a folder whose own analysis excludes
+  it — by a glob of its options or a member package's, or below a
+  dot-named folder — added its rows to the folder's answer, as did a
+  folder analyzed before below it, under exclusions of its own. Such a
+  folder target now runs on a server of its own; a file the folder
+  analyzes anyway still shares the server.
 - On Dart 3.12, the plugin sidecar no longer reports plugin rows
   `dart analyze` does not, or misses ones it reports, for targets where
   the official plugin isolate's collection — built over the context
