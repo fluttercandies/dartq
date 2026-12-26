@@ -37,8 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the root's: the main server reads that file without its `plugins:`
   section, and the host runs them over the files as `dart analyze` does.
   Such files ran the plugins in the analysis server, restarted for every
-  new set of files, so a first file took about four times `dart analyze`'s
-  time. The IDE route still leaves such plugins in the IDE's server.
+  new set of files. On a 22k-library workspace a member's file now takes
+  1.1 s on a fresh daemon and 0.9 s for the next file of the member
+  (`dart analyze` 4.4 s and 4.7 s; were 4.8 s each, the server
+  restarted), and the first file of a member with a larger import
+  closure 4.5 s (`dart analyze` 23 s; was 14.3 s). The IDE route still
+  leaves such plugins in the IDE's server.
 - An edit answered by a live daemon whose plugin host runs no longer
   waits for the host to re-check every analyzed file against the
   options' `exclude:` globs: a context root's answer for a path never
@@ -271,6 +275,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On macOS, the RSS budget and the process-tree kill of a resident
+  analyzer see a set-user-ID descendant again: a process whose info the
+  kernel refuses is checked for life, and one this user may signal has
+  the process table read from `ps` instead of being skipped.
+- `dartq analyze --help` describes `--scope` in words where it printed
+  a rustdoc link.
 - A resident server shared by runs over other targets no longer reports
   rows under a folder target that `dart analyze <folder>` leaves out: a
   file analyzed before on its own (named, it is analyzed whatever
