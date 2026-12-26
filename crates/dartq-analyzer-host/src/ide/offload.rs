@@ -117,6 +117,14 @@ pub(super) fn admit(
     let Some(plan) = admit::admit_with(&roots, nested)? else {
         return Ok(None);
     };
+    // The IDE's own copy of the options text is the root's: plugins a
+    // root options file takes from an include stay in its server.
+    if plan.context != plan.options {
+        return Err(format!(
+            "{} takes its plugins from an include",
+            plan.context.display()
+        ));
+    }
     let version = sdk.version.to_string();
     if !build::verified_sdk(&version) {
         return Err(format!("Dart {version} is not a verified SDK line"));
@@ -510,6 +518,7 @@ impl Offload {
             admitted: Admitted {
                 plan: Plan {
                     options: options.to_path_buf(),
+                    context: options.to_path_buf(),
                     overlay: String::new(),
                     plugins: Vec::new(),
                 },

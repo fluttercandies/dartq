@@ -30,6 +30,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every next file. A daemon's first server start books memory by its
   tree's Dart source size, as later starts do, instead of the largest
   analyzer peak of any workspace.
+- The plugin sidecar takes the plugins off the analysis server, as for a
+  context root's own `plugins:` section, where the context's options file
+  takes them from the one file of its `include:` chain that configures
+  them — a pub workspace member whose `analysis_options.yaml` includes
+  the root's: the main server reads that file without its `plugins:`
+  section, and the host runs them over the files as `dart analyze` does.
+  Such files ran the plugins in the analysis server, restarted for every
+  new set of files, so a first file took about four times `dart analyze`'s
+  time. The IDE route still leaves such plugins in the IDE's server.
 - An edit answered by a live daemon whose plugin host runs no longer
   waits for the host to re-check every analyzed file against the
   options' `exclude:` globs: a context root's answer for a path never

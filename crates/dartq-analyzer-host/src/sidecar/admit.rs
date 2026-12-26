@@ -5,13 +5,15 @@
 //! read in analyzer 12.1 and proven by differential runs:
 //!
 //! * a top-level `plugins:` map in the context root's options file (the
-//!   nearest `analysis_options.yaml` above every analysis root), each
+//!   nearest `analysis_options.yaml` above every analysis root) or, when
+//!   that file holds none, in the one file of its `include:` chain that
+//!   does (a member package's options including the workspace root's), each
 //!   value a version string or a map of `path`/`version`/`diagnostics`
 //!   with exactly one source, `diagnostics` a map of legal severities —
 //!   the forms `_PluginsOptionsValidator` (3.13: `_ParsedPluginsData`)
 //!   accepts silently, so blanking the section changes no diagnostic of
 //!   the options file itself;
-//! * no `plugins:` anywhere on that file's `include:` chain, no legacy
+//! * no other `plugins:` anywhere on that file's `include:` chain, no legacy
 //!   `analyzer: plugins:`, and no other options file under the roots
 //!   whose own text or include chain carries either — except that a
 //!   nested options file of the root's own context (every package in
@@ -60,8 +62,12 @@ const INCLUDE_DEPTH: usize = 16;
 /// server's view of the options file without them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    /// The context root's options file, the one whose `plugins:` moves.
+    /// The options file whose `plugins:` moves: the context root's own,
+    /// or the one file its include chain takes them from ([`defining`]).
     pub options: PathBuf,
+    /// The context root's options file — `options`, or the file that
+    /// includes it.
+    pub context: PathBuf,
     /// `options` with the `plugins:` section blanked — the main server's
     /// overlay.
     pub overlay: String,
@@ -122,16 +128,12 @@ pub(crate) fn admit_with(
     if found.iter().any(|other| other.as_ref() != Some(&enabling)) {
         return Err("the analysis roots sit under different options files".into());
     }
-    let options = enabling;
+    let context = enabling;
+    let config = package_config(&context);
+    let (options, map) = defining(&context)?;
     let text = std::fs::read_to_string(&options)
         .map_err(|error| format!("{}: {error}", options.display()))?;
-    let map = parse(&text, &options)?;
-    let Some(plugins) = map.get("plugins") else {
-        return Err(format!(
-            "{} enables plugins through an include",
-            options.display()
-        ));
-    };
+    let plugins = map.get("plugins").expect("the defining file holds them");
     let plugins = plugins_of(plugins, options.parent().expect("a file has a parent"))?;
     if legacy_plugins(&map) {
         return Err(format!(
@@ -140,16 +142,21 @@ pub(crate) fn admit_with(
         ));
     }
     let mut seen = vec![options.clone()];
-    let config = package_config(&options);
     for include in includes(&map, &options, config.as_deref())? {
         chain_clean(&include, &mut seen, 1, config.as_deref(), false)?;
+    }
+    // The context's own file, when it inherits: the rest of its chain
+    // configures none, and it reaches the defining file as an
+    // inheritance.
+    if context != options {
+        chain_clean(&context, &mut seen, 0, config.as_deref(), true)?;
     }
     // Each nested file's chain on its own, all at once; the first
     // failure in path order is the reason.
     let checked: Vec<Result<(), String>> = nested
         .options
         .par_iter()
-        .filter(|nested| **nested != options)
+        .filter(|nested| **nested != options && **nested != context)
         .map(|nested| {
             let config = package_config(nested);
             let inherits = same_context(nested, &options);
@@ -177,9 +184,45 @@ pub(crate) fn admit_with(
     }
     Ok(Some(Plan {
         options,
+        context,
         overlay,
         plugins,
     }))
+}
+
+/// The file of `context`'s include chain whose `plugins:` the context
+/// runs, with its map: `context` itself when it holds the section, else
+/// the one file of its chain that does — the analyzer applies each file's
+/// plugins over those it includes (`AnalysisOptionsParser._applyPlugins`;
+/// analyzer 12.1 merges the included map in), a relative `path:` read
+/// against the folder of the file that spells it, so a context whose own
+/// file holds no section runs exactly the plugins of the one included
+/// file that does. More than one such file is not admitted: which
+/// entries win is the merge's.
+fn defining(context: &Path) -> Result<(PathBuf, Mapping), String> {
+    let text = std::fs::read_to_string(context)
+        .map_err(|error| format!("{}: {error}", context.display()))?;
+    let map = parse(&text, context)?;
+    if map.contains_key("plugins") {
+        return Ok((context.to_path_buf(), map));
+    }
+    let mut defining = include_chain(context)?
+        .into_iter()
+        .filter_map(|(file, map)| {
+            map.filter(|map| map.contains_key("plugins"))
+                .map(|map| (file, map))
+        });
+    match (defining.next(), defining.next()) {
+        (Some(found), None) => Ok(found),
+        (None, _) => Err(format!(
+            "{} enables plugins its include chain does not show",
+            context.display()
+        )),
+        (Some(_), Some(_)) => Err(format!(
+            "{} includes plugins from more than one file",
+            context.display()
+        )),
+    }
 }
 
 /// Whether the server runs no plugins over `roots` ([`Plugins::None`]):
@@ -1994,6 +2037,37 @@ mod tests {
         // context's and refuses.
         std::fs::write(root.join("packages/a/pubspec.yaml"), "name: a\n").expect("write");
         assert!(admit(std::slice::from_ref(&root)).is_err());
+    }
+
+    /// A member's own context whose options take the plugins from the
+    /// root's through an include: the plan moves the root file's section
+    /// (paths read against its folder), the context stays the member's;
+    /// a second file of the chain with plugins refuses.
+    #[test]
+    fn a_context_inheriting_plugins_through_an_include_admits() {
+        let (_dir, root) = tree(&[
+            ("analysis_options.yaml", PLUGINS),
+            ("pubspec.yaml", "name: ws\nworkspace:\n  - packages/a\n"),
+            (".dart_tool/package_config.json", "{}"),
+            ("packages/a/pubspec.yaml", MEMBER),
+            (
+                "packages/a/analysis_options.yaml",
+                "include: [../../analysis_options.yaml, local.yaml]\n",
+            ),
+            ("packages/a/local.yaml", "linter:\n  rules: [a]\n"),
+            ("packages/a/lib/a.dart", ""),
+        ]);
+        let file = [root.join("packages/a/lib/a.dart")];
+        let plan = admit(&file).expect("admitted").expect("plugins");
+        assert_eq!(plan.options, root.join("analysis_options.yaml"));
+        assert_eq!(plan.context, root.join("packages/a/analysis_options.yaml"));
+        let whole = admit(std::slice::from_ref(&root))
+            .expect("admitted")
+            .expect("plugins");
+        assert_eq!(plan.plugins, whole.plugins);
+        assert_eq!(plan.overlay, whole.overlay);
+        std::fs::write(root.join("packages/a/local.yaml"), PLUGINS).expect("write");
+        assert!(admit(&file).is_err());
     }
 
     /// The nearest options candidate that exists as no file is unproven:

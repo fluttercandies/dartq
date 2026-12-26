@@ -1317,6 +1317,7 @@ mod tests {
     fn plan(plugins: Vec<Plugin>) -> Plan {
         Plan {
             options: PathBuf::from("/w/analysis_options.yaml"),
+            context: PathBuf::from("/w/analysis_options.yaml"),
             overlay: String::new(),
             plugins,
         }
