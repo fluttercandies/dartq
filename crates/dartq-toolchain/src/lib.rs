@@ -66,7 +66,7 @@ pub mod guard;
 pub mod shim;
 
 mod sdk_root;
-pub use sdk_root::{ManagerCache, sdk_root_behind, shim_unanswered};
+pub use sdk_root::{ManagerCache, sdk_root_behind, sdk_root_behind_within, shim_unanswered};
 
 /// One executable's resolution facts: its file name, the environment
 /// override, and the refusal's fix hint naming every way a user can point

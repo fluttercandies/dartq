@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 /// wait costs nothing the user's own command would not; an answer
 /// missing past it leaves the SDK unknown, never guessed.
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a manager's silence is kept on disk: past it the manager is
+/// asked again, as it is once the stamp moves.
+const UNANSWERED_FOR: Duration = Duration::from_mins(10);
 /// How long a wait goes before it says what it waits for.
 const NOTE_AFTER: Duration = Duration::from_secs(2);
 
@@ -47,7 +50,19 @@ enum Shim {
 /// qualifies.
 #[must_use]
 pub fn sdk_root_behind(dart: &Path, qualifies: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    behind(dart, qualifies, cache_dir().as_deref(), TIMEOUT)
+    sdk_root_behind_within(dart, qualifies, TIMEOUT)
+}
+
+/// [`sdk_root_behind`] with the manager given `timeout` to answer — a
+/// caller that runs through the shim whatever the answer (`dart analyze`
+/// per run) need not wait as long as one that cannot do without it.
+#[must_use]
+pub fn sdk_root_behind_within(
+    dart: &Path,
+    qualifies: impl Fn(&Path) -> bool,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    behind(dart, qualifies, cache_dir().as_deref(), timeout)
 }
 
 fn behind(
@@ -106,7 +121,9 @@ fn shim(dart: &Path, real: &Path) -> Option<Shim> {
 
 /// The executable behind the shim `dart` in `cwd`. The answer is kept in
 /// `cache` under a digest of what can change it (see [`stamp`]), so an
-/// unchanged directory asks once.
+/// unchanged directory asks once; so is a manager's silence past
+/// `timeout`, for [`UNANSWERED_FOR`], which a wait as long or shorter
+/// does not ask again.
 fn which(
     shim: &Shim,
     dart: &Path,
@@ -125,22 +142,32 @@ fn which(
         let entry = Entry::new(&shim_manager(shim, dart), dart, cwd, &stamp)?;
         Some((dir.join(entry_name(dart, cwd)), entry))
     });
-    if let Some((file, entry)) = &kept
-        && let Some(path) = cached(file, entry)
+    match kept
+        .as_ref()
+        .and_then(|(file, entry)| cached(file, entry, timeout))
     {
-        return Some(path);
+        Some(Kept::Answer(path)) => return Some(path),
+        Some(Kept::Unanswered(why)) => {
+            unanswered(dart, cwd, why);
+            return None;
+        }
+        None => {}
     }
     if unanswered_why(dart, cwd).is_some() {
         return None;
     }
     let path = match shim {
-        Shim::Which(manager) => ask(manager, dart, cwd, timeout)?,
-        Shim::Run => probe(dart, cwd, cache?, timeout)?,
+        Shim::Which(manager) => ask(manager, dart, cwd, timeout),
+        Shim::Run => cache.and_then(|cache| probe(dart, cwd, cache, timeout)),
     };
     if let Some((file, entry)) = &kept {
-        remember(file, entry, &path);
+        match (&path, unanswered_why(dart, cwd)) {
+            (Some(path), _) => remember(file, entry, path),
+            (None, Some(why)) => remember_unanswered(file, entry, timeout, &why),
+            (None, None) => {}
+        }
     }
-    Some(path)
+    path
 }
 
 /// The program that answers for `shim`: the manager, or the shim's real
@@ -938,16 +965,51 @@ fn entry_name(dart: &Path, cwd: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// The kept answer: the executable `file` names, when its entry is
-/// `entry` and the executable is still there. A file of the earlier
-/// format is removed.
-fn cached(file: &Path, entry: &Entry) -> Option<PathBuf> {
+/// What a kept file holds for its entry.
+#[derive(Debug, PartialEq, Eq)]
+enum Kept {
+    /// The executable the manager named.
+    Answer(PathBuf),
+    /// The manager gave no answer within a wait at least as long as this
+    /// one's: why.
+    Unanswered(String),
+}
+
+/// The first line of a kept silence: `?<wait in ms> <why>`.
+const SILENCE: char = '?';
+
+/// The kept answer when its entry is `entry`: the executable `file`
+/// names while it is still there, or the manager's silence within
+/// [`UNANSWERED_FOR`] past a wait no shorter than `timeout`. A file of
+/// the earlier format is removed.
+fn cached(file: &Path, entry: &Entry, timeout: Duration) -> Option<Kept> {
     let text = std::fs::read_to_string(file).ok()?;
     let Some((path, kept)) = Entry::parse(&text) else {
         let _ = std::fs::remove_file(file);
         return None;
     };
-    (kept == *entry && path.exists()).then_some(path)
+    if kept != *entry {
+        return None;
+    }
+    let Some(silence) = path.to_str().and_then(|line| line.strip_prefix(SILENCE)) else {
+        return path.exists().then_some(Kept::Answer(path));
+    };
+    let (waited, why) = silence.split_once(' ')?;
+    let waited = Duration::from_millis(waited.parse().ok()?);
+    let age = std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())?;
+    (waited >= timeout && age < UNANSWERED_FOR).then(|| Kept::Unanswered(why.to_owned()))
+}
+
+/// Keeps the manager's silence past `timeout` under `entry`, best effort.
+fn remember_unanswered(file: &Path, entry: &Entry, timeout: Duration, why: &str) {
+    if why.contains(['\n', '\r']) {
+        return;
+    }
+    let line = format!("{SILENCE}{} {why}", timeout.as_millis());
+    let _ = write_private(file, &entry.render(&line));
 }
 
 /// Keeps `path` under `entry`, best effort.
@@ -1484,10 +1546,11 @@ mod tests {
         remember(&own, &entry, &real);
         let text = std::fs::read_to_string(&own).expect("read");
         assert!(!text.contains("secret"), "{text}");
-        assert_eq!(cached(&own, &entry), Some(real.clone()));
+        let kept = |entry: &Entry| cached(&own, entry, NO_BOUND);
+        assert_eq!(kept(&entry), Some(Kept::Answer(real.clone())));
         let moved =
             Entry::new(&manager, &dart, &project, "MISE_GITHUB_TOKEN=other").expect("entry");
-        assert_eq!(cached(&own, &moved), None, "another stamp's digest misses");
+        assert_eq!(kept(&moved), None, "another stamp's digest misses");
     }
 
     /// The version files an installed plugin declares: an asdf plugin's
@@ -1543,6 +1606,53 @@ mod tests {
             let pid: u32 = pid.trim().parse().expect("a pid");
             assert!(!crate::proc::alive(pid), "the manager was killed");
         }
+    }
+
+    /// A manager's silence is kept on disk under its stamp: a run that
+    /// waits no longer does not ask it again, a longer wait does, and so
+    /// does any wait once the stamp moves or the silence is old.
+    #[test]
+    fn a_silence_is_kept_until_the_stamp_moves_or_it_ages() {
+        let scratch = Scratch::new("silent");
+        let manager = script(
+            &scratch,
+            "bin/mise",
+            "#!/bin/sh
+exec sleep 3600
+",
+        );
+        let project = scratch.0.join("project");
+        std::fs::create_dir_all(&project).expect("dir");
+        let cache = scratch.0.join("cache/dartq/shims");
+        let dart = scratch.0.join("shims/dart");
+        let shim = Shim::Which(manager.clone());
+        let wait = Duration::from_millis(200);
+        assert_eq!(which(&shim, &dart, &project, Some(&cache), wait), None);
+        let cache = private_dir(&cache).expect("cache");
+        let file = cache.join(entry_name(&dart, &project));
+        let stamp = stamp(&shim, &dart, &project).expect("stamp");
+        let entry = Entry::new(&manager, &dart, &project, &stamp).expect("entry");
+        let why = unanswered_why(&dart, &project).expect("recorded");
+        assert_eq!(
+            cached(&file, &entry, wait),
+            Some(Kept::Unanswered(why.clone()))
+        );
+        assert_eq!(
+            cached(&file, &entry, Duration::from_millis(100)),
+            Some(Kept::Unanswered(why))
+        );
+        assert_eq!(cached(&file, &entry, NO_BOUND), None, "a longer wait asks");
+        let moved = Entry::new(&manager, &dart, &project, "other").expect("entry");
+        assert_eq!(cached(&file, &moved, wait), None, "a moved stamp asks");
+        let old = std::time::SystemTime::now() - UNANSWERED_FOR - Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .and_then(|file| file.set_modified(old))
+            .expect("age");
+        assert_eq!(cached(&file, &entry, wait), None, "an old silence asks");
+        // No collection keeps a silence: it names no executable.
+        assert!(!answer_stands(&file));
     }
 
     /// A manager that hangs is killed at the timeout: no answer, and the

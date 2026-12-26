@@ -517,7 +517,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are of the earlier format. A
   manager that gives no answer within 20 s (a run waiting on it says so
   after 2 s), or answers and does not exit by then, is killed and given
-  up on, once per run. No other SDK stands in for the unknown one: the
+  up on; `dartq analyze`'s official face waits 2 s at most, since without
+  the answer it runs `dart analyze` through the shim per run. The silence
+  is kept in the same cache for 10 min, or until the stamp moves, and a
+  wait no longer than the one that went unanswered does not ask the
+  manager again. No other SDK stands in for the unknown one: the
   engine faces stop with the reason and how to name the SDK (`DART_SDK`
   or `--sdk`) rather than take the fvm default, which may not be the SDK
   the shim runs `dart analyze` on, and `dart analyze` runs through the

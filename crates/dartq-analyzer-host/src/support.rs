@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 pub const FLOOR: Version = Version(3, 8, 0);
 /// The first SDK whose server loads `analysis_server_plugin` plugins.
 pub const PLUGINS: Version = Version(3, 9, 0);
+/// How long a version manager's shim may take to name the SDK it runs
+/// ([`Sdk::root_of_dart`]): mise and asdf answer in milliseconds, a VM
+/// probe in about half a second.
+const MANAGER_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A release version `major.minor.patch`; pre-releases do not parse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -91,12 +95,17 @@ impl Sdk {
     /// The SDK root behind a `dart` binary: the plain SDK layout
     /// (`<sdk>/bin/dart`) or Flutter's wrapper script (`<flutter>/bin/dart`,
     /// SDK at `<flutter>/bin/cache/dart-sdk`) of its real path, or of what
-    /// a version manager's shim runs ([`dartq_toolchain::sdk_root_behind`]).
+    /// a version manager's shim runs ([`dartq_toolchain::sdk_root_behind`]),
+    /// asked for [`MANAGER_WAIT`] at most: without the answer the run is
+    /// `dart analyze` per run through the shim, which is correct, so the
+    /// wait is bounded by what a resident answer saves.
     #[must_use]
     pub fn root_of_dart(dart: &Path) -> Option<PathBuf> {
-        let root = dartq_toolchain::sdk_root_behind(dart, |root| {
-            root.join("bin").join("snapshots").is_dir()
-        })?;
+        let root = dartq_toolchain::sdk_root_behind_within(
+            dart,
+            |root| root.join("bin").join("snapshots").is_dir(),
+            MANAGER_WAIT,
+        )?;
         Some(std::fs::canonicalize(&root).unwrap_or(root))
     }
 
