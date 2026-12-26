@@ -96,7 +96,7 @@ impl Sdk {
     /// (`<sdk>/bin/dart`) or Flutter's wrapper script (`<flutter>/bin/dart`,
     /// SDK at `<flutter>/bin/cache/dart-sdk`) of its real path, or of what
     /// a version manager's shim runs ([`dartq_toolchain::sdk_root_behind`]),
-    /// asked for [`MANAGER_WAIT`] at most: without the answer the run is
+    /// asked for 2 s at most: without the answer the run is
     /// `dart analyze` per run through the shim, which is correct, so the
     /// wait is bounded by what a resident answer saves.
     #[must_use]
