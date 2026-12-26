@@ -814,11 +814,10 @@ struct CheckArgs {
     /// engine serves the plain face.
     #[arg(long)]
     cold: bool,
-    /// Run outside the machine-wide job gate (see
-    /// [`AnalyzeArgs::no_queue`]).
+    /// Run outside the machine-wide job gate (as `analyze --no-queue`).
     #[arg(long, hide = true)]
     no_queue: bool,
-    /// The dartdev global flags — see [`DartdevGlobals`].
+    /// The dartdev global flags (`--suppress-analytics` and the like).
     #[command(flatten)]
     dartdev_globals: DartdevGlobals,
     /// Targets; empty resolves to the current directory.
@@ -864,8 +863,8 @@ struct AnalyzeArgs {
     /// `package` roots it at the aim's package context (the nearest
     /// ancestor `pubspec.yaml`), `workspace` at the aim's pub workspace
     /// root: wider runs that more aims share, but whose contexts — and so
-    /// a folder's options, excludes and plugins — need not be the
-    /// oracle's (see [`resolve_scope`]).
+    /// a folder's options, excludes and plugins — need not be those of
+    /// `dart analyze <paths>`.
     #[arg(long, value_enum)]
     scope: Option<AnalyzeScope>,
     /// Print one stderr line naming the engine that answered (and, for
@@ -1028,7 +1027,7 @@ struct AnalyzeArgs {
     /// spelling takes the same route).
     #[arg(long)]
     cold: bool,
-    /// The dartdev global flags — see [`DartdevGlobals`].
+    /// The dartdev global flags (`--suppress-analytics` and the like).
     #[command(flatten)]
     dartdev_globals: DartdevGlobals,
 }
@@ -1066,9 +1065,9 @@ enum AnalyzeScope {
     /// workspace member resolves to its own package directory, not the
     /// workspace root: the analyzer keeps resolving `package:` URIs and
     /// reading `analysis_options.yaml` through the workspace but analyzes
-    /// only the package's files. Not the oracle's run for a folder inside
-    /// the package (see [`resolve_scope`]); analyzer plugins move the
-    /// roots back to the aims.
+    /// only the package's files. Not the run `dart analyze` makes for a
+    /// folder inside the package; analyzer plugins move the roots back to
+    /// the aims.
     Package,
     /// The aim's pub workspace root — one analysis universe per worktree
     /// (the pre-`--scope` posture).
