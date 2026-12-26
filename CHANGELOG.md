@@ -236,6 +236,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A package resolved on its own (its own `.dart_tool/package_config.json`
+  or `BUILD.gn`) inside a folder that `analyzer: exclude:` names no longer
+  sends a run over the workspace to a per-run `dart analyze`: the
+  analyzer's context locator does not walk into excluded folders, so the
+  package is no context of the run, and an options file there is read by
+  none. dartq reads the folders the same way (each options file's own
+  `exclude:` list, with the analyzer's glob syntax); below a symbolically
+  linked folder it reads no exclusions, as before.
 - `DARTQ_DART` naming a mise shim (a link to the `mise` binary) runs and
   resolves the shim itself: the override was resolved to the `mise`
   binary, so `dart analyze` ran as `mise analyze` and dartq asked

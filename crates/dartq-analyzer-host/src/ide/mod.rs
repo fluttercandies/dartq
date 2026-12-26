@@ -243,7 +243,7 @@
 
 pub mod enable;
 #[cfg(unix)]
-mod glob;
+pub(crate) mod glob;
 #[cfg(unix)]
 mod inputs;
 #[cfg(unix)]

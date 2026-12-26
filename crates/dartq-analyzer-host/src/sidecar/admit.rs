@@ -670,10 +670,28 @@ pub(crate) struct Nested {
 /// `d_type` spares a stat per entry); the symlinked directories they
 /// hold follow in path order, each once per canonical target, until none
 /// is new.
+///
+/// A folder an `analyzer: exclude:` glob in force at its parent matches is
+/// skipped, as `ContextLocator._createContextRootsIn` skips it
+/// ([`Excludes`]). Only a subset of the globs the locator holds is read,
+/// so the walk never skips a folder the locator enters; with a symlinked
+/// directory in the tree — whose spelling decides the globs that match
+/// below it — nothing is skipped.
 pub(crate) fn nested_options(roots: &[PathBuf]) -> Nested {
+    let excluding = walk_roots(roots, true);
+    if excluding.1 {
+        return walk_roots(roots, false).0;
+    }
+    excluding.0
+}
+
+/// [`nested_options`]' walk, skipping excluded folders when `exclude`;
+/// with whether it met a symlinked directory.
+fn walk_roots(roots: &[PathBuf], exclude: bool) -> (Nested, bool) {
     let visited = parking_lot::Mutex::new(FxHashSet::default());
     let mut found = Nested::default();
     let mut links: Vec<PathBuf> = roots.iter().filter(|root| root.is_dir()).cloned().collect();
+    let mut linked = false;
     while !links.is_empty() {
         links.sort();
         let next: Vec<(PathBuf, PathBuf)> = links
@@ -690,7 +708,15 @@ pub(crate) fn nested_options(roots: &[PathBuf]) -> Nested {
             .par_iter()
             .map(|(dir, canonical)| {
                 let (mut found, mut links) = (Nested::default(), Vec::new());
-                walk(dir, canonical, &visited, &mut found, &mut links);
+                // Only the first round walks excluding: a link ends it.
+                let excludes = if exclude {
+                    Excludes::of_root(dir)
+                } else {
+                    Excludes::default()
+                };
+                walk(
+                    dir, canonical, &excludes, true, &visited, &mut found, &mut links,
+                );
                 (found, links)
             })
             .unzip();
@@ -699,10 +725,116 @@ pub(crate) fn nested_options(roots: &[PathBuf]) -> Nested {
             found.contexts.extend(nested.contexts);
         }
         links = more.into_iter().flatten().collect();
+        linked |= !links.is_empty();
+        if exclude && linked {
+            break;
+        }
     }
     found.options.sort();
     found.contexts.sort();
-    found
+    (found, linked)
+}
+
+/// The `analyzer: exclude:` globs in force over a folder of the locator's
+/// walk, each with the folder its options file sits in: those of the
+/// context root's options file, then of every options file the walk met on
+/// the way down (`_createContextRoots` adds a new options file's globs to
+/// the containing root), anew below a folder that roots a context of its
+/// own. Each options file contributes its own `exclude:` list only — the
+/// list an include may only add to — and a pattern the matcher does not
+/// prove (`ide::glob`) none: a subset of the locator's globs, so a folder
+/// these match is one the locator skips.
+#[derive(Clone, Default)]
+struct Excludes(Vec<(PathBuf, crate::ide::glob::Glob)>);
+
+impl Excludes {
+    /// The globs over a walk root: its nearest options file's.
+    fn of_root(root: &Path) -> Self {
+        let mut excludes = Self::default();
+        if let Ok(Some(options)) = nearest_options(root) {
+            excludes.add(&options);
+        }
+        excludes
+    }
+
+    /// `options`' own globs added.
+    fn add(&mut self, options: &Path) {
+        let Some(base) = options.parent() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(options) else {
+            return;
+        };
+        let Ok(map) = parse(&text, options) else {
+            return;
+        };
+        let Some(entries) = map
+            .get("analyzer")
+            .and_then(|analyzer| analyzer.get("exclude"))
+            .and_then(Value::as_sequence)
+        else {
+            return;
+        };
+        for glob in entries
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(crate::ide::glob::excluded_globs)
+            .flatten()
+        {
+            self.0.push((base.to_path_buf(), glob));
+        }
+    }
+
+    /// Whether a glob matches `folder` (`LocatedGlob.matches`: its path
+    /// below the glob's folder).
+    fn matches(&self, folder: &Path) -> bool {
+        self.0.iter().any(|(base, glob)| {
+            folder
+                .strip_prefix(base)
+                .ok()
+                .and_then(Path::to_str)
+                .is_some_and(|rel| !rel.is_empty() && glob.matches(rel))
+        })
+    }
+
+    /// The globs in force below `folder`, which the walk enters: anew at a
+    /// context of its own (`context`), then its own options file's added.
+    fn below(&self, folder: &Path, options: bool, context: bool) -> Self {
+        let mut below = if context {
+            Self::default()
+        } else {
+            self.clone()
+        };
+        if options {
+            below.add(&folder.join(OPTIONS));
+        }
+        below
+    }
+}
+
+/// Whether the locator's walk from `root` enters `dir` under [`Excludes`]:
+/// no folder on the way below `root` is matched by the globs in force at
+/// its parent. `options_at`/`context_at` say which folders hold an
+/// options file and root a context of their own.
+fn entered(
+    root: &Path,
+    dir: &Path,
+    options_at: &impl Fn(&Path) -> bool,
+    context_at: &impl Fn(&Path) -> bool,
+) -> bool {
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return true;
+    };
+    let mut excludes = Excludes::of_root(root);
+    let mut folder = root.to_path_buf();
+    for component in rel.components() {
+        folder.push(component);
+        if excludes.matches(&folder) {
+            return false;
+        }
+        excludes = excludes.below(&folder, options_at(&folder), context_at(&folder));
+    }
+    true
 }
 
 /// [`Nested`] under `roots`, read off a freshness snapshot that covers
@@ -754,6 +886,29 @@ pub(crate) fn nested_in(
     }
     found.contexts.sort();
     found.contexts.dedup();
+    // The excluded folders the walk skips ([`nested_options`]), the
+    // options and contexts found standing for the folders that hold them;
+    // with a followed link in the tree, none.
+    if links.is_empty() {
+        let options: FxHashSet<PathBuf> = found
+            .options
+            .iter()
+            .filter_map(|file| file.parent().map(Path::to_path_buf))
+            .collect();
+        let contexts: FxHashSet<PathBuf> = found.contexts.iter().cloned().collect();
+        let options_at = |dir: &Path| options.contains(dir);
+        let context_at = |dir: &Path| contexts.contains(dir);
+        let reached = |dir: &Path| {
+            roots
+                .iter()
+                .filter(|root| dir.starts_with(root))
+                .any(|root| entered(root, dir, &options_at, &context_at))
+        };
+        found
+            .options
+            .retain(|file| file.parent().is_some_and(reached));
+        found.contexts.retain(|dir| reached(dir));
+    }
     Some(found)
 }
 
@@ -763,6 +918,8 @@ pub(crate) fn nested_in(
 fn walk(
     dir: &Path,
     canonical: &Path,
+    excludes: &Excludes,
+    top: bool,
     visited: &parking_lot::Mutex<FxHashSet<PathBuf>>,
     found: &mut Nested,
     links: &mut Vec<PathBuf>,
@@ -774,6 +931,7 @@ fn walk(
     };
     let mut dirs = Vec::new();
     let mut context = false;
+    let mut options = false;
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name == ".dart_tool" {
@@ -786,6 +944,7 @@ fn walk(
         let path = entry.path();
         if name == OPTIONS {
             found.options.push(path);
+            options = true;
             continue;
         }
         if name == "BUILD.gn" {
@@ -793,12 +952,7 @@ fn walk(
             continue;
         }
         match entry.file_type() {
-            Ok(kind) if kind.is_dir() => {
-                let real = canonical.join(&name);
-                if visited.lock().insert(real.clone()) {
-                    dirs.push((path, real));
-                }
-            }
+            Ok(kind) if kind.is_dir() => dirs.push((path, canonical.join(&name))),
             Ok(kind) if kind.is_symlink() => {
                 if std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
                     links.push(path);
@@ -815,11 +969,19 @@ fn walk(
     if context {
         found.contexts.push(dir.to_path_buf());
     }
+    // A walk root's globs are its context's, its own options file the
+    // nearest one ([`Excludes::of_root`]).
+    let excludes = if top {
+        excludes.clone()
+    } else {
+        excludes.below(dir, options, context)
+    };
+    dirs.retain(|(path, real)| !excludes.matches(path) && visited.lock().insert(real.clone()));
     let nested: Vec<(Nested, Vec<PathBuf>)> = dirs
         .par_iter()
         .map(|(dir, real)| {
             let (mut found, mut links) = (Nested::default(), Vec::new());
-            walk(dir, real, visited, &mut found, &mut links);
+            walk(dir, real, &excludes, false, visited, &mut found, &mut links);
             (found, links)
         })
         .collect();
@@ -1747,5 +1909,78 @@ mod tests {
         .expect("write");
         assert!(admit(&lib).is_err());
         assert!(plugin_free(&lib));
+    }
+
+    /// The walk skips the folders an `analyzer: exclude:` glob matches, as
+    /// the locator's does: a package config or an options file inside one
+    /// roots no context and is read by no context — the root options'
+    /// globs, a member's own, and a glob that names a folder without the
+    /// trailing `/**`. With a symlinked directory in the tree nothing is
+    /// skipped. The snapshot reads the same.
+    #[test]
+    fn excluded_folders_root_no_context() {
+        let (_dir, root) = tree(&[
+            (
+                "pubspec.yaml",
+                "name: ws\nworkspace:\n  - packages/m\n  - packages/n\n",
+            ),
+            (
+                "analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - tool/vendored/**\n    - \"**/gen/**\"\n    - third_party\nplugins:\n  p:\n    path: tools/p\n",
+            ),
+            (".dart_tool/package_config.json", "{}"),
+            ("packages/m/pubspec.yaml", MEMBER),
+            ("packages/m/lib/a.dart", ""),
+            ("packages/m/lib/gen/y/.dart_tool/package_config.json", "{}"),
+            ("packages/n/pubspec.yaml", MEMBER),
+            (
+                "packages/n/analysis_options.yaml",
+                "include: ../../analysis_options.yaml\nanalyzer:\n  exclude:\n    - lib/skip/**\n",
+            ),
+            ("packages/n/lib/skip/.dart_tool/package_config.json", "{}"),
+            ("tool/vendored/x/.dart_tool/package_config.json", "{}"),
+            (
+                "tool/vendored/x/analysis_options.yaml",
+                "analyzer:\n  plugins: [legacy]\n",
+            ),
+            ("third_party/z/BUILD.gn", ""),
+        ]);
+        let roots = vec![root.clone()];
+        let walked = nested_options(&roots);
+        assert_eq!(walked.contexts, vec![root.clone()]);
+        assert_eq!(
+            walked.options,
+            vec![
+                root.join("analysis_options.yaml"),
+                root.join("packages/n/analysis_options.yaml")
+            ]
+        );
+        let snapshot = crate::snapshot::Snapshot::take(&roots, None, &root.join("sdk"));
+        assert_eq!(nested_in(&snapshot, &roots, &[]), Some(walked.clone()));
+        assert_eq!(
+            plugins(&roots, &walked),
+            Plugins::One(root.join("analysis_options.yaml"))
+        );
+        // A member target reads its own options' globs.
+        let n = vec![root.join("packages/n")];
+        assert_eq!(nested_options(&n).contexts, Vec::<PathBuf>::new());
+        // A package config the globs do not reach roots a context.
+        std::fs::create_dir_all(root.join("packages/m/lib/kept/.dart_tool")).expect("mkdir");
+        std::fs::write(
+            root.join("packages/m/lib/kept/.dart_tool/package_config.json"),
+            "{}",
+        )
+        .expect("write");
+        assert!(matches!(plugins_walked(&roots), Plugins::Unproven(_)));
+        std::fs::remove_dir_all(root.join("packages/m/lib/kept")).expect("rm");
+        // Below a symlinked directory the globs that match depend on the
+        // spelling the locator meets first: nothing is skipped.
+        std::os::unix::fs::symlink(root.join("packages"), root.join("linked")).expect("link");
+        assert!(
+            nested_options(&roots)
+                .contexts
+                .contains(&root.join("tool/vendored/x"))
+        );
+        assert!(matches!(plugins_walked(&roots), Plugins::Unproven(_)));
     }
 }

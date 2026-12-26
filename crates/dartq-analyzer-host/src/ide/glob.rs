@@ -9,16 +9,17 @@
 //! expression (POSIX context). This is a backtracking matcher over the
 //! same nodes, so a pattern means here exactly what it means there.
 //!
-//! Only the 3.12 rule of `proxy::analyzed_yet_excluded` reads these; on
-//! 3.13 IDE exclusions do not reach the server's contexts at all, so the
-//! rule there only refuses more than it must, and the 3.13 `ContextLocator`
-//! (exclusions from `options.excludePatterns`) and its `package:glob` are
-//! not what any answer rests on.
+//! The 3.12 rule of `proxy::analyzed_yet_excluded` reads these (on 3.13
+//! IDE exclusions do not reach the server's contexts at all, so the rule
+//! there only refuses more than it must), and so does the plugin model's
+//! walk (`sidecar::admit`), which skips the folders `ContextLocator.
+//! _createContextRootsIn` skips — `_getExcludedGlobs` and `LocatedGlob`
+//! are unchanged in 3.13.
 
 /// One parsed glob, or `None` for a pattern the analyzer would not read
 /// as one (a parse error, an absolute pattern: neither is proven here).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Glob(Vec<Node>);
+pub(crate) struct Glob(Vec<Node>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Node {
@@ -40,7 +41,7 @@ enum Node {
 }
 
 impl Glob {
-    pub(super) fn parse(pattern: &str) -> Option<Self> {
+    pub(crate) fn parse(pattern: &str) -> Option<Self> {
         let chars: Vec<char> = pattern.chars().collect();
         let mut parser = Parser {
             chars: &chars,
@@ -60,7 +61,7 @@ impl Glob {
     }
 
     /// `Glob.matches` of a normalized relative POSIX path.
-    pub(super) fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         let chars: Vec<char> = path.chars().collect();
         matches(&self.0, &chars, 0, &|end| end == chars.len())
     }
@@ -69,7 +70,7 @@ impl Glob {
 /// The globs `_getExcludedGlobs` makes of one `exclude:` entry:
 /// `posix.joinAll(posix.split(entry))`, and the same without a trailing
 /// `**` component when there are more.
-pub(super) fn excluded_globs(entry: &str) -> Vec<Option<Glob>> {
+pub(crate) fn excluded_globs(entry: &str) -> Vec<Option<Glob>> {
     let absolute = entry.starts_with('/');
     let mut parts: Vec<&str> = entry.split('/').filter(|part| !part.is_empty()).collect();
     let join = |parts: &[&str]| {
