@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A resident daemon whose analysis server runs no analyzer plugins no
+  longer waits a fixed 2 s when a request gives the server nothing to
+  analyze — a root its roots already cover (`dartq analyze lib` after
+  `dartq analyze .`), an edit to a file no analysis context knows. The
+  server's answer to a `server.getVersion` sent behind the request now
+  proves it idle: on a small package `lib` or `test` after `.` take
+  40 ms (were 2.06 s; `dart analyze` takes 0.7–0.9 s), on Dart 3.11,
+  3.12 and 3.13 alike, with the same bytes.
+
 - `dartq analyze <file>…` over Dart files whose context runs analyzer
   plugins shares one resident analysis server per context: library files
   of one analysis context (the same context root, options file and

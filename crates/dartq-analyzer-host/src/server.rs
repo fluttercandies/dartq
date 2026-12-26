@@ -83,11 +83,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// `analyze_result` restarts the server once, then the caller falls back.
 /// Generous: the largest monorepo's first analysis can take many minutes.
 const REQUEST_TIMEOUT: Duration = Duration::from_hours(1);
-/// After a request's response, how long a server that was idle and never
-/// reports `isAnalyzing: true` is given before the request counts as no
-/// work. An `updateContent` answers before its scheduler turns busy (the
-/// status event follows the response), so the window absorbs that
-/// event-loop latency; every probed change turned busy within it.
+/// After a request's response, how long a server that runs analyzer
+/// plugins itself, was idle and never reports `isAnalyzing: true` is
+/// given before the request counts as no work ([`Server::settle`]; a
+/// server without plugins answers this with a barrier instead). An
+/// `updateContent` answers before its scheduler turns busy (the status
+/// event follows the response), so the window absorbs that event-loop
+/// latency; every probed change turned busy within it.
 const NO_WORK_GRACE: Duration = Duration::from_secs(2);
 /// The RSS sample cadence while an analysis runs.
 const RSS_POLL: Duration = Duration::from_secs(1);
@@ -1106,7 +1108,32 @@ impl Server {
     /// [`REQUEST_TIMEOUT`] the wait is a fault — a server that never
     /// reports idle is wedged, and `analyze_result` restarts it once
     /// before the caller falls back.
+    ///
+    /// A request that gives the server no work never turns it busy, so
+    /// without plugins in the server a `server.getVersion` sent once the
+    /// request has answered is the proof of no work: when its response
+    /// arrives with no busy past an idle `mark`, the request gave none
+    /// (Dart 3.11–3.13, the same code in each). Every piece of work
+    /// reaches the scheduler through `AnalysisDriverScheduler.notify`
+    /// (`addFile`, `changeFile`, `removeFile`), which turns the status
+    /// working synchronously; the status reaches the wire through
+    /// microtasks only (the scheduler's async `StreamController`, then
+    /// `handleAnalysisEvent` → `_performOnIdleActions`, which writes it
+    /// synchronously). `analysis.updateContent` notifies inside its
+    /// handler's task; `analysis.setAnalysisRoots` answers only after
+    /// `ContextManagerImpl.setRoots` completes, which either returns at
+    /// once for unchanged roots or awaits the rebuild that adds every
+    /// file. The barrier is read in an I/O task after that response was
+    /// written, so every busy line the request caused precedes its
+    /// response on the one output sink. A server that runs plugins keeps
+    /// [`NO_WORK_GRACE`]: the plugin isolate's status flips are messages
+    /// of their own, ordered by nothing the barrier can see.
     fn settle(&mut self, mark: Mark, brake: &mut dyn FnMut() -> bool) -> Result<(), Fault> {
+        let barrier = if self.protecting {
+            Some(self.send("server.getVersion", json!({}))?)
+        } else {
+            None
+        };
         let answered = Instant::now();
         let mut sampled = answered;
         let mut state = self.shared.state.lock();
@@ -1114,7 +1141,17 @@ impl Server {
             if let Some(fault) = &state.fault {
                 return Err(Fault::Server(fault.clone()));
             }
-            if state.settled(mark, answered.elapsed() >= NO_WORK_GRACE) {
+            // The barrier's response is awaited on every path, so none is
+            // left behind in the map: past an idle it is already in, or
+            // follows within one event-loop turn.
+            let quiet = match barrier {
+                Some(id) => state.responses.contains_key(&id),
+                None => answered.elapsed() >= NO_WORK_GRACE,
+            };
+            if state.settled(mark, quiet) && (barrier.is_none() || quiet) {
+                if let Some(id) = barrier {
+                    state.responses.remove(&id);
+                }
                 return Ok(());
             }
             if answered.elapsed() >= REQUEST_TIMEOUT {

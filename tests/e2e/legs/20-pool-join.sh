@@ -107,8 +107,38 @@ int _unused() => 0;
   history_events >"$EVIDENCE/r20-events.log"
   history_stop
 
+  pool_quiet "$work/quiet"
   pool_evict "$work/evict" "$warned" "$broken"
   unset DARTQ_DART DARTQ_IDE DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD
+}
+
+# pool_quiet WORK — joins that give the server no work (a root the pool's
+# roots already cover) answer as soon as the server proves it idle, not
+# after a fixed wait, and print dart analyze's bytes.
+pool_quiet() {
+  local work="$1"
+  rm -rf "$work"
+  make_pkg "$work" quiet
+  wf "$work/lib/a.dart" "int a() => 1;
+void f() { int x = 's'; }
+"
+  wf "$work/lib/b.dart" "import 'a.dart';
+int b() => a();
+"
+  wf "$work/test/t.dart" "import 'package:quiet/b.dart';
+void main() { b(); }
+"
+  join_check q-file "$work" "a file founds the pool" lib/a.dart
+  join_check q-pkg "$work" "the package joins it" .
+  local aim
+  for aim in lib test; do
+    run_dartq_in "r20-q-$aim-timed" "$work" analyze --format json \
+      --metrics-json "$EVIDENCE/r20-q-$aim.json" "$aim" >/dev/null
+    json_check "$EVIDENCE/r20-q-$aim.json" "j['daemon_total_ms'] < 1000" \
+      "a covered root ($aim) answers without the no-work wait"
+    join_check "q-$aim" "$work" "a covered root ($aim)" "$aim"
+  done
+  history_stop
 }
 
 # served_check ID DESCRIPTION ROOT... — the pooled daemon serves exactly
