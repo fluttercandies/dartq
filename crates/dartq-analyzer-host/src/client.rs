@@ -798,7 +798,7 @@ fn plugin_roots(roots: Vec<PathBuf>, targets: &[PathBuf]) -> Result<Vec<PathBuf>
         return Ok(roots);
     }
     match plugins_walked(&aimed) {
-        Plugins::None if plugin_free(&roots) => Ok(roots),
+        Plugins::None if roots == aimed || plugin_free(&roots) => Ok(roots),
         Plugins::None | Plugins::One(_) => Ok(aimed),
         Plugins::Unproven(reason) => Err(reason),
     }

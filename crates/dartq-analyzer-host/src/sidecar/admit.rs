@@ -247,41 +247,51 @@ pub(crate) enum Plugins {
 /// starts exactly when the root holds the options file and its chain
 /// configures plugins ([`enables`]).
 pub(crate) fn plugins(paths: &[PathBuf], nested: &Nested) -> Plugins {
-    let clean_all = paths
-        .iter()
-        .map(|path| nearest_options(path))
-        .collect::<Result<Vec<_>, _>>()
-        .is_ok_and(|nearest| nearest.iter().flatten().all(clean))
-        && nested.options.iter().all(clean);
-    if clean_all {
-        return Plugins::None;
+    let contexts = contexts_of(paths);
+    let single = contexts.as_ref().is_some_and(|contexts| {
+        contexts.len() <= 1
+            && nested
+                .contexts
+                .iter()
+                .all(|dir| contexts.iter().any(|context| context.root == *dir))
+    });
+    if !single {
+        // No options file the analysis reads configures plugins: however
+        // many contexts, none starts an isolate.
+        let clean_all = paths
+            .iter()
+            .map(|path| nearest_options(path))
+            .collect::<Result<Vec<_>, _>>()
+            .is_ok_and(|nearest| nearest.iter().flatten().all(clean))
+            && nested.options.iter().all(clean);
+        return match (clean_all, contexts) {
+            (true, _) => Plugins::None,
+            (false, None) => Plugins::Unproven(
+                "a Blaze or GN workspace, an options path that is no file, or workspace members the model does not read"
+                    .into(),
+            ),
+            (false, Some(_)) => Plugins::Unproven(
+                "the targets span several analysis contexts, each of which may run its own plugin isolate"
+                    .into(),
+            ),
+        };
     }
-    let Some(contexts) = contexts_of(paths) else {
-        return Plugins::Unproven(
-            "a Blaze or GN workspace, an options path that is no file, or workspace members the model does not read"
-                .into(),
-        );
-    };
-    let located = |dir: &PathBuf| contexts.iter().any(|context| context.root == *dir);
-    if contexts.len() > 1 || nested.contexts.iter().any(|dir| !located(dir)) {
-        return Plugins::Unproven(
-            "the targets span several analysis contexts, each of which may run its own plugin isolate"
-                .into(),
-        );
-    }
+    // A file whose text never names plugins configures none.
     let legacy = nested.options.iter().any(|file| {
-        std::fs::read_to_string(file)
-            .ok()
-            .and_then(|text| parse(&text, file).ok())
-            .is_none_or(|map| legacy_plugins(&map))
+        std::fs::read_to_string(file).ok().is_none_or(|text| {
+            text.contains("plugins")
+                && parse(&text, file)
+                    .ok()
+                    .is_none_or(|map| legacy_plugins(&map))
+        })
     });
     if legacy {
         return Plugins::Unproven(
             "a nested options file configures legacy analyzer plugins".into(),
         );
     }
-    match contexts.as_slice() {
-        [context] => match enables(&context.root, context.options.as_deref()) {
+    match contexts.as_deref() {
+        Some([context]) => match enables(&context.root, context.options.as_deref()) {
             Some(true) => Plugins::One(
                 context
                     .options
@@ -1537,7 +1547,7 @@ mod tests {
         for (file, text) in [
             ("base.yaml", "plugins:\n  p: '1'\n"),
             ("pkg/analysis_options.yaml", "analyzer:\n  plugins: [x]\n"),
-            ("pkg/analysis_options.yaml", "not: [yaml"),
+            ("pkg/analysis_options.yaml", "plugins: [yaml"),
         ] {
             let original = std::fs::read_to_string(root.join(file)).expect("read");
             std::fs::write(root.join(file), text).expect("write");
