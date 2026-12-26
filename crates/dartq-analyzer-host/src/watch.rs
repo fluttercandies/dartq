@@ -1638,13 +1638,14 @@ impl Freshness {
     /// set left at timeout is cleared so a straggler event can never
     /// resolve a later barrier.
     fn sync(&mut self, bound: Duration) -> Sync {
-        self.sync_unless(bound, || false)
+        self.sync_unless(bound, false, || false)
     }
 
     /// [`Freshness::sync`] that gives up — as a timeout, its cookies
     /// kept as late ones — the moment `abandon` says so, asked every
-    /// [`ABANDON_POLL`].
-    fn sync_unless(&mut self, bound: Duration, abandon: impl Fn() -> bool) -> Sync {
+    /// [`ABANDON_POLL`], or, with `moved`, the moment an event that can
+    /// move the snapshot lands (the journal's own [`moves`] rule).
+    fn sync_unless(&mut self, bound: Duration, moved: bool, abandon: impl Fn() -> bool) -> Sync {
         #[cfg(test)]
         if self.injected_journal {
             return Sync::Held;
@@ -1661,7 +1662,10 @@ impl Freshness {
             if cookies.iter().all(|c| !journal.cookies.contains(c)) {
                 break true;
             }
-            if abandon() {
+            if abandon()
+                || (moved
+                    && (journal.walk || journal.dirty.iter().any(|path| moves(&self.plan, path))))
+            {
                 break false;
             }
             // The condvar waits on the real clock, as the deadline always
@@ -1776,12 +1780,11 @@ impl Freshness {
         let since = fsevents::current_event_id();
         #[cfg(not(target_os = "macos"))]
         let since = 0;
-        if self.sync_unless(WAIT_MAX, &waiting) != Sync::Held {
-            return Err(if waiting() {
-                "a request is waiting"
-            } else {
-                "the sync barrier did not hold"
-            });
+        // An event that moves the snapshot ends the wait: the verdict
+        // below is the same either way.
+        let held = self.sync_unless(WAIT_MAX, true, &waiting) == Sync::Held;
+        if !held && waiting() {
+            return Err("a request is waiting");
         }
         let cookie = cookie_file(self.seq);
         // inotify arms a new dir's watch only after its first merge: a
@@ -1797,6 +1800,9 @@ impl Freshness {
             return Err("the tree moved after the analysis");
         }
         drop(journal);
+        if !held {
+            return Err("the sync barrier did not hold");
+        }
         // Identities, ctime included: an edit undone keeps the stamp.
         if !self.unwatched.iter().all(|file| {
             crate::snapshot::stat(file).map(|stat| stat.identity())
@@ -3626,6 +3632,15 @@ mod tests {
         assert_eq!(freshness.quiet(waiting).err(), Some("a request is waiting"));
         assert!(started.elapsed() < WAIT_MAX, "given up, not timed out");
         assert_eq!(freshness.quiet(|| false).err(), None);
+        // An edit in the tree ends the wait with the verdict it would end
+        // in anyway.
+        freshness.inject_dirty(&[tree.app.join("lib/a.dart")]);
+        let started = Instant::now();
+        assert_eq!(
+            freshness.quiet(|| false).err(),
+            Some("the tree moved after the analysis")
+        );
+        assert!(started.elapsed() < WAIT_MAX, "given up, not timed out");
         fs::remove_dir_all(&tree.base).ok();
     }
 
