@@ -236,6 +236,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `DARTQ_DART` naming a mise shim (a link to the `mise` binary) runs and
+  resolves the shim itself: the override was resolved to the `mise`
+  binary, so `dart analyze` ran as `mise analyze` and dartq asked
+  `mise which mise` for the SDK. An override that links to a program of
+  another name is now kept as named; one that links to a `dart` is still
+  resolved.
 - `dartq ide enable` and `disable` no longer refuse as "another `dartq ide
   enable` or `disable` is running" when none is: a process spawned at the
   same moment keeps a copy of the lock until it starts its program. A run

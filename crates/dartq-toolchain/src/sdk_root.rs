@@ -1189,6 +1189,43 @@ mod tests {
         assert!(!marker.exists(), "nothing but a manager's which is run");
     }
 
+    /// `DARTQ_DART` naming mise's shim: the override comes back as the
+    /// shim, not the `mise` binary it links to, so the manager is asked
+    /// `which dart` — never `which mise` — and the SDK it names is found.
+    #[test]
+    fn an_override_naming_a_mise_shim_asks_for_dart() {
+        let scratch = Scratch::new("override_shim");
+        let real = scratch.file("installs/dart/3.13.7/bin/dart", "");
+        scratch.file("installs/dart/3.13.7/version", "3.13.7");
+        let asked = scratch.0.join("asked");
+        let answer = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$1 $2\" = 'which dart' ] && printf '%s\\n' '{}'\n",
+            asked.display(),
+            real.display()
+        );
+        let mise = script(&scratch, "mise/bin/mise", &answer);
+        let shim = scratch.0.join("mise/shims/dart");
+        std::fs::create_dir_all(shim.parent().expect("shims")).expect("dir");
+        std::os::unix::fs::symlink(&mise, &shim).expect("link");
+        let found = crate::resolve_in(
+            &crate::DART,
+            None,
+            Some(shim.clone().into_os_string()),
+            None,
+            None,
+            Vec::new(),
+        );
+        assert_eq!(found.as_deref(), Some(shim.as_path()), "the shim as named");
+        assert_eq!(
+            behind(&found.expect("found"), sdk, None, NO_BOUND),
+            Some(scratch.0.join("installs/dart/3.13.7"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&asked).expect("asked"),
+            "which dart\n"
+        );
+    }
+
     /// Another manager's shim in a `shims` folder runs the probe: a new
     /// `0600` script and an empty package config in a `0700` folder of the
     /// cache, both gone after; the VM's answer names the SDK and is kept

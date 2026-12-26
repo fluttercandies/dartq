@@ -248,7 +248,11 @@ fn non_recursing_raw(name: &str, path: &Path, own: Option<&Path>) -> Option<Path
 
 /// The fork-bomb refusal core: canonicalize `path`, refuse it when it IS
 /// this executable — naming `fix` as the way out — and hand the canonical
-/// (or verbatim unresolvable) path back otherwise.
+/// (or verbatim unresolvable) path back otherwise. A link to a program of
+/// another name comes back as named, made absolute: a version manager's
+/// shim (mise's `dart` is a link to `mise`) is a program that reads the
+/// name it runs under, so its target is neither the tool to run nor the
+/// name to ask its manager about.
 fn non_recursing_named(name: &str, fix: &str, path: &Path, own: Option<&Path>) -> Option<PathBuf> {
     let Ok(resolved) = fs::canonicalize(path) else {
         return Some(path.to_path_buf());
@@ -265,6 +269,9 @@ fn non_recursing_named(name: &str, fix: &str, path: &Path, own: Option<&Path>) -
             fix
         );
         return None;
+    }
+    if resolved.file_name() != path.file_name() {
+        return Some(std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
     }
     Some(resolved)
 }
