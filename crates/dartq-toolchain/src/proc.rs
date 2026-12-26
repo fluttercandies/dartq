@@ -29,14 +29,15 @@ pub(crate) fn table() -> Vec<Row> {
     ps_table()
 }
 
-/// The kernel's process list with each process's parent; `None` when it
-/// cannot be read whole, and the caller reads `ps` instead. A process
-/// that has exited by its turn is not listed, nor is a zombie, whose
-/// info the kernel no longer answers (`ESRCH`, as for an exited one): it
-/// has exited, its children went to `launchd` and its RSS is `ps`'s `0`.
-/// A process whose parent the kernel refuses for another reason makes
-/// the list `None`: a descendant left out would go unmeasured and
-/// unkilled.
+/// The kernel's process list with each process's parent; `None` when the
+/// list itself cannot be read, and the caller reads `ps` instead. A
+/// process that has exited by its turn is not listed, nor is a zombie,
+/// whose info the kernel no longer answers (`ESRCH`, as for an exited
+/// one): it has exited, its children went to `launchd` and its RSS is
+/// `ps`'s `0`. Nor is a process whose info the kernel refuses this one
+/// for another reason (`EPERM`): no descendant of this process is one —
+/// it runs as this user, whose processes the kernel answers for — and
+/// this process could neither read its RSS nor kill it.
 #[cfg(target_os = "macos")]
 fn listed() -> Option<Vec<Row>> {
     let pids = all_pids()?;
@@ -59,9 +60,6 @@ fn listed() -> Option<Vec<Row>> {
             // SAFETY: a full-size answer filled the (zeroed) struct.
             let info = unsafe { info.assume_init() };
             rows.push((u32::try_from(pid).ok()?, info.pbsi_ppid, None));
-        } else if filled != 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-        {
-            return None;
         }
     }
     Some(rows)
