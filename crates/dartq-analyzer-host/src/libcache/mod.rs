@@ -136,6 +136,12 @@ impl Pack {
         Self::read_shape(root, &workspace.base, &workspace.shape)
     }
 
+    /// Whether a pack of the served shape `shape` is on disk: without one
+    /// every lookup of that shape misses ([`probe_pack`]).
+    pub(crate) fn exists(root: &Path, shape: &Hash) -> bool {
+        Self::path(root, shape).exists()
+    }
+
     /// The pack of the served shape `shape` ([`workspace::shape`]) with
     /// its rows spelled under `base`: what [`Pack::read`] reads for a
     /// load of that shape, read before the load. A pack this process read

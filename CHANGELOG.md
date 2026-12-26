@@ -19,6 +19,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proves it idle: on a small package `lib` or `test` after `.` take
   40 ms (were 2.06 s; `dart analyze` takes 0.7–0.9 s), on Dart 3.11,
   3.12 and 3.13 alike, with the same bytes.
+- A first run with no library-cache entries for its roots no longer
+  loads the workspace's facts table before the analysis starts. With no
+  pack of the served shape on disk no lookup can hit, so the run without
+  a daemon skips the load, and the daemon loads the capture its entries
+  are written under on a pool of half the cores while the server
+  analyzes; the entries are still written only when the tree's event
+  history shows it held still through the analysis. On a 22k-library
+  workspace with every cache cold (the analyzer's byte store, the plugin
+  host's, dartq's own), a member's first file takes 2.4 s (was 6.2 s;
+  `dart analyze` 4.3–4.5 s under the same cold store) and a file with a
+  large import closure 20.7 s (was 22.8 s; `dart analyze` 36–37 s).
 
 - `dartq analyze <file>…` over Dart files whose context runs analyzer
   plugins shares one resident analysis server per context: library files

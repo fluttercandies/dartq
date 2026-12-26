@@ -574,6 +574,10 @@ struct Host {
     /// the served render's entries are written under, once a second
     /// load proves the tree held still through the analysis.
     library_capture: Option<crate::libcache::workspace::Workspace>,
+    /// That capture's load while the server analyzes, when the probe's
+    /// lookup could not hit ([`Probed::deferred`]); the facts table
+    /// travels with it.
+    library_loading: Option<std::thread::JoinHandle<Captured>>,
     /// What the library cache's loads keep between them
     /// ([`crate::libcache::workspace::Kept`]) and the base it is kept
     /// for, saved after each reply that changed it.
@@ -747,6 +751,7 @@ impl Host {
             record_capture: None,
             libraries: crate::libcache::enabled(&spec.roots),
             library_capture: None,
+            library_loading: None,
             facts: None,
             tree: None,
             tree_saved: true,
@@ -1490,6 +1495,7 @@ impl Host {
         aims: &[crate::Aim],
         face: Option<&Face>,
     ) -> Option<crate::server::Wire> {
+        self.join_library_loading();
         self.record_capture = None;
         self.library_capture = None;
         if !(self.records || self.libraries)
@@ -1526,11 +1532,34 @@ impl Host {
             libraries: self.libraries,
             renderer: self.renderer,
             facts: &mut self.facts,
+            capture: true,
             echo: true,
         }
         .run(tree, &pinned, walked, aims, face);
         self.record_capture = probed.record_capture;
         self.library_capture = probed.library_capture;
+        if probed.deferred {
+            let (spec, snapshot) = (self.spec.clone(), probed.tree.snapshot.clone());
+            let mut facts = self.facts.take();
+            self.library_loading = std::thread::Builder::new()
+                .name("dartq-analyzer-cold-capture".into())
+                .spawn(move || {
+                    // A pool of its own, half the cores: the daemon's
+                    // walks and stats keep the global pool, and the
+                    // analysis keeps cores to run on.
+                    let mut load = || load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
+                    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
+                    let loaded = match rayon::ThreadPoolBuilder::new()
+                        .num_threads(threads.max(1))
+                        .build()
+                    {
+                        Ok(pool) => pool.install(load),
+                        Err(_) => load(),
+                    };
+                    (loaded, facts)
+                })
+                .ok();
+        }
         self.tree = Some(probed.tree);
         self.tree_saved = false;
         if let Some((files, diagnostics)) = probed.counts {
@@ -1564,6 +1593,7 @@ impl Host {
     /// environment the walk does not record. With no capture, the live
     /// server's entries ([`Host::live_persist`]). Runs after the reply.
     fn library_persist(&mut self) {
+        self.join_library_loading();
         let Some(captured) = self.library_capture.take() else {
             self.live_persist();
             return;
@@ -1596,6 +1626,31 @@ impl Host {
             Err(why) => self
                 .files
                 .event(&format!("dartq analyze: library cache not saved ({why})")),
+        }
+    }
+
+    /// Takes the cold arm's capture from its load beside the analysis
+    /// ([`Probed::deferred`]), the facts table back with it. The capture
+    /// stands only while the tree keeps its event-history mark: a load
+    /// that may follow the server's reads is proved by the history alone,
+    /// never by the fresh walk of [`Host::rewalk`].
+    fn join_library_loading(&mut self) {
+        let Some(loading) = self.library_loading.take() else {
+            return;
+        };
+        let (loaded, facts) = loading.join().expect("the capture thread does not panic");
+        self.facts = facts;
+        match loaded {
+            Ok(workspace) if self.tree.as_ref().is_some_and(|tree| tree.mark.is_some()) => {
+                self.library_capture = Some(workspace);
+            }
+            Ok(_) => self
+                .files
+                .event("dartq analyze: library cache not saved (the tree lost its history)"),
+            Err(why) => self.files.event(&format!(
+                "dartq analyze: library cache off for this tree ({})",
+                why.0
+            )),
         }
     }
 
@@ -3322,6 +3377,9 @@ pub(crate) struct Probe<'a> {
     pub(crate) libraries: bool,
     pub(crate) renderer: FaceRenderer,
     pub(crate) facts: &'a mut Option<(PathBuf, crate::libcache::workspace::Kept)>,
+    /// Whether the caller writes the served render's library entries — a
+    /// daemon's cold arm — and so needs the capture on a miss.
+    pub(crate) capture: bool,
     /// Whether events echo to stderr (a daemon's) or only reach the log
     /// (a client's, whose stderr is the user's).
     pub(crate) echo: bool,
@@ -3337,6 +3395,11 @@ pub(crate) struct Probed {
     /// The loaded tree a served render's library entries are written
     /// under.
     pub(crate) library_capture: Option<crate::libcache::workspace::Workspace>,
+    /// Whether the lookup could not hit (no pack of the served shape) and
+    /// the capture is left to load beside the analysis: the restored tree
+    /// carries an event-history mark, so the persist's proof that the
+    /// tree held still covers the load wherever it falls after the mark.
+    pub(crate) deferred: bool,
     /// The face counts of a library-cache hit.
     pub(crate) counts: Option<(u64, u64)>,
     pub(crate) report_ms: u64,
@@ -3418,6 +3481,7 @@ impl Probe<'_> {
             tree,
             record_capture: None,
             library_capture: None,
+            deferred: false,
             counts: None,
             report_ms: 0,
         };
@@ -3489,6 +3553,27 @@ impl Probe<'_> {
                 crate::libcache::workspace::shape(&base, self.roots, self.spec.packages.as_deref());
             (base, shape)
         });
+        // Without a pack of the shape the load is filed under, the lookup
+        // misses whatever the load finds: the load is the capture alone,
+        // which a client does not keep and a daemon's cold arm takes
+        // beside the analysis — off the answer's path.
+        if filed
+            .as_ref()
+            .is_some_and(|(_, shape)| !crate::libcache::Pack::exists(&root, shape))
+            && (!self.capture || probed.tree.mark.is_some())
+        {
+            self.event(&format!(
+                "dartq analyze: library cache miss (no pack; walk {} ms, load {})",
+                walked.as_millis(),
+                if self.capture {
+                    "beside the analysis"
+                } else {
+                    "skipped"
+                }
+            ));
+            probed.deferred = self.capture;
+            return;
+        }
         let (loaded, pack) = rayon::join(
             || {
                 load_workspace(
@@ -3637,6 +3722,7 @@ pub(crate) fn answer_cold(
         libraries,
         renderer,
         facts: &mut facts,
+        capture: false,
         echo: false,
     }
     .run(tree, &pinned, walked, aims, face);

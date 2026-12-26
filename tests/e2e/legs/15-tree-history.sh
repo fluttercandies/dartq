@@ -155,6 +155,15 @@ int app() => f0() + f1() + missing;
   run_dartq_in r15-seed "$HISTORY_PKG" analyze --format json . >/dev/null
   history_wait_saved 0 || bad "the first run's entries are saved" \
     "$(history_events | grep -E 'library cache|gate' | tail -2)"
+  # No pack to look up: the client skips the load, and the daemon takes
+  # its capture beside the analysis — the entries above came from it.
+  if history_has 'no pack; walk [0-9]* ms, load skipped' \
+    && history_has 'no pack; walk [0-9]* ms, load beside the analysis'; then
+    ok "the first run's capture loads beside the analysis"
+  else
+    bad "the first run's capture loads beside the analysis" \
+      "$(history_events | grep 'library cache' | head -3)"
+  fi
 
   history_check same "an unchanged tree"
   history_hit same "an unchanged tree"
