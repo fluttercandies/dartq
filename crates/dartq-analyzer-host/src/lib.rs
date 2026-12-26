@@ -215,7 +215,7 @@ pub struct Spec {
     pub plugin_sidecar: Option<bool>,
     /// A pooled daemon's analysis context: the root `.dart` file aims
     /// share when they are one context that runs plugins
-    /// ([`crate::sidecar::admit::file_context`]). It keys a pool of its
+    /// (`sidecar::admit::file_context`). It keys a pool of its
     /// own, which only file aims of that context join; `None` is the
     /// SDK-wide pool.
     #[serde(default)]
