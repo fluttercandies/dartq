@@ -25,8 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a daemon skips the load, and the daemon loads the capture its entries
   are written under on a pool of half the cores while the server
   analyzes; the entries are still written only when the tree's event
-  history shows it held still through the analysis. On a 22k-library
-  workspace with every cache cold (the analyzer's byte store, the plugin
+  history shows it held still through the analysis. The entries are
+  written on a thread of their own once that load is done, so the next
+  request no longer waits for the load and the write after the reply: a
+  second ask sent right after a member's first file took 4.4–4.9 s and
+  now takes 0.15 s, what it takes once the daemon is idle. On a
+  22k-library workspace with every cache cold (the analyzer's byte store, the plugin
   host's, dartq's own), a member's first file takes 2.4 s (was 6.2 s;
   `dart analyze` 4.3–4.5 s under the same cold store) and a file with a
   large import closure 20.7 s (was 22.8 s; `dart analyze` 36–37 s).

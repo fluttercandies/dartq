@@ -406,6 +406,10 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 pressure.reset();
             }
             Err(RecvTimeoutError::Timeout) => {
+                // An idle moment takes back a finished cold persist: its
+                // facts table and the tree's mark are saved off the next
+                // ask's path.
+                host.join_cold(false);
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
@@ -578,6 +582,10 @@ struct Host {
     /// lookup could not hit ([`Probed::deferred`]); the facts table
     /// travels with it.
     library_loading: Option<std::thread::JoinHandle<Captured>>,
+    /// That load's persist, beside the asks that follow its reply
+    /// ([`Host::persist_cold_beside`]); the facts table and the tree's
+    /// next mark come back with it.
+    cold_persisting: Option<std::thread::JoinHandle<ColdPersisted>>,
     /// What the library cache's loads keep between them
     /// ([`crate::libcache::workspace::Kept`]) and the base it is kept
     /// for, saved after each reply that changed it.
@@ -752,6 +760,7 @@ impl Host {
             libraries: crate::libcache::enabled(&spec.roots),
             library_capture: None,
             library_loading: None,
+            cold_persisting: None,
             facts: None,
             tree: None,
             tree_saved: true,
@@ -1495,7 +1504,6 @@ impl Host {
         aims: &[crate::Aim],
         face: Option<&Face>,
     ) -> Option<crate::server::Wire> {
-        self.join_library_loading();
         self.record_capture = None;
         self.library_capture = None;
         if !(self.records || self.libraries)
@@ -1505,6 +1513,9 @@ impl Host {
         {
             return None;
         }
+        // A cold arm again (its server gone): the last cold capture's
+        // load and persist hand the facts table back first.
+        self.join_cold(true);
         let probing = Instant::now();
         let roots = self.roots();
         let sdk = self.launch.as_ref().expect("checked above").sdk.clone();
@@ -1593,7 +1604,11 @@ impl Host {
     /// environment the walk does not record. With no capture, the live
     /// server's entries ([`Host::live_persist`]). Runs after the reply.
     fn library_persist(&mut self) {
-        self.join_library_loading();
+        if self.library_loading.is_some() {
+            self.persist_cold_beside();
+            return;
+        }
+        self.join_cold(false);
         let Some(captured) = self.library_capture.take() else {
             self.live_persist();
             return;
@@ -1629,29 +1644,106 @@ impl Host {
         }
     }
 
-    /// Takes the cold arm's capture from its load beside the analysis
-    /// ([`Probed::deferred`]), the facts table back with it. The capture
-    /// stands only while the tree keeps its event-history mark: a load
-    /// that may follow the server's reads is proved by the history alone,
-    /// never by the fresh walk of [`Host::rewalk`].
-    fn join_library_loading(&mut self) {
+    /// Hands the cold arm's capture, still loading beside the analysis
+    /// ([`Probed::deferred`]), to a thread that waits for the load and
+    /// writes its entries, so the asks after the reply never queue behind
+    /// either. The server's error map is taken now — the settled render's
+    /// — and the tree's event history proves it still standing once the
+    /// load is done: a load that may follow the server's reads is proved
+    /// by the history alone, never by a fresh walk.
+    fn persist_cold_beside(&mut self) {
         let Some(loading) = self.library_loading.take() else {
             return;
         };
-        let (loaded, facts) = loading.join().expect("the capture thread does not panic");
-        self.facts = facts;
-        match loaded {
-            Ok(workspace) if self.tree.as_ref().is_some_and(|tree| tree.mark.is_some()) => {
-                self.library_capture = Some(workspace);
-            }
-            Ok(_) => self
+        self.persist_due = false;
+        let roots = self.roots();
+        let tree = self
+            .tree
+            .as_ref()
+            .and_then(|tree| Some((tree.mark.clone()?, tree.plan.clone(), tree.snapshot.clone())));
+        let rows = self.server.as_ref().map(crate::server::Server::error_files);
+        let mode = self.sidecar.served_tag();
+        let (spec, files) = (self.spec.clone(), self.files.clone());
+        let spawned = std::thread::Builder::new()
+            .name("dartq-analyzer-cold-persist".into())
+            .spawn(move || {
+                let (loaded, mut facts) =
+                    loading.join().expect("the capture thread does not panic");
+                let event = |why: &str| files.event(&format!("dartq analyze: library cache {why}"));
+                let mark = (|| {
+                    let captured = match loaded {
+                        Ok(captured) => captured,
+                        Err(why) => {
+                            event(&format!("off for this tree ({})", why.0));
+                            return None;
+                        }
+                    };
+                    let (Some((mark, plan, snapshot)), Some(rows)) = (tree, rows) else {
+                        event("not saved (the tree lost its history)");
+                        return None;
+                    };
+                    let Some(mark) = crate::archive::quiet_since(&mark, &plan, &snapshot) else {
+                        event("not saved (the tree moved during the analysis)");
+                        return None;
+                    };
+                    let Some(mode) = mode else {
+                        files.event(UNPINNED);
+                        return Some(mark);
+                    };
+                    let digest = live_digest(&snapshot, &mode);
+                    Persist {
+                        spec,
+                        roots,
+                        files: files.clone(),
+                        plan,
+                        snapshot,
+                        captured,
+                        digest,
+                        mode,
+                        rows,
+                        mark: None,
+                    }
+                    .run();
+                    Some(mark)
+                })();
+                if let Some((base, kept)) = facts.as_mut() {
+                    kept.save(&crate::libcache::root(), base);
+                }
+                ColdPersisted { facts, mark }
+            });
+        match spawned {
+            Ok(handle) => self.cold_persisting = Some(handle),
+            Err(_) => self
                 .files
-                .event("dartq analyze: library cache not saved (the tree lost its history)"),
-            Err(why) => self.files.event(&format!(
-                "dartq analyze: library cache off for this tree ({})",
-                why.0
-            )),
+                .event("dartq analyze: library cache not saved (no persist thread)"),
         }
+    }
+
+    /// Takes the cold capture's persist back once it is done — at once
+    /// when `wait` — with the facts table it borrowed (saved by the
+    /// thread) and the mark the tree held still to, saving the tree.
+    fn join_cold(&mut self, wait: bool) {
+        if wait && self.library_loading.is_some() {
+            self.persist_cold_beside();
+        }
+        let Some(handle) = self
+            .cold_persisting
+            .take_if(|handle| wait || handle.is_finished())
+        else {
+            return;
+        };
+        let persisted = handle.join().expect("the persist thread does not panic");
+        self.facts = persisted.facts;
+        if let Some(tree) = self.tree.as_mut() {
+            tree.mark = persisted.mark;
+            self.tree_saved = false;
+        }
+        self.save_tree();
+    }
+
+    /// Whether the cold capture still holds the facts table.
+    fn cold_pending(&self) -> bool {
+        self.library_loading.is_some() || self.cold_persisting.is_some()
     }
 
     /// The capture's stamp proof without an event history: a fresh walk
@@ -1703,6 +1795,13 @@ impl Host {
     /// An unchanged (tree, mode) already written starts nothing.
     fn live_capture(&mut self, roots: &[PathBuf], pinned: Option<Pinned>) {
         self.capturing = None;
+        self.join_cold(false);
+        // The cold capture's persist still holds the facts table: this
+        // settle writes no entries, rather than load the table again
+        // beside it.
+        if self.cold_pending() {
+            return;
+        }
         let Some(server) = self.server.as_ref() else {
             return;
         };
@@ -2048,6 +2147,7 @@ impl Host {
     /// the live server's pending entries and the freshness archive of
     /// the tree as it stands.
     fn retire(&mut self) {
+        self.join_cold(true);
         self.persist_due |= self.server.is_some();
         // The last word is no ask's to wait for: the write in flight
         // first, so this one is not skipped.
@@ -3884,6 +3984,14 @@ struct Capturing {
 
 /// What a capture thread hands back: the loaded tree and the facts table
 /// it took along.
+/// What the cold capture's persist hands back ([`Host::join_cold`]): the
+/// facts table it borrowed, and the mark the tree held still to (`None`
+/// when the history no longer proves it).
+struct ColdPersisted {
+    facts: Option<(PathBuf, crate::libcache::workspace::Kept)>,
+    mark: Option<crate::archive::Mark>,
+}
+
 type Captured = (
     Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable>,
     Option<(PathBuf, crate::libcache::workspace::Kept)>,
