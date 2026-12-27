@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-27
+
+### Fixed
+
+- The Windows build: the resident `dartq analyze` path's plugin-root and
+  pooled-context reads are unix-only like the rest of that path; on
+  Windows `dartq analyze` still runs `dart analyze` per run. CI now checks
+  the release binary on Windows on every push.
+- The release workflow builds the macOS arm64 binary on the `macos-15`
+  runner instead of `macos-latest`, whose macOS 26 pool left the job
+  unassigned until it was cancelled, and caps each build at 45 minutes.
+  0.1.39 was tagged but never released; its changes ship here.
+
 ## [0.1.39] - 2026-12-23
 
 ### Changed
