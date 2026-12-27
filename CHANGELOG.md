@@ -342,6 +342,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `package:test` through a local re-export, either side of a conditional
   import: its report needs the attempt count, which no runner event
   carries.
+- `dartq test` and `dartq flutter test` send a run whose `dart_test.yaml`
+  configures a retry (`retry:` at the top level or in a tag's or a
+  platform's settings) to the stock runner. Such a run went to the
+  engine, which reported a test that passed on its retry as failed and
+  exited 1 where `dart test` reports `All tests passed! (1 flaky)` and
+  exits 0.
 - On macOS, the RSS budget and the process-tree kill of a resident
   analyzer see a set-user-ID descendant again: a process whose info the
   kernel refuses is checked for life, and one this user may signal has

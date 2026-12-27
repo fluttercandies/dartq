@@ -935,7 +935,7 @@ pub(super) fn file_config(root: &Path) -> Result<FileConfig, ()> {
         };
     };
     let key = |name: &str| map.get(serde_yaml::Value::String(name.to_owned()));
-    if RUNNER_ONLY_KEYS.iter().any(|name| key(name).is_some()) {
+    if RUNNER_ONLY_KEYS.iter().any(|name| key(name).is_some()) || spells_retry(&value) {
         return Err(());
     }
     let paths = match key("paths") {
@@ -974,6 +974,21 @@ pub(super) fn file_config(root: &Path) -> Result<FileConfig, ()> {
         concurrency,
         selects,
     })
+}
+
+/// Whether a `retry` key sits anywhere in `value` — at the top level or
+/// in a tag's or a platform's settings: a retried test's report needs
+/// its attempt count, which no runner event carries. A tag merely named
+/// `retry` costs a stock run, never a wrong report.
+fn spells_retry(value: &serde_yaml::Value) -> bool {
+    match value {
+        serde_yaml::Value::Mapping(map) => map
+            .iter()
+            .any(|(key, value)| key.as_str() == Some("retry") || spells_retry(value)),
+        serde_yaml::Value::Sequence(items) => items.iter().any(spells_retry),
+        serde_yaml::Value::Tagged(tagged) => spells_retry(&tagged.value),
+        _ => false,
+    }
 }
 
 /// The user configuration file `package:test` merges under every run
@@ -3316,6 +3331,15 @@ mod tests {
         assert!(file_config(root).is_err());
         fs::write(root.join("dart_test.yaml"), "presets: {ci: {}}\n").expect("write");
         assert!(file_config(root).is_err());
+        // A retry, wherever the file configures one.
+        for retry in [
+            "retry: 2\n",
+            "tags:\n  flaky:\n    retry: 2\n",
+            "on_os:\n  macos:\n    retry: 1\n",
+        ] {
+            fs::write(root.join("dart_test.yaml"), retry).expect("write");
+            assert!(file_config(root).is_err(), "{retry}");
+        }
     }
 
     /// Only a verified `test_core` runs on the engine; any other — or none
