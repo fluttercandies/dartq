@@ -105,6 +105,7 @@ fn explain(args: &[String], format: Format) -> Result<(), (u8, String)> {
     })?;
     let runner = dartq_test::Runner {
         bin: &bin,
+        arg0: None,
         args: &inv.pass,
         flutter,
     };

@@ -33,6 +33,10 @@ const RUN_TIMEOUT: Duration = Duration::from_mins(30); // 30 min
 pub struct ExecConfig {
     /// The `dart` binary.
     pub dart_bin: PathBuf,
+    /// The `argv[0]` the runner starts under (unix), when it is not
+    /// `dart_bin` itself: `dart`, as a shell spells the VM it finds on
+    /// `PATH`. Suites read it as `Platform.executable`.
+    pub arg0: Option<&'static str>,
     /// Working directory (workspace root).
     pub cwd: PathBuf,
     /// Extra args passed through to the test binary.
@@ -174,7 +178,7 @@ pub fn execute_grouped(
     cfg: &ExecConfig,
 ) -> Result<Execution, ExecError> {
     batched(files, |batch| {
-        let mut cmd = Command::new(&cfg.dart_bin);
+        let mut cmd = runner(cfg);
         cmd.args(group.args())
             .args(["--reporter", "json"])
             .args(batch.iter().map(|p| p.as_os_str()))
@@ -424,7 +428,7 @@ fn kill_group(child: &mut Child) {
 
 /// `dart test --reporter json <files> <extra args>`.
 fn build_command(files: &[PathBuf], cfg: &ExecConfig) -> Result<Command, ExecError> {
-    let mut cmd = Command::new(&cfg.dart_bin);
+    let mut cmd = runner(cfg);
     cmd.args(["test", "--reporter", "json"])
         .args(files.iter().map(|p| p.as_os_str()))
         .args(&cfg.extra_args)
@@ -432,6 +436,16 @@ fn build_command(files: &[PathBuf], cfg: &ExecConfig) -> Result<Command, ExecErr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     Ok(cmd)
+}
+
+/// `cfg.dart_bin`, started under `cfg.arg0`.
+fn runner(cfg: &ExecConfig) -> Command {
+    let mut cmd = Command::new(&cfg.dart_bin);
+    #[cfg(unix)]
+    if let Some(arg0) = cfg.arg0 {
+        std::os::unix::process::CommandExt::arg0(&mut cmd, arg0);
+    }
+    cmd
 }
 
 /// What the reporter stream yielded.

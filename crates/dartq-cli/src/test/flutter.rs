@@ -452,6 +452,7 @@ fn open_cache(plan: &Plan) -> (Option<dartq_test::Cache>, Vec<Option<String>>) {
     let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
     let runner = dartq_test::Runner {
         bin: &plan.flutter,
+        arg0: None,
         args: &plan.inv.pass,
         flutter: true,
     };
@@ -487,6 +488,7 @@ fn execute(
     let args = plan.inv.pass.clone();
     let runner = dartq_test::Runner {
         bin: &plan.flutter,
+        arg0: None,
         args: &args,
         flutter: true,
     };
@@ -1267,6 +1269,7 @@ fn run_shards(
                 previous = Some(prepared);
                 let cfg = ExecConfig {
                     dart_bin: plan.flutter.clone(),
+                    arg0: None,
                     cwd: root.clone(),
                     extra_args: ["--no-pub".to_owned(), format!("--concurrency={per_shard}")]
                         .into_iter()
@@ -1705,6 +1708,7 @@ fn grouped_pass(
     let (sender, receiver) = std::sync::mpsc::channel::<dartq_test::Streamed>();
     let cfg = ExecConfig {
         dart_bin: PathBuf::new(),
+        arg0: None,
         cwd: root.clone(),
         extra_args: Vec::new(),
         timeout: Some(idle_timeout()),

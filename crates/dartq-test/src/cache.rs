@@ -218,6 +218,9 @@ const PACKAGE_INPUTS: &[&str] = &[
 pub struct Runner<'a> {
     /// The `dart`/`flutter` entry point invoked.
     pub bin: &'a Path,
+    /// The `argv[0]` it starts under, when not `bin` itself
+    /// ([`crate::ExecConfig::arg0`]): a suite's `Platform.executable`.
+    pub arg0: Option<&'a str>,
     /// Arguments passed through to the runner.
     pub args: &'a [String],
     pub flutter: bool,
@@ -1241,6 +1244,9 @@ impl Cache {
                 Some(entry) => hasher.update(&[1]).update(&entry.digest),
                 None => hasher.update(&[0]),
             };
+        }
+        if let Some(arg0) = runner.arg0 {
+            hasher.update(&[2]).update(arg0.as_bytes());
         }
         for arg in runner.args {
             hasher.update(&(arg.len() as u64).to_le_bytes());
@@ -2569,6 +2575,7 @@ mod tests {
     fn runner(bin: &Path) -> Runner<'_> {
         Runner {
             bin,
+            arg0: None,
             args: &[],
             flutter: false,
         }
@@ -3237,6 +3244,7 @@ mod tests {
         let bin = root.join("pubspec.yaml");
         let flutter = Runner {
             bin: &bin,
+            arg0: None,
             args: &[],
             flutter: true,
         };
@@ -3451,6 +3459,7 @@ void main() {}
         let mut cache = Cache::with_store(&root, tmp.path().join("store"));
         let flutter = Runner {
             bin: &bin,
+            arg0: None,
             args: &[],
             flutter: true,
         };
@@ -3699,8 +3708,8 @@ void main() {}
         assert_eq!(encode_uri_segment("a/b"), "a%2Fb");
     }
 
-    /// The key covers the runner invocation: arguments and the tool reach
-    /// it.
+    /// The key covers the runner invocation: arguments, the tool and the
+    /// `argv[0]` it starts under reach it.
     #[test]
     fn keys_cover_the_runner_arguments_and_tool() {
         let (tmp, root) = fixture();
@@ -3713,6 +3722,7 @@ void main() {}
                 &suites,
                 Runner {
                     bin: &bin,
+                    arg0: None,
                     args: &["--name=x".to_owned()],
                     flutter: false,
                 },
@@ -3723,13 +3733,26 @@ void main() {}
                 &suites,
                 Runner {
                     bin: &bin,
+                    arg0: None,
                     args: &[],
                     flutter: true,
                 },
             )
             .expect("keys");
+        let spelled = cache
+            .keys(
+                &suites,
+                Runner {
+                    bin: &bin,
+                    arg0: Some("dart"),
+                    args: &[],
+                    flutter: false,
+                },
+            )
+            .expect("keys");
         assert_ne!(plain[0], named[0], "arguments are inputs");
         assert_ne!(plain[0], flutter[0], "the tool is an input");
+        assert_ne!(plain[0], spelled[0], "argv[0] is an input");
     }
 
     /// A run that ends without committing leaves no staged entry behind,
@@ -4000,6 +4023,7 @@ void main() {}
             .to_vec();
         let runner = Runner {
             bin: &bin,
+            arg0: None,
             args: &[],
             flutter: true,
         };

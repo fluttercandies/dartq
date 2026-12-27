@@ -1498,12 +1498,22 @@ pub(crate) fn run_entry(args: &TestArgs) -> u8 {
 struct Plan {
     root: PathBuf,
     dart: PathBuf,
+    /// What `Platform.executable` spells under `dart test` ([`vm_spelling`]).
+    executable: PathBuf,
     inv: Invocation,
     /// Every suite to report, in the order its result is emitted.
     suites: Vec<Suite>,
     workers: usize,
     print_path: bool,
     core: TestCore,
+}
+
+impl Plan {
+    /// The `argv[0]` the runner starts under: `dart` when `dart test` from a
+    /// shell would run this VM as `dart`, else the binary's own path.
+    fn arg0(&self) -> Option<&'static str> {
+        (self.executable == Path::new("dart")).then_some("dart")
+    }
 }
 
 /// Records the ignored resolution inputs for the next `--impacted` run —
@@ -1686,6 +1696,7 @@ fn run(args: &[String]) -> u8 {
     });
     let plan = Plan {
         root,
+        executable: vm_spelling(&dart, dartq_toolchain::find_on_path("dart").as_deref()),
         dart,
         inv,
         suites,
@@ -1849,6 +1860,7 @@ fn open_cache(plan: &Plan) -> (Option<dartq_test::Cache>, Vec<Option<String>>) {
     let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
     let runner = dartq_test::Runner {
         bin: &plan.dart,
+        arg0: plan.arg0(),
         args: &plan.inv.pass,
         flutter: false,
     };
@@ -1878,6 +1890,7 @@ fn execute(
     let runner_args: Vec<String> = plan.inv.pass.clone();
     let runner = dartq_test::Runner {
         bin: &plan.dart,
+        arg0: plan.arg0(),
         args: &runner_args,
         flutter: false,
     };
@@ -1896,9 +1909,7 @@ fn execute(
         color,
         print_path: plan.print_path,
         line_length: terminal_width(),
-        executable: vm_spelling(&plan.dart, dartq_toolchain::find_on_path("dart").as_deref())
-            .display()
-            .to_string(),
+        executable: plan.executable.display().to_string(),
         chain_stack_traces: plan.inv.chain_stack_traces,
         core: plan.core,
     };
@@ -2443,6 +2454,7 @@ fn run_grouped(
             .map(|part| {
                 let cfg = ExecConfig {
                     dart_bin: plan.dart.clone(),
+                    arg0: plan.arg0(),
                     cwd: root.clone(),
                     extra_args: std::iter::once(format!("--concurrency={per_shard}"))
                         .chain(plan.inv.pass.iter().cloned())
@@ -2551,6 +2563,7 @@ fn run_stock(
     let (sender, receiver) = std::sync::mpsc::channel::<dartq_test::Streamed>();
     let cfg = ExecConfig {
         dart_bin: plan.dart.clone(),
+        arg0: plan.arg0(),
         cwd: root.clone(),
         extra_args: std::iter::once(format!("--concurrency={workers}"))
             .chain(plan.inv.pass.iter().cloned())

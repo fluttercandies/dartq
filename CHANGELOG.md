@@ -325,6 +325,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, where it printed the VM's absolute path; a Flutter SDK's
   `bin/dart`, which runs its bundled VM by path, still prints that path.
   A run handed to the stock runner starts it under the same name.
+- A suite run by `dartq test`, grouped or under the stock runner, reads
+  `Platform.executable` as `dart` when the `dart` on `PATH` is the VM
+  that runs it, as under `dart test`, where it read the VM's absolute
+  path; `Platform.executableArguments` names the same
+  `--executable_name`. The runner now starts under that name, and the
+  name is part of each suite's cache key, so a stored result printed
+  under the old name reruns once. `Platform.resolvedExecutable`,
+  `Platform.script` (a suite reading it runs under the stock runner) and
+  every value under `flutter test` already matched; an e2e leg compares
+  all four, printed by grouped, stock and replayed suites, with the
+  stock runner's on Dart 3.12 and 3.13 and Flutter 3.47.
 - `dartq test` renders the reporters of the `test_core` the run resolves
   (`dart test`) or the tool pins (`flutter test`), release by release:
   with `package:test` 1.34.0 (`test_core` 0.6.22) the `failures-only`
