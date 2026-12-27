@@ -3616,6 +3616,12 @@ mod tests {
         freshness.wait_ns = 0.0;
         assert_eq!(freshness.wait_bound(), WAIT_MIN);
         assert!(freshness.armed());
+        // `fseventsd` may still deliver the fixture's own writes, which
+        // predate the streams, after the covering walk below: a fresh
+        // process arms within milliseconds of writing the tree. A held
+        // barrier lands them first — per-stream order puts every earlier
+        // event ahead of its cookie — so the walk drains them.
+        assert_eq!(freshness.sync(WAIT_MAX), Sync::Held);
         // Spends the arm's covering walk, which `quiet` refuses.
         freshness.check(&tree.roots());
         freshness.wait_ns = 0.0;
