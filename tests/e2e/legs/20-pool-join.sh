@@ -8,7 +8,10 @@
 # settle, and no library cache entry the daemon writes answers a state
 # with another state's rows. A root the pool evicted, edited, and joined
 # again is analyzed as it stands (`DARTQ_POOL_HOT_SECS`, the test-only
-# hot window, lets the roots go cold within seconds).
+# hot window, lets the roots go cold within seconds). A root that joins
+# while the cold arm's first capture is still being written leaves no
+# archive of the old tree under the joined set's key: a later daemon over
+# both roots sees an edit to the joined one.
 #
 # Needs a Unix host and the real Dart SDK (DARTQ_DART_SDK); otherwise
 # SKIP.
@@ -109,6 +112,7 @@ int _unused() => 0;
 
   pool_quiet "$work/quiet"
   pool_evict "$work/evict" "$warned" "$broken"
+  pool_cold_tree "$work/cold"
   unset DARTQ_DART DARTQ_IDE DARTQ_LIBRARY_CACHE DARTQ_ANSWER_RECORD
 }
 
@@ -199,4 +203,45 @@ pool_evict() {
   history_events >"$EVIDENCE/r20-evict-events.log"
   history_stop
   unset DARTQ_POOL DARTQ_POOL_MAX_ROOTS DARTQ_POOL_HOT_SECS
+}
+
+# pool_cold_tree WORK — a file of a large root founds the pool cold (no
+# library-cache pack, so its capture loads and is written past the
+# reply) and a file of another root joins while that write runs. A
+# later daemon over both roots — no pool, the joined set's archive key —
+# then reports an edit to the joined root's file, byte for byte as
+# `dart analyze` does.
+pool_cold_tree() {
+  local work="$1"
+  rm -rf "$work"
+  mkdir -p "$work/.git"
+  make_pkg "$work/w1" w1
+  gen_files "$work/w1" 30000
+  wf "$work/w1/lib/a.dart" "int a() => 1;
+"
+  make_pkg "$work/w2" w2
+  wf "$work/w2/lib/b.dart" "int b() => 1;
+"
+  history_stop
+  history_clear
+  export DARTQ_POOL=1 DARTQ_ANSWER_RECORD=1
+  run_dartq_in r20-cold-w1 "$work/w1" analyze --format json lib/a.dart >/dev/null
+  run_dartq_in r20-cold-w2 "$work/w2" analyze --format json lib/b.dart >/dev/null
+  served_check cold-join "the joining root" "$work/w1/lib/a.dart" "$work/w2/lib/b.dart"
+  # The pool stays up: the cold capture's write lands, and an idle tick
+  # takes it back, while it serves both files.
+  history_wait_saved 0 || true
+  sleep 3
+  history_events >"$EVIDENCE/r20-cold-events.log"
+  history_stop
+  unset DARTQ_POOL
+  join_check cold-both "$work" "a later daemon over both roots" w1/lib/a.dart w2/lib/b.dart
+  history_stop
+  wf "$work/w2/lib/b.dart" "int b() => 's';
+"
+  join_check cold-edit "$work" "an edit to the joined root, then both roots" \
+    w1/lib/a.dart w2/lib/b.dart
+  history_events >"$EVIDENCE/r20-cold-events.log"
+  history_stop
+  unset DARTQ_ANSWER_RECORD
 }

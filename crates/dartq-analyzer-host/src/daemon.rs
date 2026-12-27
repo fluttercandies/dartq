@@ -1657,6 +1657,12 @@ impl Host {
         };
         self.persist_due = false;
         let roots = self.roots();
+        // A pool that joined or evicted roots since the capture serves
+        // another tree: its error map holds no settled render of this one.
+        let moved = self
+            .tree
+            .as_ref()
+            .is_some_and(|tree| tree.plan.roots() != roots.as_slice());
         let tree = self
             .tree
             .as_ref()
@@ -1678,6 +1684,10 @@ impl Host {
                             return None;
                         }
                     };
+                    if moved {
+                        event("not saved (the served roots changed)");
+                        return None;
+                    }
                     let (Some((mark, plan, snapshot)), Some(rows)) = (tree, rows) else {
                         event("not saved (the tree lost its history)");
                         return None;
@@ -2051,9 +2061,6 @@ impl Host {
         if let Some(mark) = crate::archive::mark_of(plan, since, cookie) {
             crate::archive::save(
                 &crate::archive::path(&roots, self.spec.packages.as_deref()),
-                &roots,
-                self.spec.packages.as_deref(),
-                &self.spec.sdk_home(),
                 &snapshot,
                 plan,
                 &mark,
@@ -2120,22 +2127,25 @@ impl Host {
     }
 
     /// Saves the cold arm's restored tree to the freshness archive once,
-    /// under the mark it holds from.
+    /// under the mark it holds from and the roots it was restored for.
+    /// A pool that joined or evicted roots since serves another tree:
+    /// the restored one is saved by no one, its mark dropped.
     fn save_tree(&mut self) {
         if self.tree_saved {
             return;
         }
-        let roots = self.roots();
-        let Some(tree) = self.tree.as_ref() else {
+        let served = self.roots();
+        let Some(tree) = self.tree.as_mut() else {
             return;
         };
         self.tree_saved = true;
+        if tree.plan.roots() != served.as_slice() {
+            tree.mark = None;
+            return;
+        }
         if let Some(mark) = &tree.mark {
             crate::archive::save(
-                &crate::archive::path(&roots, self.spec.packages.as_deref()),
-                &roots,
-                self.spec.packages.as_deref(),
-                &self.spec.sdk_home(),
+                &crate::archive::path(tree.plan.roots(), tree.plan.packages()),
                 &tree.snapshot,
                 &tree.plan,
                 mark,
@@ -3780,9 +3790,6 @@ pub(crate) fn answer_cold(
             scope.spawn(|| {
                 crate::archive::save(
                     &crate::archive::path(&spec.roots, spec.packages.as_deref()),
-                    &spec.roots,
-                    spec.packages.as_deref(),
-                    &spec.sdk_home(),
                     &tree.snapshot,
                     &tree.plan,
                     mark,
@@ -3923,9 +3930,6 @@ impl Persist {
         if let Some(mark) = &self.mark {
             crate::archive::save(
                 &crate::archive::path(&self.roots, self.spec.packages.as_deref()),
-                &self.roots,
-                self.spec.packages.as_deref(),
-                &self.spec.sdk_home(),
                 &self.snapshot,
                 &self.plan,
                 mark,
@@ -6105,6 +6109,52 @@ mod tests {
             !host.files.gate_wait.exists(),
             "the mark leaves with the wait"
         );
+    }
+
+    /// The cold arm's tree is archived under the roots it was restored
+    /// for, and only while the pool still serves them: a root the pool
+    /// joined since would otherwise file the old tree under the new
+    /// set's key, and the next daemon over that set would replay a tree
+    /// that never walked the joined root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cold_tree_is_archived_only_under_the_roots_it_holds() {
+        let dir = tempfile::tempdir().expect("daemon dir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        let (w1, w2) = (base.join("w1"), base.join("w2"));
+        for root in [&w1, &w2] {
+            std::fs::create_dir_all(root.join("lib")).expect("lib");
+            std::fs::write(root.join("lib/a.dart"), "int a = 0;\n").expect("write");
+        }
+        let spec = Spec {
+            pool: true,
+            ..record_spec("3.13.7", &[w1.to_str().expect("utf-8")], None)
+        };
+        let renderer: FaceRenderer = |_, _| unreachable!("nothing renders");
+        let mut host = Host::new(&spec, dir.path(), Inode { dev: 0, ino: 0 }, renderer);
+        let cold = || {
+            let (tree, _, _) = restore(&spec, &spec.roots, true);
+            assert!(tree.mark.is_some(), "a walked tree holds from a mark");
+            tree
+        };
+
+        host.tree = Some(cold());
+        host.tree_saved = false;
+        host.active.push((w2.clone(), Instant::now()));
+        let pooled = crate::archive::path(&host.roots(), None);
+        host.save_tree();
+        assert!(!pooled.exists(), "the old tree is filed under no new key");
+        let own = crate::archive::path(&spec.roots, None);
+        assert!(!own.exists(), "nor saved for roots no longer served alone");
+        let tree = host.tree.as_ref().expect("the tree stays");
+        assert!(tree.mark.is_none(), "its mark is dropped");
+
+        host.active.truncate(1);
+        host.tree = Some(cold());
+        host.tree_saved = false;
+        host.save_tree();
+        assert!(own.exists(), "a tree of the served roots is saved");
+        let _ = std::fs::remove_file(own);
     }
 
     /// A one-library tree, its loaded workspace, and a store holding its

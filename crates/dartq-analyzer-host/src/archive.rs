@@ -302,17 +302,10 @@ fn replayed(
     })
 }
 
-/// Saves `snapshot` as of `mark`. A tree that cannot be archived (see
-/// the module docs) or a failed write leaves no archive.
-pub(crate) fn save(
-    path: &Path,
-    roots: &[PathBuf],
-    packages: Option<&Path>,
-    sdk_home: &Path,
-    snapshot: &Snapshot,
-    plan: &WalkPlan,
-    mark: &Mark,
-) {
+/// Saves `snapshot` as of `mark`, under the shape `plan` was walked
+/// for. A tree that cannot be archived (see the module docs) or a failed
+/// write leaves no archive.
+pub(crate) fn save(path: &Path, snapshot: &Snapshot, plan: &WalkPlan, mark: &Mark) {
     if !archivable(snapshot, plan, mark) {
         let _ = std::fs::remove_file(path);
         return;
@@ -320,9 +313,9 @@ pub(crate) fn save(
     let archive = Archive {
         format: FORMAT,
         binary: crate::binary_identity(),
-        roots,
-        packages,
-        sdk_home,
+        roots: plan.roots(),
+        packages: plan.packages(),
+        sdk_home: plan.sdk_home(),
         plan,
         since: mark.since,
         canary: &mark.canary,

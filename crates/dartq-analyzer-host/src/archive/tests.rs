@@ -59,9 +59,6 @@ impl Tree {
     fn save(&self, restored: &Restored) {
         save(
             &self.archive,
-            &self.roots(),
-            None,
-            &self.sdk,
             &restored.snapshot,
             &restored.plan,
             restored.mark.as_ref().expect("an archivable tree"),

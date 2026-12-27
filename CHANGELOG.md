@@ -309,6 +309,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A pooled daemon no longer files a cold run's tree under the key of a
+  pool that grew while the run's library-cache entries were still being
+  written: a file of another package joining within that window (2 s on
+  a 30k-file package) made the daemon save the first package's tree as
+  the tree of both, and a later daemon over both files replayed it, so
+  an edit to the joined file went unseen and the answered-turn record
+  answered the old rows (`dart analyze` exit 3 with
+  `return_of_invalid_type`, dartq exit 0 and no rows). A tree is now
+  saved only under the roots it was walked for, and only while the
+  daemon still serves exactly those roots; otherwise it is not saved,
+  and neither are the capture's entries.
 - `dartq test` renders the reporters of the `test_core` the run resolves
   (`dart test`) or the tool pins (`flutter test`), release by release:
   with `package:test` 1.34.0 (`test_core` 0.6.22) the `failures-only`
