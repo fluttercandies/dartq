@@ -976,12 +976,15 @@ impl Cache {
     }
 
     /// For each suite of the last [`Self::keys`] call, the first file of
-    /// its closure that spells a test retry ([`FileFacts::retry`]): the
-    /// suite file itself, or a file that imports a test framework library
-    /// (`package:test`, `test_api`, `test_core`, `flutter_test`) — code
-    /// that declares tests. Hosted packages are leaves the closure never
-    /// enters and the Flutter SDK's packages are the toolchain's, so
-    /// neither counts. Empty when the call could not walk the closure.
+    /// its closure that spells a test retry ([`FileFacts::retry`]): any
+    /// file of the package or a path dependency, a part through its
+    /// library and every conditional import's alternatives included —
+    /// test code can reach the framework through a part or a local
+    /// re-export, and a file that only names a `retry:` parameter costs
+    /// a stock run, never a wrong report. Hosted packages are leaves the
+    /// closure never enters and the Flutter SDK's packages are the
+    /// toolchain's, so neither counts. Empty when the call could not
+    /// walk the closure.
     #[must_use]
     pub fn retries(&self) -> &[Option<PathBuf>] {
         &self.retries
@@ -1511,8 +1514,7 @@ impl Cache {
 }
 
 /// The first file reachable from `suite` (and its `wrappers`) through
-/// `graph` that spells a retry where it declares tests (see
-/// [`Cache::retries`]).
+/// `graph` that spells a retry (see [`Cache::retries`]).
 fn retry_site(
     graph: &FxHashMap<PathBuf, Node>,
     suite: &Path,
@@ -1520,12 +1522,6 @@ fn retry_site(
     toolchain: &[PathBuf],
     stamped: impl Fn(&Path) -> Option<Arc<FileFacts>>,
 ) -> Option<PathBuf> {
-    const FRAMEWORK: [&str; 4] = [
-        "package:test/",
-        "package:test_api/",
-        "package:test_core/",
-        "package:flutter_test/",
-    ];
     let mut seen: FxHashSet<&Path> = FxHashSet::default();
     let mut frontier: Vec<&Path> = std::iter::once(suite)
         .chain(wrappers.iter().map(PathBuf::as_path))
@@ -1540,14 +1536,7 @@ fn retry_site(
             Some(Node::Untrusted(_)) => (&[][..], stamped(path)),
             None => continue,
         };
-        if let Some(facts) = facts
-            && facts.retry
-            && (path == suite
-                || facts
-                    .uris
-                    .iter()
-                    .any(|uri| FRAMEWORK.iter().any(|lib| uri.starts_with(lib))))
-        {
+        if facts.is_some_and(|facts| facts.retry) {
             return Some(path.to_path_buf());
         }
         frontier.extend(deps.iter().map(PathBuf::as_path));
@@ -3044,11 +3033,13 @@ mod tests {
         );
     }
 
-    /// A suite retries when its own file, or test code its closure
-    /// reaches, spells a retry; package code that merely names a `retry:`
-    /// parameter is not test code.
+    /// A suite retries when any file its closure reaches spells a retry:
+    /// a helper importing the framework, a part (through its library), a
+    /// helper that reaches it through a local re-export, a conditional
+    /// import's alternative, or package code naming a `retry:` parameter
+    /// (a stock run too many, never a wrong report).
     #[test]
-    fn retries_follow_test_code() {
+    fn retries_follow_the_closure() {
         let (tmp, root) = fixture();
         let write = |rel: &str, body: &str| {
             let path = root.join(rel);
@@ -3083,11 +3074,43 @@ mod tests {
             "test/s_test.dart",
             "void main() { test('x', () {}, retry: 1); }\n",
         );
+        write(
+            "test/p_test.dart",
+            "import 'package:test/test.dart';\npart 'p_cases.dart';\nvoid main() => cases();\n",
+        );
+        write(
+            "test/p_cases.dart",
+            "part of 'p_test.dart';\nvoid cases() => test('x', () {}, retry: 2);\n",
+        );
+        write(
+            "test/support/all.dart",
+            "export 'package:test/test.dart';\n",
+        );
+        write(
+            "test/support/flaky.dart",
+            "import 'all.dart';\nvoid flaky() => test('x', () {}, retry: 2);\n",
+        );
+        write(
+            "test/e_test.dart",
+            "import 'support/flaky.dart';\nvoid main() => flaky();\n",
+        );
+        write("test/c_plain.dart", "void cases() {}\n");
+        write(
+            "test/c_io.dart",
+            "import 'package:test/test.dart';\nvoid cases() => test('x', () {}, retry: 2);\n",
+        );
+        write(
+            "test/c_test.dart",
+            "import 'c_plain.dart' if (dart.library.io) 'c_io.dart';\nvoid main() => cases();\n",
+        );
         let suites: Vec<PathBuf> = [
             "test/a_test.dart",
             "test/r_test.dart",
             "test/n_test.dart",
             "test/s_test.dart",
+            "test/p_test.dart",
+            "test/e_test.dart",
+            "test/c_test.dart",
         ]
         .map(|rel| root.join(rel))
         .to_vec();
@@ -3100,8 +3123,11 @@ mod tests {
             [
                 None,
                 Some(root.join("test/helpers.dart")),
-                None,
+                Some(root.join("lib/net.dart")),
                 Some(root.join("test/s_test.dart")),
+                Some(root.join("test/p_cases.dart")),
+                Some(root.join("test/support/flaky.dart")),
+                Some(root.join("test/c_io.dart")),
             ]
         );
     }

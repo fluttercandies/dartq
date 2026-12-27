@@ -137,7 +137,7 @@ pub struct FileFacts {
     /// Spells a test retry: a `retry:` named argument or the `Retry`
     /// class (`@Retry(2)`, `onPlatform: {…: Retry(…)}`). A retried test's
     /// report needs its configured attempt count, which no protocol event
-    /// carries, so a suite whose test code spells one runs under the stock
+    /// carries, so a suite whose closure spells one runs under the stock
     /// runner (see [`crate::cache::Cache::retries`]). (No serde default,
     /// like `engine_shared`.)
     pub retry: bool,

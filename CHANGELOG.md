@@ -331,9 +331,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reporter's groups follow each release from 0.6.17 to 0.6.21. These
   six releases were compared byte for byte against the stock runner with
   every reporter; a run on any other `test_core`, or none, goes to the
-  stock runner and says why. So does a run whose test code configures a
-  retry (a `retry:` argument, `@Retry`): its report needs the attempt
-  count, which no runner event carries.
+  stock runner and says why. So does a run that configures a retry (a
+  `retry:` argument, `@Retry`) in any file of the project or a path
+  dependency its suites reach — a part, a helper that imports
+  `package:test` through a local re-export, either side of a conditional
+  import: its report needs the attempt count, which no runner event
+  carries.
 - On macOS, the RSS budget and the process-tree kill of a resident
   analyzer see a set-user-ID descendant again: a process whose info the
   kernel refuses is checked for life, and one this user may signal has
