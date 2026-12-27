@@ -3176,13 +3176,6 @@ fn enters_tier2(warm: bool, standby: bool, serving_sdk: bool) -> bool {
     warm && !standby && serving_sdk
 }
 
-/// The pooled admission policy: append `joining` to `active`, evicting
-/// least-recently-used cold non-primary roots (index 0 is the founding
-/// primary — never evicted; a root asked within `hot` of `now` is
-/// hot — never evicted) until the set fits `max_roots`. `Some` is the
-/// evicted list (possibly empty); `None` refuses — the join would need
-/// the primary's or a hot root's place, and `active` is then left
-/// untouched.
 /// A served root of another ask that may change the rows the server
 /// reports under a folder aim of `ask` (its roots stand in for absent
 /// aims, as in `analyze_scoped`). The folder aim reports every analyzed
@@ -3228,6 +3221,13 @@ fn nested_root(ask: &Ask, served: &[PathBuf]) -> Option<PathBuf> {
         .cloned()
 }
 
+/// The pooled admission policy: append `joining` to `active`, evicting
+/// least-recently-used cold non-primary roots (index 0 is the founding
+/// primary — never evicted; a root asked within `hot` of `now` is
+/// hot — never evicted) until the set fits `max_roots`. `Some` is the
+/// evicted list (possibly empty); `None` refuses — the join would need
+/// the primary's or a hot root's place, and `active` is then left
+/// untouched.
 fn admit(
     active: &mut Vec<(PathBuf, Instant)>,
     joining: &[PathBuf],
@@ -3986,8 +3986,6 @@ struct Capturing {
     handle: Option<std::thread::JoinHandle<Captured>>,
 }
 
-/// What a capture thread hands back: the loaded tree and the facts table
-/// it took along.
 /// What the cold capture's persist hands back ([`Host::join_cold`]): the
 /// facts table it borrowed, and the mark the tree held still to (`None`
 /// when the history no longer proves it).
@@ -3996,6 +3994,8 @@ struct ColdPersisted {
     mark: Option<crate::archive::Mark>,
 }
 
+/// What a capture thread hands back: the loaded tree and the facts table
+/// it took along.
 type Captured = (
     Result<crate::libcache::workspace::Workspace, crate::libcache::Uncacheable>,
     Option<(PathBuf, crate::libcache::workspace::Kept)>,
