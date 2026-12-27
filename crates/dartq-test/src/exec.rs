@@ -440,6 +440,7 @@ fn build_command(files: &[PathBuf], cfg: &ExecConfig) -> Result<Command, ExecErr
 
 /// `cfg.dart_bin`, started under `cfg.arg0`.
 fn runner(cfg: &ExecConfig) -> Command {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cmd = Command::new(&cfg.dart_bin);
     #[cfg(unix)]
     if let Some(arg0) = cfg.arg0 {

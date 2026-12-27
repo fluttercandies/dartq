@@ -120,6 +120,7 @@ pub mod ide;
 #[cfg(unix)]
 pub mod libcache;
 pub mod official_yaml;
+#[cfg(unix)]
 mod pinned;
 mod pubspec_paths;
 pub mod report;

@@ -11,14 +11,15 @@
 
 #![allow(clippy::semicolon_if_nothing_returned)]
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
-use crate::Spec;
 use crate::face::{Face, FaceMeta};
 use crate::report::Report;
 use crate::support::{Sdk, Support, support};
 #[cfg(unix)]
-use crate::{Files, SERVE_FLAG};
+use crate::{Files, SERVE_FLAG, Spec};
 
 /// How long a fresh daemon may take to bind its socket.
 #[cfg(unix)]
@@ -186,7 +187,7 @@ pub fn analyze(request: &Request) -> Outcome {
         };
     }
     let roots: Result<Vec<PathBuf>, _> = request.roots.iter().map(std::fs::canonicalize).collect();
-    let Ok(mut roots) = roots else {
+    let Ok(roots) = roots else {
         return Outcome::PerRun {
             reason: None,
             sdk: Some(sdk),
@@ -198,6 +199,22 @@ pub fn analyze(request: &Request) -> Outcome {
             sdk: Some(sdk),
         };
     }
+    #[cfg(unix)]
+    {
+        served(request, sdk, version, roots)
+    }
+    #[cfg(not(unix))]
+    {
+        Outcome::PerRun {
+            reason: None,
+            sdk: Some(sdk),
+        }
+    }
+}
+
+/// The resident path of a served SDK over the canonical `roots`.
+#[cfg(unix)]
+fn served(request: &Request, sdk: Sdk, version: String, mut roots: Vec<PathBuf>) -> Outcome {
     // One daemon per workspace: the roots key the spec, so the spelling
     // must be order-free — sorted and deduplicated.
     roots.sort();
@@ -246,39 +263,28 @@ pub fn analyze(request: &Request) -> Outcome {
         plugin_sidecar: sidecar_switch(),
         context,
     };
-    #[cfg(unix)]
-    {
-        let aims: Vec<crate::Aim> = request
-            .targets
-            .iter()
-            .map(|target| {
-                if target.is_dir() {
-                    crate::Aim::Dir(target.clone())
-                } else {
-                    crate::Aim::File(target.clone())
-                }
-            })
-            .collect();
-        // One read of the switch per run (the environment and up to two
-        // `dartq.yaml` files).
-        let ide = crate::ide::mode_for(&spec.roots);
-        let outcome = resident(request, &spec, sdk, &aims, ide);
-        if ide == crate::ide::Mode::Shadow {
-            eprintln!(
-                "dartq: ide-shadow: {}",
-                shadow(request, &spec, &aims, &outcome)
-            );
-        }
-        outcome
+    let aims: Vec<crate::Aim> = request
+        .targets
+        .iter()
+        .map(|target| {
+            if target.is_dir() {
+                crate::Aim::Dir(target.clone())
+            } else {
+                crate::Aim::File(target.clone())
+            }
+        })
+        .collect();
+    // One read of the switch per run (the environment and up to two
+    // `dartq.yaml` files).
+    let ide = crate::ide::mode_for(&spec.roots);
+    let outcome = resident(request, &spec, sdk, &aims, ide);
+    if ide == crate::ide::Mode::Shadow {
+        eprintln!(
+            "dartq: ide-shadow: {}",
+            shadow(request, &spec, &aims, &outcome)
+        );
     }
-    #[cfg(not(unix))]
-    {
-        let _ = spec;
-        Outcome::PerRun {
-            reason: None,
-            sdk: Some(sdk),
-        }
-    }
+    outcome
 }
 
 /// The resident path proper: the cold probe (no daemon up: an answer
@@ -800,6 +806,7 @@ fn cold(
 /// already, the locator's own contexts are counted here, for a few
 /// stats; what lies below them is the daemon's to read off its
 /// freshness snapshot.
+#[cfg(unix)]
 fn plugin_roots(roots: Vec<PathBuf>, targets: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     use crate::sidecar::admit::{Plugins, one_context, plugin_free, plugins_walked};
 
