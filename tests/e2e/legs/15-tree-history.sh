@@ -152,6 +152,9 @@ int app() => f0() + f1() + missing;
   # own daemon: an earlier leg's pooled daemon would take the ask in.
   history_stop
   history_clear
+  # No pack of the served shape: earlier legs' single-package roots
+  # file theirs under the same shape, so this leg's first run drops them.
+  rm -rf "$XDG_CACHE_HOME"/dartq/analyzer/libraries/packs
   run_dartq_in r15-seed "$HISTORY_PKG" analyze --format json . >/dev/null
   history_wait_saved 0 || bad "the first run's entries are saved" \
     "$(history_events | grep -E 'library cache|gate' | tail -2)"
