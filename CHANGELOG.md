@@ -11,6 +11,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Upgrading dartq keeps the library cache's facts table (each file's
+  directives and API signature) when the code that computes them — the
+  scanner, the parser, the language feature table and the signature —
+  is unchanged: the table is keyed by a facts version instead of the
+  binary, and a test pins that code's digest to the version, so changing
+  it without a bump fails the build. Only the package-config verdicts the
+  table also keeps are still the binary's own. On a 22k-library
+  workspace the first `dartq analyze <file>` after an upgrade takes
+  0.82–0.89 s (was 5.4 s, 4.45 s of it reloading the table; `dart
+  analyze` 1.6 s), with the same bytes.
 - A resident daemon whose analysis server runs no analyzer plugins no
   longer waits a fixed 2 s when a request gives the server nothing to
   analyze — a root its roots already cover (`dartq analyze lib` after

@@ -456,6 +456,9 @@ pub(crate) fn shape(base: &Path, roots: &[PathBuf], packages: Option<&Path>) -> 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Table {
     entries: FxHashMap<PathBuf, Known>,
+    /// The binary that wrote [`Self::verified`]: the verdicts are this
+    /// binary's code's, unlike the facts ([`FACTS_VERSION`]).
+    binary: String,
     /// The package-config sets [`Configs::check_overrides`] passed.
     #[serde(default)]
     verified: Vec<Hash>,
@@ -483,14 +486,22 @@ impl Table {
     }
 
     fn open_under(root: &Path, base: &Path, header: &[u8]) -> Self {
-        std::fs::read(Self::path(root, base))
+        let mut table: Self = std::fs::read(Self::path(root, base))
             .ok()
             .and_then(|bytes| {
                 let body = bytes.strip_prefix(header)?;
                 bincode_next::serde::decode_from_slice(body, bincode_next::config::standard()).ok()
             })
             .map(|(table, _)| table)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Another binary's verdicts are not this one's: only they go.
+        let binary = crate::binary_identity();
+        if table.binary != binary {
+            table.dirty |= !table.verified.is_empty();
+            table.verified.clear();
+            table.binary = binary;
+        }
+        table
     }
 
     /// Persists the table when a load changed it.
@@ -575,16 +586,28 @@ impl Table {
     }
 }
 
-/// The facts table's first bytes: the cache format, the version and the
-/// binary of the dartq that computed its facts — another scanner or
-/// parser may read a file's directives otherwise, so a table any other
-/// dartq wrote is not read (and is replaced at the next save).
+/// The version of what computes a file's facts: the scanner, the parser,
+/// the language feature table and [`super::signature::facts`] (the
+/// sources [`FACTS_SOURCES`] pins). A table written under another
+/// version is not read, so an upgrade that leaves that code as it was
+/// keeps the table — and one that changes it must bump this version.
+pub(crate) const FACTS_VERSION: u32 = 1;
+
+/// Each [`FACTS_VERSION`] with the digest of the sources it was cut
+/// from, the current version last. The `facts_sources_are_pinned` test
+/// re-derives the digest: a change to those sources fails it until the
+/// version is bumped and the new digest appended.
+#[cfg_attr(not(test), allow(dead_code))]
+const FACTS_SOURCES: &[(u32, &str)] = &[(1, "8607208161693568a9cf455a514847ca")];
+
+/// The facts table's first bytes: the cache format and the facts
+/// version — another scanner or parser may read a file's directives
+/// otherwise, so a table written under another one is not read (and is
+/// replaced at the next save).
 fn table_header() -> Vec<u8> {
     format!(
-        "{}\n{}\n{}\n",
-        String::from_utf8_lossy(FORMAT),
-        env!("CARGO_PKG_VERSION"),
-        crate::binary_identity()
+        "{}\nfacts-{FACTS_VERSION}\n",
+        String::from_utf8_lossy(FORMAT)
     )
     .into_bytes()
 }
@@ -2004,14 +2027,170 @@ fn library_units(files: &[File], facts: &[Option<&Facts>], resolved: &[Resolved]
 mod tests {
     use super::*;
 
-    /// A facts table is read only by the dartq that wrote it: under
-    /// another header — another format, version or binary — it opens
-    /// empty, as does one written before tables carried a header.
+    /// The sources a file's facts are computed by, under the workspace's
+    /// `crates/`: the scanner, the parser and the language feature table
+    /// (their test code aside), the source ranges and file table they
+    /// compute with, and the signature. (The diagnostics crate is not
+    /// one: the scanner reports every diagnostic it raises, and any
+    /// diagnostic at all leaves a file without facts.)
+    fn facts_sources() -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("a source folder") {
+                let path = entry.expect("an entry").path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if path.is_dir() {
+                    if name != "tests" {
+                        walk(&path, out);
+                    }
+                } else if !Path::new(name)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.ends_with("tests"))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        for dir in [
+            "dartq-scanner/src",
+            "dartq-parser/src",
+            "dartq-language/src",
+            "dartq-language/data",
+        ] {
+            walk(&crates.join(dir), &mut files);
+        }
+        for file in [
+            "dartq-scanner/Cargo.toml",
+            "dartq-parser/Cargo.toml",
+            "dartq-language/Cargo.toml",
+            "dartq-language/build.rs",
+            "dartq-source/src/source_range.rs",
+            "dartq-source/src/file_table.rs",
+            "dartq-analyzer-host/src/libcache/signature.rs",
+        ] {
+            files.push(crates.join(file));
+        }
+        let mut sources: Vec<(String, Vec<u8>)> = files
+            .iter()
+            .map(|path| {
+                let rel = path
+                    .strip_prefix(&crates)
+                    .expect("under crates/")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = std::fs::read(path).expect("a source file");
+                // A checkout's line endings are not the code.
+                let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                (rel, text.into_bytes())
+            })
+            .collect();
+        sources.sort();
+        sources
+    }
+
+    /// The facts guard: the sources a file's facts are computed by hash to
+    /// the digest pinned for the current [`FACTS_VERSION`]. A change to
+    /// them must bump the version, so a table written by the old code is
+    /// never read by the new one.
+    #[test]
+    fn facts_sources_are_pinned() {
+        let mut hasher = blake3::Hasher::new();
+        for (rel, bytes) in facts_sources() {
+            add(&mut hasher, rel.as_bytes());
+            add(&mut hasher, &bytes);
+        }
+        let digest = hex::encode(finish(&hasher));
+        let versions: Vec<u32> = FACTS_SOURCES.iter().map(|&(version, _)| version).collect();
+        assert!(
+            versions.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "FACTS_SOURCES versions count up by one: {versions:?}"
+        );
+        assert_eq!(
+            FACTS_SOURCES.last(),
+            Some(&(FACTS_VERSION, digest.as_str())),
+            "the code that computes a file's facts (the scanner, the parser, \
+             the language feature table, libcache/signature.rs) changed under \
+             FACTS_VERSION {FACTS_VERSION}: a facts table the old code wrote \
+             must not be read by the new one. Bump FACTS_VERSION and append \
+             ({next}, \"{digest}\") to FACTS_SOURCES.",
+            next = FACTS_VERSION + 1,
+        );
+    }
+
+    /// The facts table's encoding, pinned: a change to the layout of a
+    /// known file (its identity, hash or facts) or to the content hash
+    /// must bump [`FACTS_VERSION`] too, as a table the old layout wrote
+    /// would decode into the new one otherwise.
+    #[test]
+    fn facts_table_encoding_is_pinned() {
+        let mut table = Table::default();
+        table.entries.insert(
+            PathBuf::from("/w/lib/a.dart"),
+            Known {
+                identity: [1, 2, 3, 4, 5],
+                hash: hash_of(b"library a;\n"),
+                facts: Some((
+                    Some((3, 5)),
+                    super::super::signature::facts("import 'b.dart';\n", None),
+                )),
+            },
+        );
+        table.pinned.insert(
+            PathBuf::from("/p/pubspec.yaml"),
+            ([6; 5], hash_of(b"name: p\n")),
+        );
+        let bytes = bincode_next::serde::encode_to_vec(&table, bincode_next::config::standard())
+            .expect("the table serializes");
+        assert_eq!(
+            hex::encode(bytes),
+            "010d2f772f6c69622f612e6461727401020304055a245b8b9f861eea83047555fad8a5f50101030501a35716d8b5ebbb58f743e66f6e6fd810010006622e6461727400000000010f2f702f707562737065632e79616d6c0606060606fae229763a952b6da2b5285f578e833d",
+            "the facts table's encoding changed: bump FACTS_VERSION (and append \
+             its digest to FACTS_SOURCES), then re-pin this encoding"
+        );
+    }
+
+    /// Another binary of the same facts version keeps the table's facts
+    /// and drops only the package-config verdicts, which are its own.
+    #[test]
+    fn another_binary_keeps_the_facts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (root, base) = (dir.path().join("cache"), dir.path().join("base"));
+        let mut table = Table::default();
+        table.entries.insert(
+            PathBuf::from("/w/a.dart"),
+            Known {
+                identity: [1; 5],
+                hash: [2; 16],
+                facts: None,
+            },
+        );
+        table.verified.push([7; 16]);
+        table.binary = "another dartq".to_owned();
+        table.dirty = true;
+        table.save(&root, &base);
+        let opened = Table::open(&root, &base);
+        assert_eq!(opened.entries.len(), 1, "the facts are kept");
+        assert!(opened.verified.is_empty(), "the verdicts are not");
+        assert_eq!(opened.binary, crate::binary_identity());
+        assert!(opened.dirty, "saved again without them");
+    }
+
+    /// A facts table is read only under its own header — another format
+    /// or facts version opens it empty, as does a table written before
+    /// tables carried a header.
     #[test]
     fn a_facts_table_opens_under_its_own_header_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (root, base) = (dir.path().join("cache"), dir.path().join("base"));
-        let mut table = Table::default();
+        let mut table = Table {
+            binary: crate::binary_identity(),
+            ..Table::default()
+        };
         table.verified.push([7; 16]);
         table.dirty = true;
         table.save_under(&root, &base, b"one\n");
