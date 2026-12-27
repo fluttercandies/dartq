@@ -29,19 +29,28 @@ env:
 jobs:
   build:
     # Runner labels per the actions/runner-images available-images table:
-    #   macos-latest  = macOS arm64 (currently macOS-26 arm64)
-    #   macos-15-intel = macOS x86_64 (the plain macos-15 label is arm64)
+    #   macos-15      = macOS arm64 (macOS 15 arm64)
+    #   macos-15-intel = macOS x86_64
     #   ubuntu-latest = Linux x86_64
+    # The arm64 leg is pinned to macos-15 rather than macos-latest: the
+    # latter moved to the macOS 26 arm64 image, whose hosted pool is short
+    # of capacity — the v0.1.37 and v0.1.39 runs' arm64 jobs were cancelled
+    # after ~15 min with no step run ("The job was not acquired by Runner
+    # of type hosted even after multiple attempts"), which skipped the
+    # release job. A binary built on macOS 15 runs on 26 as well.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, arch: arm64, runner: macos-latest }
+          - { os: macos, arch: arm64, runner: macos-15 }
           - { os: macos, arch: x86_64, runner: macos-15-intel }
           - { os: linux, arch: x86_64, runner: ubuntu-latest }
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
           - { os: windows, arch: x86_64, runner: windows-latest, experimental: true }
     runs-on: ${{ matrix.runner }}
+    # The slowest healthy leg (macOS x86_64) takes ~18 min; a hung build
+    # fails at the cap instead of holding the release for the 6 h default.
+    timeout-minutes: 45
     # Windows portability is not yet proven; an experimental leg must never
     # block the other platforms' assets from attaching.
     continue-on-error: ${{ matrix.experimental || false }}
