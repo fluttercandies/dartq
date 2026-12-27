@@ -63,6 +63,27 @@ jobs:
         continue-on-error: true
         run: cargo test -p dartq-semantic
 
+  # The release ships a Windows binary, and unix-only code reached from a
+  # portable module has broken that build twice (0.1.37, 0.1.39) unseen
+  # until the tag's release run. Checking the release binary here catches
+  # it on the push.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip host-discipline cargo config (sccache wrapper + jobs=2)
+        shell: bash
+        run: |
+          sed -i '/^rustc-wrapper/d;/^jobs = 2/d' .cargo/config.toml
+          if grep -qE '^(rustc-wrapper|jobs = 2)' .cargo/config.toml; then
+            echo "::error::cargo config strip left matches behind (layout drift?)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p dartq-cli --release --locked
+
   gates:
     runs-on: ubuntu-latest
     steps:
