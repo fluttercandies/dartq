@@ -52,7 +52,7 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use dartq_test::event::Json;
-use dartq_test::report::{self, Kind};
+use dartq_test::report::{self, Kind, TestCore};
 use dartq_test::{ExecConfig, Settled, SuiteBlock};
 
 use super::{
@@ -95,6 +95,19 @@ pub(super) fn run(args: &[String], inv: Invocation) -> u8 {
     }
     if let Some(reason) = state_reason(&root, super::global_config_exists()) {
         return delegate_with(args, true, &reason);
+    }
+    // The reporters reproduced are those of the `test_core` the tool pins;
+    // an unverified one sends the run to the tool once nothing more
+    // specific does.
+    let core = super::verified_core(tool_test_core(&flutter).as_deref());
+    let mut inv = inv;
+    if let Ok(core) = core {
+        match super::env_reporter(core, inv.reporter) {
+            Ok(reporter) => inv.reporter = reporter,
+            Err(()) => {
+                return delegate_with(args, true, "unknown reporter in DART_TEST_REPORTER");
+            }
+        }
     }
     // `dart_test.yaml` is only the tool's own file when it holds keys only
     // the runner reproduces (a reporter, presets, platform definitions,
@@ -207,6 +220,10 @@ pub(super) fn run(args: &[String], inv: Invocation) -> u8 {
     let selected = suites.len();
     let mut selections = selections.into_iter();
     suites.retain(|_| selections.next() != Some(dartq_test::select::Selection::Dropped));
+    let core = match core {
+        Ok(core) => core,
+        Err(reason) => return delegate_with(&line, true, &reason),
+    };
     // The tool resolves packages before running unless they are up to date
     // (and prints what it did). A stale resolution is resolved here the
     // same way, through the tool's own `pub get`, before any suite runs,
@@ -239,9 +256,17 @@ pub(super) fn run(args: &[String], inv: Invocation) -> u8 {
         suites,
         selected,
         workers,
+        core,
     };
     let started = Instant::now();
     let (cache, keys) = open_cache(&plan);
+    // A retried test's report needs its configured attempt count, which no
+    // protocol event carries: only the tool can report it.
+    let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
+    if let Some(reason) = super::retry_reason(cache.as_ref(), &plan.root, &abs) {
+        return delegate_with(&line, true, &reason);
+    }
+    let cache = if plan.inv.no_cache { None } else { cache };
     // A run whose suites mostly refuse the cache ends up running them under
     // the stock tool anyway: the probe, placement, chunk compile and shard
     // leases are then pure overhead, so the tool runs the line as typed.
@@ -318,6 +343,19 @@ struct Plan {
     /// Suite files handed to the runner (before suite-level filtering).
     selected: usize,
     workers: usize,
+    core: TestCore,
+}
+
+/// The `test_core` version the tool runs suites with: the one its own
+/// package (`packages/flutter_tools`) resolves.
+fn tool_test_core(flutter: &Path) -> Option<String> {
+    let resolved = flutter.canonicalize().ok()?;
+    let tools = resolved
+        .parent()?
+        .parent()?
+        .join("packages")
+        .join("flutter_tools");
+    super::resolved_test_core(&tools)
 }
 
 /// The tool's suite list (`TestCommand.verifyThenRunCommand`): each
@@ -404,13 +442,12 @@ struct Stats {
     ran: usize,
 }
 
-/// The run's result cache (unless `--no-cache`) and every suite's key in
-/// plan order (`None` where the suite refused or the cache is off).
+/// The run's result cache and every suite's key in plan order (`None`
+/// where the suite refused or the cache is unavailable). The closure walk
+/// runs under `--no-cache` too — it finds the suites that retry — and the
+/// caller then drops the cache and its keys.
 fn open_cache(plan: &Plan) -> (Option<dartq_test::Cache>, Vec<Option<String>>) {
     let none = || vec![None; plan.suites.len()];
-    if plan.inv.no_cache {
-        return (None, none());
-    }
     let mut cache = dartq_test::Cache::open(&plan.root);
     let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
     let runner = dartq_test::Runner {
@@ -419,9 +456,12 @@ fn open_cache(plan: &Plan) -> (Option<dartq_test::Cache>, Vec<Option<String>>) {
         flutter: true,
     };
     match cache.keys(&abs, runner) {
+        Ok(_) if plan.inv.no_cache => (Some(cache), none()),
         Ok(keys) => (Some(cache), keys),
         Err(error) => {
-            eprintln!("dartq test: result cache unavailable ({error}) — running every suite");
+            if !plan.inv.no_cache {
+                eprintln!("dartq test: result cache unavailable ({error}) — running every suite");
+            }
             (None, none())
         }
     }
@@ -498,13 +538,14 @@ fn execute(
         line_length: terminal_width(),
         executable: flutter_dart(&plan.flutter).display().to_string(),
         chain_stack_traces: true,
+        core: plan.core,
     };
     let kind = if plan.inv.machine {
         Kind::Json
     } else {
         plan.inv
             .reporter
-            .unwrap_or_else(|| Kind::default_for(special))
+            .unwrap_or_else(|| Kind::default_for(special, plan.core))
     };
     let stdout: Box<dyn Write> = Box::new(BufWriter::new(io::stdout()));
     let mut outputs = Outputs {
@@ -532,12 +573,7 @@ fn execute(
             None => None,
         },
     };
-    // The tool pins an older `package:test` engine: its GitHub reporter
-    // groups skipped tests in place; `--machine` adds device events.
-    outputs.each(|sink| {
-        sink.legacy_github();
-        Ok(())
-    })?;
+    // `--machine` adds the tool's device events.
     if plan.inv.machine {
         outputs.main.machine();
     }

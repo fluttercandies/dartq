@@ -295,6 +295,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `dartq test` renders the reporters of the `test_core` the run resolves
+  (`dart test`) or the tool pins (`flutter test`), release by release:
+  with `package:test` 1.34.0 (`test_core` 0.6.22) the `failures-only`
+  reporter ends a failed run with the `Failing tests:` summary, the JSON
+  reporter announces protocol 0.1.2, a run under an AI coding agent
+  defaults to `failures-only`, and a failed test's output and errors in
+  the `github` reporter print in the order they were emitted; from 0.6.20
+  `DART_TEST_REPORTER` names the default reporter; the `github`
+  reporter's groups follow each release from 0.6.17 to 0.6.21. These
+  six releases were compared byte for byte against the stock runner with
+  every reporter; a run on any other `test_core`, or none, goes to the
+  stock runner and says why. So does a run whose test code configures a
+  retry (a `retry:` argument, `@Retry`): its report needs the attempt
+  count, which no runner event carries.
 - On macOS, the RSS budget and the process-tree kill of a resident
   analyzer see a set-user-ID descendant again: a process whose info the
   kernel refuses is checked for life, and one this user may signal has

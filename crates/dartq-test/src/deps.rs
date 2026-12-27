@@ -134,6 +134,13 @@ pub struct FileFacts {
     /// per-isolate). A suite whose closure carries one keeps no HTTP
     /// exemption. (No serde default, like `engine_shared`.)
     pub http_overrides: bool,
+    /// Spells a test retry: a `retry:` named argument or the `Retry`
+    /// class (`@Retry(2)`, `onPlatform: {…: Retry(…)}`). A retried test's
+    /// report needs its configured attempt count, which no protocol event
+    /// carries, so a suite whose test code spells one runs under the stock
+    /// runner (see [`crate::cache::Cache::retries`]). (No serde default,
+    /// like `engine_shared`.)
+    pub retry: bool,
     /// The reads and markers that can refuse a suite reaching this file,
     /// one per label at its first line, in line order. They are both the
     /// verdict ([`Self::nondeterministic`], [`Self::time_read`],
@@ -394,6 +401,7 @@ pub fn facts(bytes: &[u8]) -> FileFacts {
         .iter()
         .any(|uri| uri == "dart:ffi" || uri.starts_with("package:ffi/"));
     out.test_binding = binding_first(source, &scanned.tokens);
+    out.retry = spells_retry(source, &scanned.tokens);
     let [no_cache, attested, portable, shardable] = markers(source, &scanned.tokens);
     if let Some(offset) = no_cache {
         out.triggers.push(Trigger {
@@ -479,6 +487,19 @@ fn markers(source: &str, tokens: &TokenTable) -> [Option<usize>; 4] {
         scan_gap(gap_start, &source[gap_start..]);
     }
     found
+}
+
+/// [`FileFacts::retry`]: an identifier `retry` followed by `:`, or `Retry`.
+fn spells_retry(source: &str, tokens: &TokenTable) -> bool {
+    let slice = tokens.as_slice();
+    (0..slice.len()).any(|index| {
+        slice[index].kind == TokenKind::Identifier
+            && match tokens.lexeme(source, index) {
+                "Retry" => true,
+                "retry" => slice.get(index + 1).map(|token| token.kind) == Some(TokenKind::Colon),
+                _ => false,
+            }
+    })
 }
 
 /// [`FileFacts::test_binding`]: the top-level `main(…) [async] { … }`
@@ -1392,6 +1413,17 @@ void main() {
         // `.current` of anything else is runtime state, not the cwd.
         assert!(!of("void main() { Zone.current; it.current; var current = 1; }").ambient);
         assert_eq!(of("void main() { File('.'); }").path_literals, ["."]);
+    }
+
+    /// A retry is spelled by a `retry:` argument or the `Retry` class;
+    /// the word alone (a variable, a comment, a string) is not one.
+    #[test]
+    fn retry_spellings() {
+        assert!(of("void main() { test('t', () {}, retry: 2); }").retry);
+        assert!(of("@Retry(3)\nlibrary;\nvoid main() {}").retry);
+        assert!(of("void main() { test('t', () {}, onPlatform: {'vm': Retry(1)}); }").retry);
+        assert!(!of("void main() { var retry = 1; print(retry); }").retry);
+        assert!(!of("// retry: 2\nvoid main() { print('retry: 2'); }").retry);
     }
 
     /// Location observers pin a result to its checkout without widening

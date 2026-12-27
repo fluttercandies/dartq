@@ -40,11 +40,14 @@ impl Kind {
         })
     }
 
-    /// The runner's default: `github` under GitHub Actions, `compact` when
-    /// the output is a color terminal, `expanded` otherwise.
+    /// The runner's default: `failures-only` under an AI coding agent
+    /// (from `test_core` 0.6.22), `github` under GitHub Actions, `compact`
+    /// when the output is a color terminal, `expanded` otherwise.
     #[must_use]
-    pub fn default_for(color: bool) -> Self {
-        if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+    pub fn default_for(color: bool, core: TestCore) -> Self {
+        if core.agent_default() && ai_agent(&environment()) {
+            Self::FailuresOnly
+        } else if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             Self::Github
         } else if color {
             Self::Compact
@@ -52,6 +55,119 @@ impl Kind {
             Self::Expanded
         }
     }
+}
+
+/// The `test_core` release whose reporters a run reproduces: the one
+/// `dart test` resolves in the package, or the one `flutter test` pins.
+/// Only the releases in [`Self::VERIFIED`] are known — their reporters
+/// were read line by line and compared against the stock runner — so a
+/// run on any other belongs to the stock runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TestCore(u8);
+
+impl TestCore {
+    /// The verified `0.6.x` patch releases.
+    pub const VERIFIED: std::ops::RangeInclusive<u8> = 17..=22;
+    /// The newest verified release.
+    pub const LATEST: Self = Self(*Self::VERIFIED.end());
+
+    /// `version` (a `pubspec.lock` spelling) when it is a verified
+    /// release; prereleases and builds are not.
+    #[must_use]
+    pub fn verified(version: &str) -> Option<Self> {
+        let patch: u8 = version.strip_prefix("0.6.")?.parse().ok()?;
+        Self::VERIFIED.contains(&patch).then_some(Self(patch))
+    }
+
+    /// Release `0.6.patch` (a verified one).
+    #[must_use]
+    pub fn at(patch: u8) -> Self {
+        assert!(Self::VERIFIED.contains(&patch), "test_core 0.6.{patch}");
+        Self(patch)
+    }
+
+    /// The `failures-only` reporter closes a failed run with the
+    /// `Failing tests:` summary too (0.6.22).
+    fn failures_only_summary(self) -> bool {
+        self.0 >= 22
+    }
+
+    /// An AI coding agent's run defaults to `failures-only` (0.6.22).
+    fn agent_default(self) -> bool {
+        self.0 >= 22
+    }
+
+    /// `DART_TEST_REPORTER` names the default reporter (0.6.20).
+    #[must_use]
+    pub fn env_reporter(self) -> bool {
+        self.0 >= 20
+    }
+
+    /// The JSON reporter's `protocolVersion`.
+    fn protocol(self) -> &'static str {
+        if self.0 >= 22 { "0.1.2" } else { "0.1.1" }
+    }
+
+    /// `truncate` fits a terminal narrower than its ellipsis (0.6.22).
+    fn narrow_truncate(self) -> bool {
+        self.0 >= 22
+    }
+}
+
+/// `test_core`'s `isAiAgent` (`util/io.dart`, 0.6.22) over `env`, the
+/// process environment.
+#[must_use]
+pub fn ai_agent(env: &rustc_hash::FxHashMap<String, String>) -> bool {
+    const PRESENT: [&str; 19] = [
+        "CLAUDECODE",
+        "CLAUDE_CODE",
+        "CLAUDE_CODE_IS_COWORK",
+        "ANTIGRAVITY_AGENT",
+        "GEMINI_AGENT",
+        "GEMINI_CLI",
+        "AIDER",
+        "DEVIN",
+        "DEVIN_WORKSPACE_ID",
+        "AMP_CURRENT_THREAD_ID",
+        "AUGMENT_AGENT",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
+        "OPENCODE",
+        "OPENCODE_CLIENT",
+        "PI_CODING_AGENT",
+        "REPL_ID",
+        "SWE_AGENT",
+    ];
+    let cursor = env
+        .get("CURSOR_AGENT")
+        .map(|value| value.trim())
+        .is_some_and(|value| {
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        });
+    PRESENT.iter().any(|name| env.contains_key(*name))
+        || cursor
+        || env.get("CURSOR_EXTENSION_HOST_ROLE").map(String::as_str) == Some("agent-exec")
+        || ["AGENT", "AI_AGENT"]
+            .iter()
+            .any(|name| env.get(*name).is_some_and(|value| !value.is_empty()))
+        || env.keys().any(|key| {
+            key.starts_with("COPILOT_")
+                || key.starts_with("GITHUB_COPILOT")
+                || key.starts_with("AIDER_")
+        })
+}
+
+/// The process environment as the runner's `Platform.environment` holds it.
+fn environment() -> rustc_hash::FxHashMap<String, String> {
+    std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// Whether the runner would color its output: `NO_COLOR`, `TERM=dumb` and
@@ -94,6 +210,8 @@ pub struct Options {
     pub executable: String,
     /// `--chain-stack-traces` is on: no notice suggesting it.
     pub chain_stack_traces: bool,
+    /// The release whose reporters render the run.
+    pub core: TestCore,
 }
 
 /// A test as the renderers track it.
@@ -109,14 +227,38 @@ struct Test {
     done: bool,
     skipped: bool,
     hidden: bool,
-    errors: Vec<(String, String)>,
-    messages: Vec<(String, String)>,
+    /// What the GitHub reporter shows for the test, in emission order.
+    output: Vec<Output>,
     /// Counted as failed (at its first error, as the runner's state change
     /// precedes the error report).
     counted: bool,
     /// The runner's result once the test completed: `success`, `failure`
     /// or `error`.
     result: &'static str,
+}
+
+/// A message or an error of a [`Test`].
+#[derive(Debug, Clone)]
+enum Output {
+    Message(String),
+    /// The error and its stack trace.
+    Error(String, String),
+}
+
+impl Output {
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error(..))
+    }
+
+    fn write(&self, out: &mut dyn Write) -> io::Result<()> {
+        match self {
+            Self::Message(message) => writeln!(out, "{message}"),
+            Self::Error(error, stack) => {
+                writeln!(out, "{error}")?;
+                writeln!(out, "{}", stack.trim_end())
+            }
+        }
+    }
 }
 
 const GREEN: &str = "\u{1b}[32m";
@@ -355,8 +497,7 @@ impl Renderer {
             done: false,
             skipped: false,
             hidden: false,
-            errors: Vec::new(),
-            messages: Vec::new(),
+            output: Vec::new(),
             counted: false,
             result: "",
         };
@@ -576,7 +717,9 @@ impl Renderer {
                 self.progress(out, description, None, Some(&suffix))?;
             }
             self.progress(out, "Some tests failed.", Some(RED), None)?;
-            if self.kind == Kind::Expanded {
+            if self.kind == Kind::Expanded
+                || (self.kind == Kind::FailuresOnly && self.opts.core.failures_only_summary())
+            {
                 self.summary(out, incomplete)?;
             }
         } else if self.passed == 0 {
@@ -614,7 +757,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// The expanded reporter's `Failing tests:` list: sorted by path then
+    /// The `Failing tests:` list (`failure_summary.dart`): sorted by path then
     /// name, at most five entries; `incomplete` are the tests the run ended
     /// on without completing, each annotated.
     fn summary(
@@ -675,11 +818,15 @@ fn user_frames(stack: &str) -> bool {
 }
 
 /// `test_core`'s `truncate` (`utils.dart`), on UTF-16 lengths as Dart
-/// strings measure them.
-fn truncate(text: &str, max: usize) -> String {
+/// strings measure them. `narrow`: the release fits a width below the
+/// ellipsis with as many dots as fit (0.6.22; earlier ones throw).
+fn truncate(text: &str, max: usize, narrow: bool) -> String {
     let len = |s: &str| s.encode_utf16().count();
     if len(text) <= max {
         return text.to_owned();
+    }
+    if narrow && max < 4 {
+        return ".".repeat(max);
     }
     let words: Vec<&str> = text.split(' ').collect();
     if words.len() > 1 {
@@ -867,7 +1014,8 @@ impl Compact {
         }
         let width = |text: &str| strip_colors(text).encode_utf16().count();
         if truncate_line {
-            message = truncate(&message, self.opts.line_length.saturating_sub(width(&line)));
+            let max = self.opts.line_length.saturating_sub(width(&line));
+            message = truncate(&message, max, self.opts.core.narrow_truncate());
         }
         line.push_str(&message);
         line.push_str(self.paint(NO_COLOR));
@@ -1166,12 +1314,19 @@ impl Compact {
     }
 }
 
-/// The `github` reporter: GitHub Actions log groups.
+/// The `github` reporter: GitHub Actions log groups, in the shape of the
+/// release the run reproduces —
+///
+/// - 0.6.17: no shared groups; a test with output gets a group of its own,
+///   a skipped one is marked `❎ … (skipped)`;
+/// - 0.6.18–0.6.19: passing tests share a `✅ Passing tests` group and
+///   skipped ones a `⏭️ Skipped tests` group, each opened where the test
+///   completes; a passing test with output still gets its own group;
+/// - 0.6.20: a passing test's output prints inside the passing group;
+/// - 0.6.21: skipped tests gather into one group at the end;
+/// - 0.6.22: a failed test's output and errors print in emission order.
 pub struct Github {
-    /// The engine `flutter test` pins (`test_core` 0.6.18): skipped tests
-    /// print in place in a `⏭️ Skipped tests` group of their own, and a
-    /// test completing after its group switches closes it.
-    pub legacy: bool,
+    core: TestCore,
     /// The `::group::` currently open.
     open: Open,
     print_path: bool,
@@ -1183,11 +1338,16 @@ pub struct Github {
     skipped: usize,
 }
 
+/// A `::group::` title line (`_GithubMarkup.startGroup`).
+fn group(title: &str) -> String {
+    format!("::group::{}", title.replace('\n', " "))
+}
+
 impl Github {
     #[must_use]
-    pub fn new(print_path: bool) -> Self {
+    pub fn new(print_path: bool, core: TestCore) -> Self {
         Self {
-            legacy: false,
+            core,
             open: Open::None,
             print_path,
             suites: rustc_hash::FxHashMap::default(),
@@ -1197,6 +1357,16 @@ impl Github {
             failed: 0,
             skipped: 0,
         }
+    }
+
+    /// Passing and skipped tests share log groups (0.6.18).
+    fn groups(&self) -> bool {
+        self.core >= TestCore(18)
+    }
+
+    /// Skipped tests print in one group once the run is done (0.6.21).
+    fn skipped_last(&self) -> bool {
+        self.core >= TestCore(21)
     }
 
     /// The spacer the runner writes ahead of any result.
@@ -1230,6 +1400,25 @@ impl Github {
             self.end_passing(out)?;
             writeln!(out, "::group::{title}")?;
             self.open = group;
+        }
+        Ok(())
+    }
+
+    /// A test's output: its messages, then its errors — or, from 0.6.22,
+    /// both in the order they were emitted.
+    fn output(&self, test: &Test, out: &mut dyn Write) -> io::Result<()> {
+        let in_order = self.core >= TestCore(22);
+        for entry in test
+            .output
+            .iter()
+            .filter(|entry| in_order || !entry.is_error())
+        {
+            entry.write(out)?;
+        }
+        if !in_order {
+            for entry in test.output.iter().filter(|entry| entry.is_error()) {
+                entry.write(out)?;
+            }
         }
         Ok(())
     }
@@ -1273,8 +1462,7 @@ impl Github {
                             done: false,
                             skipped: false,
                             hidden: false,
-                            errors: Vec::new(),
-                            messages: Vec::new(),
+                            output: Vec::new(),
                             counted: false,
                             result: "",
                         },
@@ -1285,17 +1473,18 @@ impl Github {
                         continue;
                     };
                     let message = event.str_at(&["message"]).unwrap_or("").to_owned();
-                    let kind = event.str_at(&["messageType"]).unwrap_or("").to_owned();
+                    let skipped_last = self.skipped_last();
                     let Some(test) = self.tests.get_mut(&id) else {
                         continue;
                     };
-                    // The legacy engine prints a skipped test's late
-                    // output in place too.
-                    if test.done && (!test.skipped || self.legacy) {
+                    // Output after completion prints in place, outside any
+                    // group — except a skipped test's from 0.6.21, which
+                    // joins its entry in the closing group.
+                    if test.done && (!test.skipped || !skipped_last) {
                         self.end_passing(out)?;
                         writeln!(out, "{message}")?;
                     } else {
-                        test.messages.push((kind, message));
+                        test.output.push(Output::Message(message));
                     }
                 }
                 "error" => {
@@ -1325,14 +1514,14 @@ impl Github {
                         self.end_passing(out)?;
                         writeln!(
                             out,
-                            "::group::{}",
-                            format!("❌ {name} (failed after test completion)").replace('\n', " ")
+                            "{}",
+                            group(&format!("❌ {name} (failed after test completion)"))
                         )?;
                         writeln!(out, "{error}")?;
                         writeln!(out, "{}", stack.trim_end())?;
                         writeln!(out, "::endgroup::")?;
                     } else if let Some(test) = self.tests.get_mut(&id) {
-                        test.errors.push((error, stack));
+                        test.output.push(Output::Error(error, stack));
                     }
                 }
                 "testDone" => {
@@ -1348,10 +1537,11 @@ impl Github {
                     let Some(test) = self.tests.get_mut(&id) else {
                         continue;
                     };
+                    let failed = test.output.iter().any(Output::is_error);
                     test.done = true;
                     test.skipped = skipped;
                     test.hidden = hidden;
-                    test.result = if result == "success" && test.errors.is_empty() {
+                    test.result = if result == "success" && !failed {
                         "success"
                     } else {
                         "error"
@@ -1366,60 +1556,86 @@ impl Github {
                             self.failed += 1;
                         }
                     }
-                    let synthetic = test.load || test.synthetic;
-                    if synthetic && test.errors.is_empty() && test.messages.is_empty() {
+                    if (test.load || test.synthetic) && test.output.is_empty() {
                         continue;
                     }
-                    if skipped && test.errors.is_empty() {
-                        if self.legacy {
-                            let name = self.name(&test);
-                            self.enter(Open::Skipped, "⏭️ Skipped tests", out)?;
-                            writeln!(out, "⏭️ {name} (skipped)")?;
-                            for (_, message) in &test.messages {
-                                writeln!(out, "{message}")?;
-                            }
-                        } else {
-                            self.skipped_tests.push(id);
-                        }
-                        continue;
-                    }
-                    let name = self.name(&test);
-                    if test.errors.is_empty() {
-                        if self.legacy && !test.messages.is_empty() {
-                            // The legacy engine groups a passing test that
-                            // printed on its own.
-                            self.end_passing(out)?;
-                            writeln!(out, "::group::✅ {name}")?;
-                            for (_, message) in &test.messages {
-                                writeln!(out, "{message}")?;
-                            }
-                            writeln!(out, "::endgroup::")?;
-                            continue;
-                        }
-                        self.enter(Open::Passing, "✅ Passing tests", out)?;
-                        writeln!(out, "✅ {name}")?;
-                        for (_, message) in &test.messages {
-                            writeln!(out, "{message}")?;
-                        }
-                    } else {
-                        self.end_passing(out)?;
-                        writeln!(
-                            out,
-                            "::group::{}",
-                            format!("❌ {name} (failed)").replace('\n', " ")
-                        )?;
-                        for (_, message) in &test.messages {
-                            writeln!(out, "{message}")?;
-                        }
-                        for (error, stack) in &test.errors {
-                            writeln!(out, "{error}")?;
-                            writeln!(out, "{}", stack.trim_end())?;
-                        }
-                        writeln!(out, "::endgroup::")?;
-                    }
+                    self.complete(id, &test, failed, out)?;
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// `_onComplete` for a test with something to show.
+    fn complete(
+        &mut self,
+        id: u64,
+        test: &Test,
+        failed: bool,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let name = self.name(test);
+        let messages = test.output.iter().filter(|entry| !entry.is_error());
+        if !self.groups() {
+            let (prefix, suffix) = if failed {
+                ("❌", " (failed)")
+            } else if test.skipped {
+                ("❎", " (skipped)")
+            } else {
+                ("✅", "")
+            };
+            if test.output.is_empty() {
+                writeln!(out, "{prefix} {name}{suffix}")?;
+            } else {
+                writeln!(out, "{}", group(&format!("{prefix} {name}{suffix}")))?;
+                self.output(test, out)?;
+                writeln!(out, "::endgroup::")?;
+            }
+            return Ok(());
+        }
+        if self.skipped_last() {
+            if test.skipped && !failed {
+                self.skipped_tests.push(id);
+            } else if !failed {
+                self.enter(Open::Passing, "✅ Passing tests", out)?;
+                writeln!(out, "✅ {name}")?;
+                self.output(test, out)?;
+            } else {
+                self.end_passing(out)?;
+                writeln!(out, "{}", group(&format!("❌ {name} (failed)")))?;
+                self.output(test, out)?;
+                writeln!(out, "::endgroup::")?;
+            }
+            return Ok(());
+        }
+        if test.skipped {
+            // A skipped test that also failed is marked failed, and shows
+            // only its messages.
+            let (prefix, suffix) = if failed {
+                ("❌", " (failed)")
+            } else {
+                ("⏭️", " (skipped)")
+            };
+            self.enter(Open::Skipped, "⏭️ Skipped tests", out)?;
+            writeln!(out, "{prefix} {name}{suffix}")?;
+            for entry in messages {
+                entry.write(out)?;
+            }
+        } else if !failed && (self.core >= TestCore(20) || test.output.is_empty()) {
+            self.enter(Open::Passing, "✅ Passing tests", out)?;
+            writeln!(out, "✅ {name}")?;
+            self.output(test, out)?;
+        } else {
+            let title = if failed {
+                format!("❌ {name} (failed)")
+            } else {
+                format!("✅ {name}")
+            };
+            self.end_passing(out)?;
+            writeln!(out, "{}", group(&title))?;
+            self.output(test, out)?;
+            writeln!(out, "::endgroup::")?;
         }
         Ok(())
     }
@@ -1436,9 +1652,7 @@ impl Github {
             for id in std::mem::take(&mut self.skipped_tests) {
                 let test = self.tests[&id].clone();
                 writeln!(out, "⏭️ {} (skipped)", self.name(&test))?;
-                for (_, message) in &test.messages {
-                    writeln!(out, "{message}")?;
-                }
+                self.output(&test, out)?;
             }
             writeln!(out, "::endgroup::")?;
         }
@@ -1798,6 +2012,7 @@ impl JsonMerge {
     pub fn start(
         out: &mut dyn Write,
         runner_version: Option<&str>,
+        core: TestCore,
         started: Instant,
         total: u64,
     ) -> io::Result<Self> {
@@ -1805,7 +2020,7 @@ impl JsonMerge {
         let start = Json::Object(vec![
             (
                 "protocolVersion".to_owned(),
-                Json::String("0.1.1".to_owned()),
+                Json::String(core.protocol().to_owned()),
             ),
             ("runnerVersion".to_owned(), version),
             ("pid".to_owned(), u64::from(std::process::id()).into()),
@@ -1937,6 +2152,10 @@ mod tests {
     }
 
     fn render(kind: Kind, blocks: &[Vec<Json>]) -> String {
+        render_at(kind, TestCore::LATEST, blocks)
+    }
+
+    fn render_at(kind: Kind, core: TestCore, blocks: &[Vec<Json>]) -> String {
         let mut out = Vec::new();
         let mut renderer = Renderer::new(
             kind,
@@ -1946,6 +2165,7 @@ mod tests {
                 line_length: 200,
                 executable: "dart".into(),
                 chain_stack_traces: false,
+                core,
             },
         );
         for block in blocks {
@@ -2020,6 +2240,7 @@ mod tests {
             line_length: 200,
             executable: "dart".into(),
             chain_stack_traces: false,
+            core: TestCore::LATEST,
         });
         compact.block(&suite, &mut out).expect("block");
         compact.done(&mut out).expect("done");
@@ -2028,21 +2249,32 @@ mod tests {
         assert!(text.contains("exits - did not complete [E]"));
     }
 
+    /// Through 0.6.21 the failures-only reporter ends a failed run on
+    /// `Some tests failed.`; from 0.6.22 the `Failing tests:` summary
+    /// follows, as in the expanded reporter.
     #[test]
     fn failures_only_matches_the_runner() {
-        assert_eq!(
-            render(Kind::FailuresOnly, &[suite_a()]),
-            "+0: test/a_test.dart: g passes\n\
+        let head = "+0: test/a_test.dart: g passes\n\
              hello from a\n\
              +1 -1: test/a_test.dart: g fails [E]\n  \
              Expected: <2>\n    \
              Actual: <1>\n  \n  \
              package:matcher        expect\n  \
              test/a_test.dart 5:24  main.<fn>.<fn>\n  \n\
-             +1 ~1 -1: Some tests failed.\n\
-             \n\
+             +1 ~1 -1: Some tests failed.\n";
+        let notice = "\n\
              Consider enabling the flag chain-stack-traces to receive more detailed exceptions.\n\
-             For example, 'dart test --chain-stack-traces'.\n"
+             For example, 'dart test --chain-stack-traces'.\n";
+        for patch in 17..=21 {
+            assert_eq!(
+                render_at(Kind::FailuresOnly, TestCore::at(patch), &[suite_a()]),
+                format!("{head}{notice}"),
+                "0.6.{patch}"
+            );
+        }
+        assert_eq!(
+            render_at(Kind::FailuresOnly, TestCore::at(22), &[suite_a()]),
+            format!("{head}\nFailing tests:\n  test/a_test.dart: g fails\n{notice}")
         );
     }
 
@@ -2060,8 +2292,7 @@ mod tests {
             r#"{"test":{"id":5,"name":"three","suiteID":0,"groupIDs":[3],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":3}"#,
             r#"{"testID":5,"result":"success","skipped":false,"hidden":false,"type":"testDone","time":4}"#,
         ]);
-        let mut github = Github::new(false);
-        github.legacy = true;
+        let mut github = Github::new(false, TestCore::at(18));
         let mut out = Vec::new();
         github.start(&mut out).expect("start");
         github.block(&suite, &mut out).expect("block");
@@ -2075,7 +2306,7 @@ mod tests {
     #[test]
     fn github_matches_the_runner() {
         let mut out = Vec::new();
-        let mut github = Github::new(true);
+        let mut github = Github::new(true, TestCore::LATEST);
         github.start(&mut out).expect("start");
         github.block(&suite_a(), &mut out).expect("block");
         github.done(&mut out).expect("done");
@@ -2100,13 +2331,138 @@ mod tests {
         );
     }
 
+    /// One suite through the GitHub reporter of each shape, byte for byte
+    /// as `dart test -r github` prints it on the release: grouped from
+    /// 0.6.18, a passing test's output inside the passing group from
+    /// 0.6.20, skipped tests last from 0.6.21, a failure's output in
+    /// emission order from 0.6.22.
+    #[test]
+    fn github_follows_the_release() {
+        let suite = events(&[
+            r#"{"suite":{"id":0,"platform":"vm","path":"test/m_test.dart"},"type":"suite","time":0}"#,
+            r#"{"test":{"id":1,"name":"loading test/m_test.dart","suiteID":0,"groupIDs":[],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":1,"result":"success","skipped":false,"hidden":true,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"group":{"id":2,"suiteID":0,"parentID":null,"name":"","metadata":{"skip":false,"skipReason":null},"testCount":7,"line":null,"column":null,"url":null},"type":"group","time":0}"#,
+            r#"{"test":{"id":3,"name":"quiet","suiteID":0,"groupIDs":[2],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":3,"result":"success","skipped":false,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":4,"name":"talks","suiteID":0,"groupIDs":[2],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":4,"messageType":"print","message":"hello","type":"print","time":0}"#,
+            r#"{"testID":4,"result":"success","skipped":false,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":5,"name":"skipped talks","suiteID":0,"groupIDs":[2],"metadata":{"skip":true,"skipReason":"later"}},"type":"testStart","time":0}"#,
+            r#"{"testID":5,"messageType":"skip","message":"Skip: later","type":"print","time":0}"#,
+            r#"{"testID":5,"result":"success","skipped":true,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":6,"name":"fails then talks","suiteID":0,"groupIDs":[2],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":6,"error":"Bad state: first","stackTrace":"","isFailure":false,"type":"error","time":0}"#,
+            r#"{"testID":6,"messageType":"print","message":"after the error","type":"print","time":0}"#,
+            r#"{"testID":6,"result":"error","skipped":false,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":7,"name":"quiet again","suiteID":0,"groupIDs":[2],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":7,"result":"success","skipped":false,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"group":{"id":8,"suiteID":0,"parentID":2,"name":"g","metadata":{"skip":false,"skipReason":null},"testCount":2,"line":null,"column":null,"url":null},"type":"group","time":0}"#,
+            r#"{"test":{"id":9,"name":"g (setUpAll)","suiteID":0,"groupIDs":[2,8],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":9,"messageType":"print","message":"in setUpAll","type":"print","time":0}"#,
+            r#"{"testID":9,"result":"success","skipped":false,"hidden":true,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":10,"name":"g inner skipped","suiteID":0,"groupIDs":[2,8],"metadata":{"skip":true,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":10,"result":"success","skipped":true,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":11,"name":"g inner","suiteID":0,"groupIDs":[2,8],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":11,"result":"success","skipped":false,"hidden":false,"retried":false,"type":"testDone","time":0}"#,
+            r#"{"test":{"id":12,"name":"g (tearDownAll)","suiteID":0,"groupIDs":[2,8],"metadata":{"skip":false,"skipReason":null}},"type":"testStart","time":0}"#,
+            r#"{"testID":12,"result":"success","skipped":false,"hidden":true,"retried":false,"type":"testDone","time":0}"#,
+        ]);
+        let render = |patch: u8| {
+            let mut github = Github::new(false, TestCore::at(patch));
+            let mut out = Vec::new();
+            github.start(&mut out).expect("start");
+            github.block(&suite, &mut out).expect("block");
+            github.done(&mut out).expect("done");
+            String::from_utf8(out).expect("utf8")
+        };
+        assert_eq!(
+            render(17),
+            "\n✅ quiet\n::group::✅ talks\nhello\n::endgroup::\n::group::❎ skipped talks (skipped)\nSkip: later\n::endgroup::\n::group::❌ fails then talks (failed)\nafter the error\nBad state: first\n\n::endgroup::\n✅ quiet again\n::group::✅ g (setUpAll)\nin setUpAll\n::endgroup::\n❎ g inner skipped (skipped)\n✅ g inner\n\n::error::4 tests passed, 1 failed, 2 skipped.\n",
+            "0.6.17"
+        );
+        assert_eq!(
+            render(18),
+            "\n::group::✅ Passing tests\n✅ quiet\n::endgroup::\n::group::✅ talks\nhello\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ skipped talks (skipped)\nSkip: later\n::endgroup::\n::group::❌ fails then talks (failed)\nafter the error\nBad state: first\n\n::endgroup::\n::group::✅ Passing tests\n✅ quiet again\n::endgroup::\n::group::✅ g (setUpAll)\nin setUpAll\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ g inner skipped (skipped)\n::endgroup::\n::group::✅ Passing tests\n✅ g inner\n::endgroup::\n\n::error::4 tests passed, 1 failed, 2 skipped.\n",
+            "0.6.18"
+        );
+        assert_eq!(
+            render(20),
+            "\n::group::✅ Passing tests\n✅ quiet\n✅ talks\nhello\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ skipped talks (skipped)\nSkip: later\n::endgroup::\n::group::❌ fails then talks (failed)\nafter the error\nBad state: first\n\n::endgroup::\n::group::✅ Passing tests\n✅ quiet again\n✅ g (setUpAll)\nin setUpAll\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ g inner skipped (skipped)\n::endgroup::\n::group::✅ Passing tests\n✅ g inner\n::endgroup::\n\n::error::4 tests passed, 1 failed, 2 skipped.\n",
+            "0.6.20"
+        );
+        assert_eq!(
+            render(21),
+            "\n::group::✅ Passing tests\n✅ quiet\n✅ talks\nhello\n::endgroup::\n::group::❌ fails then talks (failed)\nafter the error\nBad state: first\n\n::endgroup::\n::group::✅ Passing tests\n✅ quiet again\n✅ g (setUpAll)\nin setUpAll\n✅ g inner\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ skipped talks (skipped)\nSkip: later\n⏭️ g inner skipped (skipped)\n::endgroup::\n\n::error::4 tests passed, 1 failed, 2 skipped.\n",
+            "0.6.21"
+        );
+        assert_eq!(
+            render(22),
+            "\n::group::✅ Passing tests\n✅ quiet\n✅ talks\nhello\n::endgroup::\n::group::❌ fails then talks (failed)\nBad state: first\n\nafter the error\n::endgroup::\n::group::✅ Passing tests\n✅ quiet again\n✅ g (setUpAll)\nin setUpAll\n✅ g inner\n::endgroup::\n::group::⏭️ Skipped tests\n⏭️ skipped talks (skipped)\nSkip: later\n⏭️ g inner skipped (skipped)\n::endgroup::\n\n::error::4 tests passed, 1 failed, 2 skipped.\n",
+            "0.6.22"
+        );
+        assert_eq!(render(19), render(18), "0.6.19 kept 0.6.18's reporter");
+    }
+
+    /// The verified table: `0.6.17` through `0.6.22`, releases only.
+    #[test]
+    fn test_core_table() {
+        for version in ["0.6.16", "0.6.23", "0.6.22-wip", "0.7.0", "0.6"] {
+            assert_eq!(TestCore::verified(version), None, "{version}");
+        }
+        assert_eq!(TestCore::verified("0.6.17"), Some(TestCore::at(17)));
+        assert_eq!(TestCore::verified("0.6.22"), Some(TestCore::LATEST));
+        assert_eq!(TestCore::at(21).protocol(), "0.1.1");
+        assert_eq!(TestCore::at(22).protocol(), "0.1.2");
+    }
+
+    /// `isAiAgent`'s rules: presence, non-empty values, prefixes, and the
+    /// Cursor variable's falsy spellings.
+    #[test]
+    fn ai_agent_matches_the_runner() {
+        let env = |pairs: &[(&str, &str)]| -> rustc_hash::FxHashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(!ai_agent(&env(&[("PATH", "/bin")])));
+        assert!(ai_agent(&env(&[("CLAUDECODE", "")])));
+        assert!(ai_agent(&env(&[("COPILOT_MODEL", "x")])));
+        assert!(ai_agent(&env(&[("AIDER_MODEL", "x")])));
+        assert!(ai_agent(&env(&[("AGENT", "x")])));
+        assert!(!ai_agent(&env(&[("AGENT", "")])));
+        assert!(ai_agent(&env(&[("CURSOR_AGENT", "1")])));
+        for falsy in ["", " ", "0", "False"] {
+            assert!(!ai_agent(&env(&[("CURSOR_AGENT", falsy)])), "{falsy:?}");
+        }
+        assert!(ai_agent(&env(&[(
+            "CURSOR_EXTENSION_HOST_ROLE",
+            "agent-exec"
+        )])));
+    }
+
+    /// A width below the ellipsis prints dots from 0.6.22 (earlier
+    /// releases throw); a text that fits is never cut.
+    #[test]
+    fn narrow_truncation() {
+        assert_eq!(truncate("abcdef", 3, true), "...");
+        assert_eq!(truncate("abcdef", 2, true), "..");
+        assert_eq!(truncate("ab", 2, true), "ab");
+        assert_eq!(
+            truncate("one two three four five six", 20, true),
+            truncate("one two three four five six", 20, false)
+        );
+    }
+
     /// Two runs' blocks merge into one id space: no id repeats, every
     /// reference follows its object.
     #[test]
     fn json_merge_renumbers_ids() {
         let mut out = Vec::new();
         let mut merge =
-            JsonMerge::start(&mut out, Some("1.0.0"), Instant::now(), 2).expect("start");
+            JsonMerge::start(&mut out, Some("1.0.0"), TestCore::at(21), Instant::now(), 2)
+                .expect("start");
         let mut next = 0;
         for _ in 0..2 {
             let mut block = suite_a();
@@ -2147,6 +2503,7 @@ mod tests {
             line_length: 200,
             executable: "dart".into(),
             chain_stack_traces: false,
+            core: TestCore::LATEST,
         });
         compact.block(&suite_a(), &mut out).expect("block");
         compact.done(&mut out).expect("done");
@@ -2225,6 +2582,7 @@ mod tests {
             line_length: 40,
             executable: "dart".into(),
             chain_stack_traces: true,
+            core: TestCore::LATEST,
         });
         compact.block(&suite, &mut out).expect("block");
         compact.done(&mut out).expect("done");
@@ -2254,7 +2612,7 @@ mod tests {
             r#"{"testID":1,"messageType":"print","message":"late","type":"print","time":2}"#,
         ]);
         let mut out = Vec::new();
-        let mut github = Github::new(false);
+        let mut github = Github::new(false, TestCore::LATEST);
         github.start(&mut out).expect("start");
         github.block(&suite, &mut out).expect("block");
         github.done(&mut out).expect("done");
@@ -2275,7 +2633,8 @@ mod tests {
             r#"{"testID":1,"result":"success","skipped":false,"hidden":true,"type":"testDone","time":1}"#,
         ]);
         let mut out = Vec::new();
-        let mut merge = JsonMerge::start(&mut out, None, Instant::now(), 1).expect("start");
+        let mut merge =
+            JsonMerge::start(&mut out, None, TestCore::at(18), Instant::now(), 1).expect("start");
         merge.machine = true;
         merge.block(&suite, &mut out).expect("block");
         merge

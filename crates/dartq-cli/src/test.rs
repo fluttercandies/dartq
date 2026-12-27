@@ -57,7 +57,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::exit;
 use dartq_test::event::Json;
-use dartq_test::report::{self, Kind};
+use dartq_test::report::{self, Kind, TestCore};
 use dartq_test::{ExecConfig, Settled, SuiteBlock};
 
 mod explain;
@@ -1255,11 +1255,11 @@ impl Sink {
     ) -> io::Result<Self> {
         Ok(match kind {
             Kind::Json => Self::Json(
-                report::JsonMerge::start(out.as_mut(), version, started, total as u64)?,
+                report::JsonMerge::start(out.as_mut(), version, opts.core, started, total as u64)?,
                 out,
             ),
             Kind::Github => {
-                let mut github = report::Github::new(opts.print_path);
+                let mut github = report::Github::new(opts.print_path, opts.core);
                 github.start(out.as_mut())?;
                 Self::Github(github, out)
             }
@@ -1314,13 +1314,6 @@ impl Sink {
                 out.flush()
             }
             Self::Silent => Ok(()),
-        }
-    }
-
-    /// The GitHub reporter of the engine `flutter test` pins.
-    fn legacy_github(&mut self) {
-        if let Self::Github(github, _) = self {
-            github.legacy = true;
         }
     }
 
@@ -1404,6 +1397,68 @@ fn runner_version(root: &Path) -> Option<String> {
     Some(lock.package("test")?.version.to_string())
 }
 
+/// The `test_core` version the package resolves: the entry of the lock
+/// beside its package configuration (a workspace's, for a member).
+pub(super) fn resolved_test_core(root: &Path) -> Option<String> {
+    let config = dartq_test::cache::package_config_path(root);
+    let lock = config.parent()?.parent()?.join("pubspec.lock");
+    let lock = dartq_pub::LockFile::parse(&std::fs::read_to_string(lock).ok()?).ok()?;
+    Some(lock.package("test_core")?.version.to_string())
+}
+
+/// The verified release behind `version`, or the reason the stock runner
+/// takes the run.
+pub(super) fn verified_core(version: Option<&str>) -> Result<TestCore, String> {
+    let Some(version) = version else {
+        return Err("no test_core resolved".to_owned());
+    };
+    TestCore::verified(version).ok_or_else(|| {
+        format!(
+            "test_core {version} is not verified (0.6.{}–0.6.{} are)",
+            TestCore::VERIFIED.start(),
+            TestCore::VERIFIED.end()
+        )
+    })
+}
+
+/// The reporter `DART_TEST_REPORTER` names, when the release reads it and
+/// no `--reporter` was given; `Err` when it names none (the runner's
+/// error to report).
+pub(super) fn env_reporter(core: TestCore, given: Option<Kind>) -> Result<Option<Kind>, ()> {
+    if given.is_some() || !core.env_reporter() {
+        return Ok(given);
+    }
+    match std::env::var_os("DART_TEST_REPORTER") {
+        None => Ok(None),
+        Some(name) => name.to_str().and_then(Kind::parse).map(Some).ok_or(()),
+    }
+}
+
+/// The first suite whose test code spells a retry, as the delegation
+/// reason: the cache's closure walk when it ran, else each suite's own
+/// file (see [`dartq_test::Cache::retries`]).
+pub(super) fn retry_reason(
+    cache: Option<&dartq_test::Cache>,
+    root: &Path,
+    suites: &[PathBuf],
+) -> Option<String> {
+    let retries = cache.map(dartq_test::Cache::retries).unwrap_or_default();
+    let site = if retries.len() == suites.len() {
+        retries.iter().flatten().next().cloned()
+    } else {
+        suites
+            .iter()
+            .find(|suite| {
+                std::fs::read(suite).is_ok_and(|bytes| dartq_test::deps::facts(&bytes).retry)
+            })
+            .cloned()
+    }?;
+    Some(format!(
+        "{} configures test retries",
+        display_path(root, &site)
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // The run
 // ---------------------------------------------------------------------------
@@ -1425,6 +1480,7 @@ struct Plan {
     suites: Vec<Suite>,
     workers: usize,
     print_path: bool,
+    core: TestCore,
 }
 
 /// Records the ignored resolution inputs for the next `--impacted` run —
@@ -1494,6 +1550,19 @@ fn run(args: &[String]) -> u8 {
     let Ok(config) = file_config(&root) else {
         return delegate_with(args, false, "dart_test.yaml present");
     };
+    // The reporters reproduced are those of the resolved `test_core`; an
+    // unverified one sends the run to the runner once nothing more
+    // specific does.
+    let core = verified_core(resolved_test_core(&root).as_deref());
+    let mut inv = inv;
+    if let Ok(core) = core {
+        match env_reporter(core, inv.reporter) {
+            Ok(reporter) => inv.reporter = reporter,
+            Err(()) => {
+                return delegate_with(args, false, "unknown reporter in DART_TEST_REPORTER");
+            }
+        }
+    }
     let explicit = !inv.paths.is_empty();
     let selections: Vec<String> = if explicit {
         inv.paths.clone()
@@ -1581,6 +1650,10 @@ fn run(args: &[String]) -> u8 {
         let mut selections = selections.into_iter();
         suites.retain(|_| selections.next() != Some(dartq_test::select::Selection::Dropped));
     }
+    let core = match core {
+        Ok(core) => core,
+        Err(reason) => return delegate_with(&line, false, &reason),
+    };
     let Some(dart) = dart else {
         return delegate_with(&line, false, "no dart on PATH");
     };
@@ -1595,8 +1668,18 @@ fn run(args: &[String]) -> u8 {
         suites,
         workers,
         print_path,
+        core,
     };
-    match execute(&plan) {
+    let started = Instant::now();
+    let (cache, keys) = open_cache(&plan);
+    // A retried test's report needs its configured attempt count, which no
+    // protocol event carries: only the runner can report it.
+    let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
+    if let Some(reason) = retry_reason(cache.as_ref(), &plan.root, &abs) {
+        return delegate_with(&line, false, &reason);
+    }
+    let cache = if plan.inv.no_cache { None } else { cache };
+    match execute(&plan, started, cache, keys) {
         Ok(code) => {
             // An executed run is the one moment the ignored resolution
             // inputs are known-good for the suites that ran — any exit
@@ -1733,27 +1816,47 @@ fn stats_verbose_text(
 /// whatever a grouped run did not prove green under the stock runner, and
 /// emit every suite's events in selection order as soon as every suite
 /// before it is settled.
-fn execute(plan: &Plan) -> io::Result<u8> {
-    let started = Instant::now();
+/// The run's result cache and every suite's key in plan order (`None`
+/// where the suite refused or the cache is unavailable). The closure walk
+/// runs under `--no-cache` too — it finds the suites that retry — and the
+/// caller then drops the cache and its keys.
+fn open_cache(plan: &Plan) -> (Option<dartq_test::Cache>, Vec<Option<String>>) {
+    let none = || vec![None; plan.suites.len()];
+    let mut cache = dartq_test::Cache::open(&plan.root);
+    let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
+    let runner = dartq_test::Runner {
+        bin: &plan.dart,
+        args: &plan.inv.pass,
+        flutter: false,
+    };
+    match cache.keys(&abs, runner) {
+        Ok(_) if plan.inv.no_cache => (Some(cache), none()),
+        Ok(keys) => (Some(cache), keys),
+        Err(error) => {
+            if !plan.inv.no_cache {
+                eprintln!("dartq test: result cache unavailable ({error}) — running every suite");
+            }
+            (None, none())
+        }
+    }
+}
+
+/// Run the plan: replay what the cache proves, run the rest grouped or
+/// under the stock runner, and emit every suite's events in plan order.
+/// `cache` and `keys` are [`open_cache`]'s; `started` is when the run
+/// began (before the cache keyed it).
+fn execute(
+    plan: &Plan,
+    started: Instant,
+    mut cache: Option<dartq_test::Cache>,
+    keys: Vec<Option<String>>,
+) -> io::Result<u8> {
     let root = &plan.root;
     let runner_args: Vec<String> = plan.inv.pass.clone();
     let runner = dartq_test::Runner {
         bin: &plan.dart,
         args: &runner_args,
         flutter: false,
-    };
-
-    // Keys: suites the cache can vouch for, and their stored events.
-    let mut cache = (!plan.inv.no_cache).then(|| dartq_test::Cache::open(root));
-    let abs: Vec<PathBuf> = plan.suites.iter().map(|suite| suite.abs.clone()).collect();
-    let keys: Vec<Option<String>> = match cache.as_mut().map(|cache| cache.keys(&abs, runner)) {
-        Some(Ok(keys)) => keys,
-        Some(Err(error)) => {
-            eprintln!("dartq test: result cache unavailable ({error}) — running every suite");
-            cache = None;
-            vec![None; abs.len()]
-        }
-        None => vec![None; abs.len()],
     };
     let refusals: Vec<Option<dartq_test::Refusal>> = cache
         .as_ref()
@@ -1772,12 +1875,13 @@ fn execute(plan: &Plan) -> io::Result<u8> {
         line_length: terminal_width(),
         executable: vm_executable(&plan.dart).display().to_string(),
         chain_stack_traces: plan.inv.chain_stack_traces,
+        core: plan.core,
     };
     let version = runner_version(root);
     let kind = plan
         .inv
         .reporter
-        .unwrap_or_else(|| Kind::default_for(color));
+        .unwrap_or_else(|| Kind::default_for(color, plan.core));
     let stdout: Box<dyn Write> = Box::new(BufWriter::new(io::stdout()));
     let mut outputs = Outputs {
         main: Sink::new(
@@ -3188,6 +3292,40 @@ mod tests {
         assert!(file_config(root).is_err());
         fs::write(root.join("dart_test.yaml"), "presets: {ci: {}}\n").expect("write");
         assert!(file_config(root).is_err());
+    }
+
+    /// Only a verified `test_core` runs on the engine; any other — or none
+    /// — is the stock runner's, with the version named.
+    #[test]
+    fn unverified_test_cores_delegate() {
+        assert_eq!(verified_core(Some("0.6.22")), Ok(TestCore::LATEST));
+        assert_eq!(
+            verified_core(Some("0.6.23")),
+            Err("test_core 0.6.23 is not verified (0.6.17–0.6.22 are)".to_owned())
+        );
+        assert_eq!(verified_core(None), Err("no test_core resolved".to_owned()));
+        // An explicit reporter wins over the environment, and a release
+        // before 0.6.20 never reads it.
+        assert_eq!(
+            env_reporter(TestCore::LATEST, Some(Kind::Json)),
+            Ok(Some(Kind::Json))
+        );
+        assert_eq!(env_reporter(TestCore::at(19), None), Ok(None));
+    }
+
+    /// A suite file spelling a retry sends the run to the runner, named.
+    #[test]
+    fn retrying_suites_delegate() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let plain = tmp.path().join("a_test.dart");
+        let retried = tmp.path().join("b_test.dart");
+        std::fs::write(&plain, "void main() {}\n").expect("write");
+        std::fs::write(&retried, "void main() { test('t', () {}, retry: 1); }\n").expect("write");
+        assert_eq!(retry_reason(None, tmp.path(), &[plain.clone()]), None);
+        assert_eq!(
+            retry_reason(None, tmp.path(), &[plain, retried]),
+            Some("b_test.dart configures test retries".to_owned())
+        );
     }
 
     /// A delegation names the runner it hands the run to and the reason on

@@ -367,6 +367,8 @@ pub struct Cache {
     /// stores under (see [`Self::wide_keys`]).
     ambient: Vec<Vec<Guard>>,
     wide: Vec<Option<String>>,
+    /// Per-suite test file spelling a retry (see [`Self::retries`]).
+    retries: Vec<Option<PathBuf>>,
 }
 
 /// One keyed suite of a [`Cache::keys`] call.
@@ -505,6 +507,7 @@ impl Cache {
             code_digests: Vec::new(),
             ambient: Vec::new(),
             wide: Vec::new(),
+            retries: Vec::new(),
         }
     }
 
@@ -634,6 +637,16 @@ impl Cache {
                 .flat_map(|(configs, _)| configs.iter().cloned()),
         );
         let graph = self.import_graph(&roots, &lib_dirs, &immutable)?;
+        self.retries = suites
+            .iter()
+            .enumerate()
+            .map(|(index, suite)| {
+                let wrappers = wrappers.get(index).map_or(&[][..], |(configs, _)| configs);
+                retry_site(&graph, suite, wrappers, &toolchain, |path| {
+                    self.stamps.get(path).and_then(|entry| entry.facts.clone())
+                })
+            })
+            .collect();
         // A flutter run can prove a call site unexecuted (the grouped
         // runner reports which functions its tester compiled), so its
         // drifting reads stand as guards instead of refusals.
@@ -960,6 +973,18 @@ impl Cache {
     #[must_use]
     pub fn refusals(&self) -> &[Option<Refusal>] {
         &self.refusals
+    }
+
+    /// For each suite of the last [`Self::keys`] call, the first file of
+    /// its closure that spells a test retry ([`FileFacts::retry`]): the
+    /// suite file itself, or a file that imports a test framework library
+    /// (`package:test`, `test_api`, `test_core`, `flutter_test`) — code
+    /// that declares tests. Hosted packages are leaves the closure never
+    /// enters and the Flutter SDK's packages are the toolchain's, so
+    /// neither counts. Empty when the call could not walk the closure.
+    #[must_use]
+    pub fn retries(&self) -> &[Option<PathBuf>] {
+        &self.retries
     }
 
     /// Why each suite of the last [`Self::keys`]/[`Self::rekey`] call had
@@ -1483,6 +1508,51 @@ impl Cache {
         }
         Ok(graph)
     }
+}
+
+/// The first file reachable from `suite` (and its `wrappers`) through
+/// `graph` that spells a retry where it declares tests (see
+/// [`Cache::retries`]).
+fn retry_site(
+    graph: &FxHashMap<PathBuf, Node>,
+    suite: &Path,
+    wrappers: &[PathBuf],
+    toolchain: &[PathBuf],
+    stamped: impl Fn(&Path) -> Option<Arc<FileFacts>>,
+) -> Option<PathBuf> {
+    const FRAMEWORK: [&str; 4] = [
+        "package:test/",
+        "package:test_api/",
+        "package:test_core/",
+        "package:flutter_test/",
+    ];
+    let mut seen: FxHashSet<&Path> = FxHashSet::default();
+    let mut frontier: Vec<&Path> = std::iter::once(suite)
+        .chain(wrappers.iter().map(PathBuf::as_path))
+        .collect();
+    while let Some(path) = frontier.pop() {
+        if !seen.insert(path) || toolchain.iter().any(|root| path.starts_with(root)) {
+            continue;
+        }
+        // An untrusted file's edges are unknown, but its own spelling is.
+        let (deps, facts) = match graph.get(path) {
+            Some(Node::File { deps, facts }) => (&deps[..], facts.clone()),
+            Some(Node::Untrusted(_)) => (&[][..], stamped(path)),
+            None => continue,
+        };
+        if let Some(facts) = facts
+            && facts.retry
+            && (path == suite
+                || facts
+                    .uris
+                    .iter()
+                    .any(|uri| FRAMEWORK.iter().any(|lib| uri.starts_with(lib))))
+        {
+            return Some(path.to_path_buf());
+        }
+        frontier.extend(deps.iter().map(PathBuf::as_path));
+    }
+    None
 }
 
 /// The files that pin the toolchain's version next to its entry point:
@@ -2971,6 +3041,68 @@ mod tests {
         assert_eq!(
             detail.chain,
             [suite, root.join("lib/a.dart"), root.join("lib/b.dart")]
+        );
+    }
+
+    /// A suite retries when its own file, or test code its closure
+    /// reaches, spells a retry; package code that merely names a `retry:`
+    /// parameter is not test code.
+    #[test]
+    fn retries_follow_test_code() {
+        let (tmp, root) = fixture();
+        let write = |rel: &str, body: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, body).expect("write");
+        };
+        write(
+            ".dart_tool/package_config.json",
+            r#"{"configVersion":2,"packages":[{"name":"fx","rootUri":"../","packageUri":"lib/","languageVersion":"3.5"},{"name":"test","rootUri":"../vendor/test/","packageUri":"lib/","languageVersion":"3.5"}]}"#,
+        );
+        write(
+            "vendor/test/lib/test.dart",
+            "void test(String name, Function body, {int retry = 0}) {}\n",
+        );
+        write(
+            "test/helpers.dart",
+            "import 'package:test/test.dart';\nvoid flaky() => test('x', () {}, retry: 2);\n",
+        );
+        write(
+            "test/r_test.dart",
+            "import 'helpers.dart';\nvoid main() => flaky();\n",
+        );
+        write(
+            "lib/net.dart",
+            "int fetch({int retry = 0}) => retry;\nint get() => fetch(retry: 3);\n",
+        );
+        write(
+            "test/n_test.dart",
+            "import 'package:fx/net.dart';\nvoid main() => get();\n",
+        );
+        write(
+            "test/s_test.dart",
+            "void main() { test('x', () {}, retry: 1); }\n",
+        );
+        let suites: Vec<PathBuf> = [
+            "test/a_test.dart",
+            "test/r_test.dart",
+            "test/n_test.dart",
+            "test/s_test.dart",
+        ]
+        .map(|rel| root.join(rel))
+        .to_vec();
+        let mut cache = Cache::with_store(&root, tmp.path().join("store"));
+        cache
+            .keys(&suites, runner(&root.join("pubspec.yaml")))
+            .expect("keys");
+        assert_eq!(
+            cache.retries(),
+            [
+                None,
+                Some(root.join("test/helpers.dart")),
+                None,
+                Some(root.join("test/s_test.dart")),
+            ]
         );
     }
 
