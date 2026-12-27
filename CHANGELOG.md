@@ -320,6 +320,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved only under the roots it was walked for, and only while the
   daemon still serves exactly those roots; otherwise it is not saved,
   and neither are the capture's entries.
+- `dartq test`'s compact reporter prints `To run this test again: dart
+  test …` when the `dart` on `PATH` is the Dart VM, as `dart test`
+  does, where it printed the VM's absolute path; a Flutter SDK's
+  `bin/dart`, which runs its bundled VM by path, still prints that path.
+  A run handed to the stock runner starts it under the same name.
 - `dartq test` renders the reporters of the `test_core` the run resolves
   (`dart test`) or the tool pins (`flutter test`), release by release:
   with `package:test` 1.34.0 (`test_core` 0.6.22) the `failures-only`

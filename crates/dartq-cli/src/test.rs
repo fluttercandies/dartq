@@ -795,6 +795,14 @@ fn delegate(args: &[String], flutter: bool) -> u8 {
     };
     let mut command = std::process::Command::new(&bin);
     command.arg("test").args(runner_args(args));
+    // The runner's rerun hints spell its `argv[0]`: `dart`, as when the
+    // user runs `dart test`, for the VM `PATH` finds.
+    #[cfg(unix)]
+    if !flutter
+        && vm_spelling(&bin, dartq_toolchain::find_on_path("dart").as_deref()) == Path::new("dart")
+    {
+        std::os::unix::process::CommandExt::arg0(&mut command, "dart");
+    }
     #[cfg(unix)]
     dartq_toolchain::ledger::inherit(&mut command);
     match command.status() {
@@ -1873,7 +1881,9 @@ fn execute(
         color,
         print_path: plan.print_path,
         line_length: terminal_width(),
-        executable: vm_executable(&plan.dart).display().to_string(),
+        executable: vm_spelling(&plan.dart, dartq_toolchain::find_on_path("dart").as_deref())
+            .display()
+            .to_string(),
         chain_stack_traces: plan.inv.chain_stack_traces,
         core: plan.core,
     };
@@ -2269,6 +2279,20 @@ fn vm_executable(dart: &Path) -> PathBuf {
     match bundled {
         Some(vm) if vm.is_file() => vm,
         _ => resolved,
+    }
+}
+
+/// What the runner's `Platform.executable` (its `argv[0]`) spells when
+/// `dart test` runs `dart`: the name itself when `dart` is the VM that
+/// `on_path` (the `PATH` lookup of `dart`) finds, else the VM's path — a
+/// Flutter SDK's `bin/dart` script runs its bundled VM by path, as does a
+/// VM named by its path.
+fn vm_spelling(dart: &Path, on_path: Option<&Path>) -> PathBuf {
+    let vm = vm_executable(dart);
+    if on_path.and_then(|found| found.canonicalize().ok()).as_ref() == Some(&vm) {
+        PathBuf::from("dart")
+    } else {
+        vm
     }
 }
 
@@ -3311,6 +3335,33 @@ mod tests {
             Ok(Some(Kind::Json))
         );
         assert_eq!(env_reporter(TestCore::at(19), None), Ok(None));
+    }
+
+    /// The rerun hint spells `dart` for the VM `PATH` finds (directly or
+    /// through a link), and a path for a VM named by path or one a
+    /// Flutter SDK's `bin/dart` script runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_rerun_hint_spells_the_vm_as_dart_test_would() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().canonicalize().expect("canonical");
+        let vm = root.join("dart-sdk/bin/dart");
+        let flutter = root.join("flutter/bin/dart");
+        let bundled = root.join("flutter/bin/cache/dart-sdk/bin/dart");
+        let link = root.join("links/dart");
+        for file in [&vm, &flutter, &bundled] {
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+            std::fs::write(file, "").expect("write");
+        }
+        std::fs::create_dir_all(link.parent().expect("parent")).expect("dir");
+        std::os::unix::fs::symlink(&vm, &link).expect("link");
+
+        assert_eq!(vm_spelling(&vm, Some(&vm)), Path::new("dart"));
+        assert_eq!(vm_spelling(&link, Some(&link)), Path::new("dart"));
+        assert_eq!(vm_spelling(&vm, Some(&link)), Path::new("dart"));
+        assert_eq!(vm_spelling(&vm, None), vm);
+        assert_eq!(vm_spelling(&vm, Some(&bundled)), vm);
+        assert_eq!(vm_spelling(&flutter, Some(&flutter)), bundled);
     }
 
     /// A suite file spelling a retry sends the run to the runner, named.
