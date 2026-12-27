@@ -32,17 +32,17 @@ jobs:
     #   macos-15      = macOS arm64 (macOS 15 arm64)
     #   macos-15-intel = macOS x86_64
     #   ubuntu-latest = Linux x86_64
-    # The arm64 leg is pinned to macos-15 rather than macos-latest: the
-    # latter moved to the macOS 26 arm64 image, whose hosted pool is short
-    # of capacity — the v0.1.37 and v0.1.39 runs' arm64 jobs were cancelled
-    # after ~15 min with no step run ("The job was not acquired by Runner
-    # of type hosted even after multiple attempts"), which skipped the
-    # release job. A binary built on macOS 15 runs on 26 as well.
+    # The macOS arm64 asset is cross-compiled on the Intel runner: the
+    # hosted arm64 pools (macos-latest, macos-15) repeatedly failed to
+    # acquire a runner for this repository — the v0.1.37, v0.1.39 and
+    # v0.1.40 arm64 jobs were cancelled after ~15 min with no step run,
+    # which skipped the release job. Apple's toolchain targets both
+    # architectures from either host.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, arch: arm64, runner: macos-15 }
+          - { os: macos, arch: arm64, runner: macos-15-intel, target: aarch64-apple-darwin }
           - { os: macos, arch: x86_64, runner: macos-15-intel }
           - { os: linux, arch: x86_64, runner: ubuntu-latest }
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm }
@@ -69,6 +69,8 @@ jobs:
           esac
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target || '' }}
       - uses: Swatinem/rust-cache@v2
       - name: Toolchain trace
         run: |
@@ -98,13 +100,14 @@ jobs:
         env:
           RUSTC_WRAPPER: ''
           CARGO_BUILD_JOBS: default
+          TARGET: ${{ matrix.target || '' }}
         # On a --locked failure, surface exactly what cargo wants to change
         # in the lock before dying: an unlocked metadata pass rewrites
         # Cargo.lock on the runner, and the git diff IS the drift the
         # resolver disagreed with (empty diff = the build wanted something
         # metadata does not; the dry-run update probe covers that case).
         run: |
-          cargo build --release -p dartq-cli --locked || {
+          cargo build --release -p dartq-cli --locked ${TARGET:+--target "$TARGET"} || {
             code=$?
             echo '::group::lock drift cargo wanted (--locked diagnosis)'
             cargo metadata --format-version 1 > /dev/null || true
@@ -116,8 +119,10 @@ jobs:
             exit $code
           }
       - name: Package tarball + sha256 sidecar
+        env:
+          TARGET: ${{ matrix.target || '' }}
         run: >
-          scripts/release/package.sh target/release/dartq
+          scripts/release/package.sh "target/${TARGET:+$TARGET/}release/dartq"
           "$RELEASE_VERSION" "${{ matrix.os }}" "${{ matrix.arch }}" dist
       - uses: actions/upload-artifact@v4
         with:
