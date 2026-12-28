@@ -22,7 +22,11 @@
 //!
 //! Passes run on a daemon's background thread, machine-wide single-flight
 //! (`caches/.budget.lock`, `.budget.stamp`): after a daemon start and
-//! after an answered analysis at most once per [`BUDGET_SPACING`], and at
+//! after an answered analysis at most once per [`BUDGET_SPACING`] — each
+//! once the daemon is idle ([`Disk::idle`]), since a pass stats every
+//! file of the plugin hosts' byte stores (360,000 on a 23,000-library
+//! workspace, over a second of metadata reads that slowed the server's
+//! first analysis beside it by as much) — and at
 //! once when a request's one `statvfs` — or, while an analysis runs, a
 //! check every [`URGENT_SPACING`] — finds the volume under the floor: a
 //! cold analysis writes its store for minutes with no request to check
@@ -348,13 +352,16 @@ pub(crate) struct Disk {
     /// (every pass still bounds the idle caches).
     floor: Option<u64>,
     kick: mpsc::Sender<Pass>,
+    /// A routine pass waiting for the daemon's next idle moment.
+    routine: Cell<bool>,
     /// The last in-analysis check.
     ticked: Cell<Option<Instant>>,
 }
 
 impl Disk {
-    /// Starts the pass worker of the daemon in `own` and kicks the
-    /// daemon-start pass (the dead-roots sweep included).
+    /// Starts the pass worker of the daemon in `own`, the daemon-start
+    /// pass (the dead-roots sweep included) due at the first
+    /// [`Disk::idle`].
     pub(crate) fn start(own: &Path) -> Self {
         let root = crate::cache_root();
         let floor = statvfs(&root).map(|space| disk_floor(space.total));
@@ -368,12 +375,12 @@ impl Disk {
                 budget(&worker_root, &worker_own, pass, statvfs);
             }
         });
-        let _ = kick.send(Pass::Routine);
         Self {
             root,
             own: own.to_path_buf(),
             floor,
             kick,
+            routine: Cell::new(true),
             ticked: Cell::new(None),
         }
     }
@@ -402,10 +409,17 @@ impl Disk {
         self.check();
     }
 
-    /// Kicks a routine pass — spaced machine-wide, so an answered
-    /// analysis costs a channel send.
+    /// Makes a routine pass due at the next [`Disk::idle`] — spaced
+    /// machine-wide, so an answered analysis costs a flag.
     pub(crate) fn routine(&self) {
-        let _ = self.kick.send(Pass::Routine);
+        self.routine.set(true);
+    }
+
+    /// The daemon is idle: the routine pass due, if any, starts.
+    pub(crate) fn idle(&self) {
+        if self.routine.replace(false) {
+            let _ = self.kick.send(Pass::Routine);
+        }
     }
 
     /// The server-start check: under the floor a pass runs first (on the

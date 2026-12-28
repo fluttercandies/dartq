@@ -326,7 +326,8 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
             .join(","),
     );
     // The dead-roots sweep runs in the disk budget's first pass, on its
-    // own thread ([`Host::new`]): a daemon start never waits on a walk.
+    // own thread once the daemon is first idle ([`crate::disk::Disk`]): a
+    // daemon start never waits on a walk, nor shares the disk with one.
     crate::claim_cache(&spec.cache_dir(), &spec.roots);
     // The answered-turn records' budget pass (#4278): dead and torn
     // records reclaim, the survivors LRU-cap at the family's byte cap.
@@ -410,6 +411,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 // facts table and the tree's mark are saved off the next
                 // ask's path.
                 host.join_cold(false);
+                host.disk.idle();
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that

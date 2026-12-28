@@ -1095,7 +1095,27 @@ pub fn gc(root: &Path, cap: u64, keep: Option<&str>) -> GcReport {
         .collect();
     report.entries_before = artifacts.len() as u64;
     artifacts.sort();
-    let mut total = tree_bytes(root).saturating_sub(report.bytes_freed);
+    // The artifacts' figures and the rest of the directory: each byte
+    // store is walked once (180,000 files on a 23,000-library workspace).
+    let rest: u64 = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let artifact = entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| !name.contains('.'));
+            !artifact
+        })
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => tree_bytes(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum();
+    let mut total = rest + artifacts.iter().map(|(_, bytes, _)| bytes).sum::<u64>();
     for (used, bytes, id) in artifacts {
         let expired = used.elapsed().is_ok_and(|age| age > UNUSED_TTL);
         if !expired && total <= cap {
