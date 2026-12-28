@@ -340,6 +340,14 @@ impl Kept {
         Ok(workspace)
     }
 
+    /// Whether the cache at `root` holds what a load of the tree at
+    /// `base` reads its facts through: the table a full load saved, or
+    /// the memo of the `shape` a derived load saved — which, deriving,
+    /// never opens the table again.
+    pub(crate) fn exists(root: &Path, base: &Path, shape: &Hash) -> bool {
+        Table::path(root, base).is_file() || Memo::path(root, base, shape).is_file()
+    }
+
     /// Persists the facts table when a load changed it, and the memo
     /// when the cache holds none it derives from, or one it read more
     /// than [`MEMO_DRIFT`] files beyond.
@@ -502,12 +510,6 @@ impl Table {
             table.binary = binary;
         }
         table
-    }
-
-    /// Whether the cache at `root` holds a table of the tree at `base`:
-    /// whether any load of that tree saved one.
-    pub(crate) fn exists(root: &Path, base: &Path) -> bool {
-        Self::path(root, base).is_file()
     }
 
     /// Persists the table when a load changed it.

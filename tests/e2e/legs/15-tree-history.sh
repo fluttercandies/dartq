@@ -185,6 +185,15 @@ int app() => f0() + f1() + missing;
       "$(history_events | grep 'library cache' | head -3)"
   fi
 
+  # The table gone but the memo kept (`cache gc` evicts the older file
+  # first, and a derived load rewrites only the memo): the client
+  # derives from the memo and hits, every time.
+  rm -f "$XDG_CACHE_HOME"/dartq/analyzer/libraries/facts/*.bin
+  history_check memo "a tree with a memo and no table"
+  history_hit memo "a tree with a memo and no table"
+  history_check memo-again "a tree with a memo and no table, again"
+  history_hit memo-again "a tree with a memo and no table, again"
+
   wf "$HISTORY_PKG/lib/src/f1.dart" "int f1() => 10;
 "
   history_check edit "an edit"

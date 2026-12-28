@@ -3668,16 +3668,16 @@ impl Probe<'_> {
             (base, shape)
         });
         // Without a pack of the shape the load is filed under, or without
-        // a facts table of its base — which every load that keyed an entry
-        // there saved — the lookup misses whatever the load finds: the
-        // load is the capture alone, which a client does not keep and a
-        // daemon's cold arm takes beside the analysis — off the answer's
-        // path. Single-root shapes share one pack, so a base never asked
-        // before is known by its table.
+        // a facts table or memo of its base — one of which every load
+        // that keyed an entry there saved — the lookup misses whatever
+        // the load finds: the load is the capture alone, which a client
+        // does not keep and a daemon's cold arm takes beside the
+        // analysis — off the answer's path. Single-root shapes share one
+        // pack, so a base never asked before is known by its facts.
         let unfiled = filed.as_ref().and_then(|(base, shape)| {
             if !crate::libcache::Pack::exists(&root, shape) {
                 Some("no pack")
-            } else if !crate::libcache::workspace::Table::exists(&root, base) {
+            } else if !crate::libcache::workspace::Kept::exists(&root, base, shape) {
                 Some("no facts of the tree")
             } else {
                 None
