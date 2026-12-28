@@ -74,6 +74,18 @@ int _unused() => 0;
   join_check nested-pkg "$app" "the package after the nested run" .
   join_check nested-file "$app" "one file after the nested run" lib/b.dart
 
+  # A folder the package's walk skips — dot-named, or below one — is
+  # analyzed when named: the pool's server over the package would leave
+  # it out (`dart analyze . .hidden` reports nothing under `.hidden`).
+  wf "$app/.hidden/h.dart" "void h() { int z = 1; }
+"
+  wf "$app/lib/.dot/sub/d.dart" "void d() { int q = 1; }
+"
+  join_check dot-dir "$app" "a dot-named folder after the package" .hidden
+  join_check dot-sub "$app" "a folder below a dot-named one" lib/.dot/sub
+  join_check dot-pkg "$app" "the package after them" .
+  rm -rf "$app/.hidden" "$app/lib/.dot"
+
   # Edits alternating with the package, the nested root and one file.
   local round
   for round in 1 2; do

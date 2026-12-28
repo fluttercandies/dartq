@@ -3187,7 +3187,11 @@ fn enters_tier2(warm: bool, standby: bool, serving_sdk: bool) -> bool {
 /// locator, so it changes nothing. A served folder below the aim is
 /// walked under exclusions of its own: a glob that matches an included
 /// folder does not apply below it (`_isExcluded`). A served folder above
-/// the aim takes the aim's folder into its context; that context
+/// the aim takes the aim's folder into its context, whose walk reaches
+/// the aim through the folders between them: a dot-named one, the aim
+/// itself included, or one an exclude glob matches leaves files the
+/// aim's own walk analyzes unanalyzed (`dart analyze . .hidden` reports
+/// nothing under `.hidden`, `dart analyze .hidden` does). Past them it
 /// analyzes no file below the aim the aim's own walk does not unless a
 /// glob matches the served folder itself, which its walk then ignores.
 fn nested_root(ask: &Ask, served: &[PathBuf]) -> Option<PathBuf> {
@@ -3212,7 +3216,7 @@ fn nested_root(ask: &Ask, served: &[PathBuf]) -> Option<PathBuf> {
                 if root.starts_with(dir) && root != dir {
                     !(root.is_file() && walk_analyzes(dir, root))
                 } else if dir.starts_with(root) && root != dir {
-                    !walk_analyzes(root, root)
+                    !walk_analyzes(root, dir)
                 } else {
                     false
                 }
@@ -4829,6 +4833,39 @@ mod tests {
     /// evicted. A hot set at the capacity refuses the join and leaves the
     /// served set exactly as it was; a cold root still makes room, and
     /// only the cold one goes.
+    #[test]
+    fn a_served_folder_above_a_folder_aim_its_walk_skips_refuses_the_join() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path().canonicalize().expect("canonical");
+        for (rel, text) in [
+            ("pubspec.yaml", "name: x\n"),
+            (
+                "analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - lib/gen/**\n",
+            ),
+            ("lib/a.dart", ""),
+            ("lib/gen/g.dart", ""),
+            ("lib/.dot/sub/d.dart", ""),
+            (".hidden/h.dart", ""),
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text).expect("write");
+        }
+        let ask = |aim: &str| Ask {
+            roots: vec![root.join(aim)],
+            aims: vec![crate::Aim::Dir(root.join(aim))],
+            face: None,
+            metrics: false,
+            no_queue: false,
+        };
+        let served = [root.clone()];
+        for aim in [".hidden", "lib/.dot", "lib/.dot/sub", "lib/gen"] {
+            assert_eq!(nested_root(&ask(aim), &served), Some(root.clone()), "{aim}");
+        }
+        assert_eq!(nested_root(&ask("lib"), &served), None);
+    }
+
     #[test]
     fn a_hot_set_refuses_the_join_and_stays_served() {
         let now = Instant::now() + Duration::from_secs(3600);
