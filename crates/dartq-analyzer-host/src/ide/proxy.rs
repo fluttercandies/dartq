@@ -610,6 +610,7 @@ pub(super) fn run_with<W: Wire>(
     if let Some(offload) = session.state.lock().offload.take() {
         offload.stop();
     }
+    crate::sidecar::host::join_retired();
     unregister(&session);
     let _ = downstream.join();
     match status {

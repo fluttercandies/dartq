@@ -137,6 +137,12 @@ pub(crate) struct Live {
     _lock: dartq_toolchain::flock::Flock,
 }
 
+/// Shuts `live`'s host down in the background ([`host::retire`]); the
+/// artifact's in-use lock goes once the host is gone.
+fn retire(live: Live) {
+    host::retire(move || live.host.shutdown());
+}
+
 impl Live {
     /// Whether an input the host's plugin code read no longer reads as
     /// recorded (the plugins' statics may hold the old content).
@@ -510,13 +516,20 @@ impl Sidecar {
             Decision::Host { plan, key, inputs } => (plan, key, inputs),
         };
         let included = crate::server::analysis_included(roots);
-        let reuse = self.live.take().filter(|live| {
-            live.key == key
-                && live.roots == included
-                && live.options == plan.options
-                && !diff.inputs
-        });
-        let reuse = reuse.and_then(|mut live| (!live.external.moved()).then_some(live));
+        // A host whose plugin inputs moved may hold their old content in
+        // its statics: it dies at once rather than store what it ran.
+        let reuse = match self.live.take() {
+            Some(mut live)
+                if live.key == key && live.roots == included && live.options == plan.options =>
+            {
+                (!diff.inputs && !live.external.moved()).then_some(live)
+            }
+            Some(live) => {
+                retire(live);
+                None
+            }
+            None => None,
+        };
         self.job = Some(match reuse {
             Some(live) => {
                 let mut moved = diff.moved.clone();
@@ -563,7 +576,7 @@ impl Sidecar {
         serving.roots.clone_from(&included);
         self.abandon();
         if let Some(live) = self.live.take() {
-            live.host.shutdown();
+            retire(live);
         }
         self.broken = None;
         self.results = None;
@@ -774,11 +787,12 @@ impl Sidecar {
         self.broken = None;
     }
 
-    /// Stops the host and any work in flight, never waiting on a build.
+    /// Stops the host and any work in flight, never waiting on a build
+    /// or on the host's pending writes ([`retire`]).
     pub(crate) fn stop(&mut self) {
         self.abandon();
         if let Some(live) = self.live.take() {
-            live.host.shutdown();
+            retire(live);
         }
         self.serving = None;
         self.broken = None;

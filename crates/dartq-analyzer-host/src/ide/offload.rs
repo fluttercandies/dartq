@@ -257,7 +257,7 @@ impl Offload {
             Err(failure) => return self.fail(events, &failure.to_string()),
         };
         if self.closed.load(Ordering::Acquire) {
-            live.host.shutdown();
+            crate::sidecar::host::retire(move || live.host.shutdown());
             return;
         }
         self.book(&live);
@@ -384,7 +384,7 @@ impl Offload {
             if let Some(lease) = self.lease.lock().as_mut() {
                 lease.record_peak(&key, host.peak());
             }
-            host.shutdown();
+            crate::sidecar::host::retire(move || host.shutdown());
         }
         *self.lease.lock() = None;
         // Wakes the worker so it notices the close.

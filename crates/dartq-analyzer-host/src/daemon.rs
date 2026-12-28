@@ -436,6 +436,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         if Inode::of(&files.socket) != Some(socket) {
             host.stop(Stop::Successor);
             host.stop_standby("successor");
+            crate::sidecar::host::join_retired();
             return 0;
         }
         if last.elapsed() >= window {
@@ -471,6 +472,9 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     host.retire();
     host.stop(Stop::IdleEvict);
     host.stop_standby("warm-evict");
+    // A plugin host stopped this life lands its pending result entries
+    // before the daemon goes (the guard would take it down with it).
+    crate::sidecar::host::join_retired();
     0
 }
 

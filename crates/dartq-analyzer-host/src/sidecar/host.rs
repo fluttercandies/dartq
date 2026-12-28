@@ -60,10 +60,37 @@ impl Limits {
     }
 }
 
-/// How long `plugin.shutdown` may take before the child is killed.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+/// How long `plugin.shutdown` may take before the child is killed. The
+/// host answers it once its put-off result stores ran and the byte store
+/// is on disk (`settle.dart`, `build.rs`'s shutdown hook): right after a
+/// cold first analysis of a 23,000-library workspace that is 8 s and
+/// more, and a kill before then loses the entries the next cold start
+/// would serve. A host with nothing pending exits at once.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// The stderr tail kept for a crash's reason.
 const STDERR_TAIL: usize = 2048;
+
+/// The shutdowns [`retire`] runs off their caller's thread.
+static RETIRING: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Runs `shutdown` (a [`Host::shutdown`], with whatever must outlive the
+/// host) on a thread of its own: a host replaced or stopped mid-session
+/// lands its pending writes without holding up the ask or the IDE request
+/// that replaced it. A process that exits first waits in
+/// [`join_retired`].
+pub(crate) fn retire(shutdown: impl FnOnce() + Send + 'static) {
+    let mut retiring = RETIRING.lock();
+    retiring.retain(|handle| !handle.is_finished());
+    retiring.push(std::thread::spawn(shutdown));
+}
+
+/// Waits for every [`retire`]d shutdown, each bounded by its grace.
+pub(crate) fn join_retired() {
+    let retiring = std::mem::take(&mut *RETIRING.lock());
+    for handle in retiring {
+        let _ = handle.join();
+    }
+}
 
 /// What a host started with a sink pushes, as it arrives: one file's
 /// plugin `analysis.errors` list as the host spelled it, or the fault that
@@ -725,5 +752,33 @@ mod tests {
             state.fault,
             Some(Failure::Fixed("plugin.error: bad rule".into()))
         );
+    }
+
+    /// A host that takes longer than the old 2 s grace to answer
+    /// `plugin.shutdown` (its stores and byte-store writes landing) is
+    /// waited for, off the caller's thread, and [`join_retired`] waits
+    /// until it is gone.
+    #[test]
+    fn a_retired_host_lands_its_writes_before_the_process_exits() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let landed = dir.path().join("landed");
+        let script = format!("read line; sleep 3; : > '{}'; exit 0", landed.display());
+        let sh = Path::new("/bin/sh");
+        let host = Host::spawn(
+            &[sh, Path::new("-c"), Path::new(&script)],
+            &dir.path().join("store"),
+            false,
+            false,
+            Limits::DEFAULT,
+            None,
+            |_| {},
+        )
+        .expect("spawn");
+        let begun = Instant::now();
+        retire(move || host.shutdown());
+        assert!(begun.elapsed() < Duration::from_secs(1), "no wait");
+        assert!(!landed.exists());
+        join_retired();
+        assert!(landed.exists(), "the writes landed before the kill");
     }
 }
