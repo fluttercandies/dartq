@@ -32,15 +32,15 @@ Building from source:
 cargo build --release -p dartq-cli   # the binary lands at target/release/dartq
 
 # Delegate to the official analyzer (the default backend): full semantic
-# analysis over a package directory with plugin support — syntax
-# diagnostics in the oracle's machine format by default.
+# analysis with plugin support, printed as canonical LON by default
+# (`--format json` is the oracle's JSON envelope, byte for byte).
 target/release/dartq analyze .
-target/release/dartq check lib/ test/
+target/release/dartq analyze lib/ test/
 
 # The in-process dartq engine (experimental — diagnostic parity is still
 # converging; `--engine` opts in). Same faces, same exit tiers.
-target/release/dartq analyze --engine . --sdk <dart-sdk-root>
-target/release/dartq check --engine lib/ test/
+target/release/dartq analyze --engine . --sdk-path <dart-sdk-root>
+target/release/dartq analyze --engine --fast lib/ test/   # scan + parse only
 ```
 
 For differential confidence, the same faces are compared against
@@ -60,8 +60,8 @@ cache — see [Differential Testing](#differential-testing).
    references, deltas, batch queries; fewest tokens for equal information.
 5. **Extensibility** — new Dart versions, experiments, platforms, and
    plugins are "add data / add rules", never "change the architecture".
-6. **Analyzer replacement** — `dartq analyze` / `dartq check` take the
-   place of `dart analyze` (machine-readable superset): they delegate to
+6. **Analyzer replacement** — `dartq analyze` takes the
+   place of `dart analyze` (machine-readable superset): it delegates to
    the official analyzer by default, with the in-process engine one
    `--engine` flag away, measured against the official analyzer as the
    oracle.
@@ -82,15 +82,15 @@ binary (`dartq-cli`). Concurrent cargo invocations share
 
 ## Command Surface
 
-`dartq` has twelve commands. Every flag below is parsed by the CLI — run
+`dartq --help` lists every command; the table names the analysis and
+query faces. Every flag below is parsed by the CLI — run
 `dartq <command> --help` for the full grammar.
 
 | Command | Purpose |
 | --- | --- |
-| `analyze` | Package-directory analysis: delegates to the official analyzer by default, `--engine` the in-process engine |
-| `check` | Scan + parse only — the differential face against `dart analyze` (same `--engine` opt-in) |
-| `compatibility` | One file under several SDK roots: a per-axis compatibility matrix (`compat` remains as an alias) |
-| `daemon` | JSON-RPC daemon over stdin/stdout (`dartq/*` methods) |
+| `analyze` | Analysis of directories and files: delegates to the official analyzer by default, `--engine` the in-process engine (`--engine --fast`: scan + parse only). `check` stays as a hidden spelling |
+| `compat` | One file under several SDK roots: a per-axis compatibility matrix (`compatibility` remains as a hidden alias) |
+| `daemon` | JSON-RPC daemon over stdin/stdout (`dartq/*` methods; hidden — `session` and `mcp` are the interactive faces) |
 | `explain` | One-stop AI report for one symbol over the analyzed workspace |
 | `fix` | Emit or apply anchored fix patches (`--dry-run` only prints them) |
 | `assists` | Query plugin hosts' assists for one file location (report-only) |
@@ -102,28 +102,25 @@ binary (`dartq-cli`). Concurrent cargo invocations share
 
 ```bash
 # Delegate to the official analyzer (the default backend): syntax and
-# semantic diagnostics in the oracle's machine format by default — one
-# SEVERITY|TYPE|CODE|FILE|LINE|COL|LENGTH|MESSAGE row per diagnostic.
-dartq check lib/ test/
-# ERROR|SYNTACTIC_ERROR|EXPECTED_TOKEN|lib/broken.dart|2|11|1|Expected to find ';'.
-dartq check lib/ --format=json
+# semantic diagnostics. Formats: `lon` (the default — one canonical LON
+# document), `json` (byte parity with `dart analyze --format=json`) and
+# `text` (grouped for people).
+dartq analyze lib/ test/
+# {v:1 root:/src/my_app diags:[code sev file line col len msg;expected_token error lib/broken.dart 2 11 1 "Expected to find ';'."]}
+dartq analyze lib/ --format json
 
 # The in-process engine (`--engine`, experimental): the same faces over
 # dartq's own scan/parse/resolve pipeline — over a package directory (needs
-# pubspec.yaml and .dart_tool/package_config.json): pub faces, discovery,
-# scan, parse, resolution. Formats: machine rows (default), human groups,
-# or one single-line JSON envelope — at the daemon's default verbosity,
-# the same bytes the daemon's dartq/analyze answers with (its verbosity
-# tiers add or reduce row fields).
+# pubspec.yaml and .dart_tool/package_config.json).
 dartq analyze --engine ~/src/my_app
-dartq analyze --engine ~/src/my_app --format=human
-dartq analyze --engine ~/src/my_app --format=json
+dartq analyze --engine ~/src/my_app --format text
+dartq analyze --engine ~/src/my_app --format json
 
 # Symbol index: declarations of one name plus resolved references to them —
-# machine rows (DECL/REF, stable field order) or one-line JSON.
+# LON by default, `--format json` for one-line JSON.
 dartq query symbol Foo
-# DECL|lib/models/user.dart|-|class|Foo|3|7|24
-dartq query symbol Foo --format=json
+# {v:1 root:/src/my_app sym:Foo decls:[{file:lib/models/user.dart kind:class name:Foo line:3 col:7 len:3}] refs:[…]}
+dartq query symbol Foo --format json
 dartq query callers Foo
 dartq query implementations Foo
 dartq query dependencies Foo
@@ -148,10 +145,10 @@ dartq impact lib/models/user.dart
 dartq rename lib/models/user.dart:3:7 --new-name Bar --write
 
 # Compatibility matrix: one file analyzed under several SDK roots.
-dartq compatibility lib/api.dart --sdk-root ~/fvm/versions/3.5.0 \
-                                 --sdk-root ~/fvm/versions/3.13.0
+dartq compat lib/api.dart --sdk-root ~/fvm/versions/3.5.0 \
+                          --sdk-root ~/fvm/versions/3.13.0
 # Or through dartq.yaml contexts (see below); both flags are repeatable.
-dartq compatibility lib/api.dart --context beta
+dartq compat lib/api.dart --context beta
 
 # Fixes: --dry-run only prints the patch document; without it, edits
 # apply in place — a file changed since its analysis is refused as stale.
@@ -171,14 +168,12 @@ dartq version
 dartq --version
 ```
 
-Severity-sensitive flags mirror the oracle on `check`/`analyze`:
-warnings are fatal by default (`--no-fatal-warnings` clears that), infos
-are not (`--fatal-infos` opts in). Both faces take `-v`/`--verbosity
-concise|default|verbose` — the machine-row volume tier: `concise` drops
-the message field, `default` is the oracle machine row, `verbose` appends
-the correctionMessage — and `--metrics-json PATH`: one JSON object at exit
-with file/LOC/diagnostic counts, phase timings, library cache counters,
-and peak RSS. On `analyze --engine` the engine-only flags come into play:
+Severity-sensitive flags mirror the oracle on `analyze`: warnings are
+fatal by default (`--no-fatal-warnings` clears that), infos are not
+(`--fatal-infos` opts in). `--metrics-json PATH` writes one JSON object
+at exit: the engine's phase split, or on the official engine the
+resident analyzer's per-leg timings. On `analyze --engine` the
+engine-only flags come into play:
 `--overlay PATH=FILE` (repeatable: analyze PATH with FILE's content
 instead of the on-disk bytes, `-` reads stdin — the AI-agent edit case),
 `--memory-limit MiB` (off by default on the CLI — unlimited; the tiered
@@ -188,17 +183,9 @@ degradation ladder fires an INFO `dartq/memory_degraded` row on breach),
 
 ## Verbosity Tiers
 
-`-v`/`--verbosity` carries two vocabularies — one per face family. Neither
+`-v`/`--verbosity` is a flag of the query-family faces (`explain`,
+`query`, `impact`, `index`, `compat`); `analyze` has none. It never
 changes the result set: the tiers move output volume only.
-
-Machine-row volume on `check`/`analyze` (the machine format only — the JSON
-and human faces ignore it):
-
-| Tier | What prints |
-| --- | --- |
-| `concise` | the identifying `SEVERITY\|TYPE\|CODE\|FILE\|LINE\|COL\|LENGTH` prefix — the message field drops |
-| `default` | the oracle machine row verbatim |
-| `verbose` | the default row plus a ninth field: the correctionMessage (`-` when absent) |
 
 Report detail on `explain` (the schema's verbosity table):
 
@@ -210,7 +197,7 @@ Report detail on `explain` (the schema's verbosity table):
 
 ## Exit Codes
 
-The diagnostics faces (`check`, `analyze`) use dartdev's analyze
+The diagnostics face (`analyze`) uses dartdev's analyze
 semantics — the oracle-parity tiers:
 
 | Code | Meaning |
@@ -223,7 +210,7 @@ semantics — the oracle-parity tiers:
 | 64 | usage error (bad flags, missing paths/package config/SDK) |
 | 75 | the job gate gave up on the host: critical memory pressure, or too little clean memory for a lone job, for 5 minutes (`DARTQ_HOST_WAIT_SECS`) |
 
-The query-family faces (`query`, `impact`, `compatibility`, `fix`, `assists`,
+The query-family faces (`query`, `impact`, `compat`, `fix`, `assists`,
 `index`, `explain`) use the query tiers: 0 on a successful query — zero
 results and incompatible compat axes are the answer's data, not failures;
 stale fix anchors are safe no-ops — plus 64 usage and 4 internal.
@@ -232,21 +219,23 @@ Compatibility notes — declared divergences from the oracle's CLI surface:
 
 - A file that exists but cannot be read aborts the run at the internal
   tier (rc 4); the oracle lands empty content and continues.
-- `-v` is the verbosity-tier option; scripts carrying
-  `dart analyze -v <dir>` must switch to `--verbosity <tier>` or drop it.
-- Sources over the internal span-capacity bound are refused (`check`) or
-  skipped with a `dartq/source_rejected` advisory row (`analyze`); the
-  oracle has no equivalent bound.
-- The default-format (human) layout is dartq's own and may change; pin
-  `--format=machine` or `--format=json` for a stable contract.
+- `analyze` takes no `-v`/`--verbose`; scripts carrying
+  `dart analyze -v <dir>` must drop it.
+- `--format` takes `lon` (the default), `json` and `text`; the oracle's
+  `machine` format has no counterpart. `json` is the oracle's envelope
+  byte for byte; the `text` layout is dartq's own and may change — pin
+  `--format json` for the oracle's contract.
+- On `--engine`, sources over the internal span-capacity bound are
+  refused (`--fast`) or skipped with a `dartq/source_rejected` advisory
+  row; the oracle has no equivalent bound.
 - Plain `--help` lists every flag a face parses — including
   `--format`, `--packages` and `--sdk-path`, which the oracle shows only
   under verbose help; machine consumers discover capability through
   help, and parsing is unchanged either way.
-- With `--sdk-path` absent, the SDK comes from `$DART_SDK` and nothing
-  else is probed — the oracle instead defaults to the SDK running
-  dartdev; a missing SDK is an explicit usage error (rc 64), not a
-  guessed default.
+- With `--sdk-path` absent, the SDK resolves through one discovery
+  chain: `$DART_SDK`, then `dartq.yaml`'s `sdk:`, then the project's
+  `.fvmrc`, then the `dart` on `PATH`, then the fvm default; a Flutter
+  SDK root resolves onto its embedded `bin/cache/dart-sdk`.
 - On the internal tier (rc 4) stdout stays empty and the hint line goes
   to stderr (`dartq: internal error: ...`); the oracle prints
   `Please report this at dartbug.com.` on stdout — a stream dartq keeps
@@ -269,8 +258,8 @@ The `daemon` subcommand takes the session shape up front: `--context`
 context; with no `--context`, every declared context is served),
 `--memory-limit MiB` (the tiered degradation ladder the analyze face arms,
 default 2048 MiB armed), `--cache-size-limit SIZE`
-(`NUMBER [KiB|MiB|GiB]`, a bare number is bytes; unset keeps the content
-store unarmed), `--trace-events PATH` (a JSONL engine-event sink for the
+(`NUMBER [KiB|MiB|GiB]`, a bare number is bytes; unset arms the 10 GiB
+default), `--trace-events PATH` (a JSONL engine-event sink for the
 default context), and `--watch` (re-analyze after on-disk changes settle).
 
 Fifteen `dartq/*` methods mirror the CLI commands and session management:
@@ -614,7 +603,7 @@ Honest state of the 1.0.0 tree:
 - pub faces consume pub's resolution artifacts; there is no version
   solving — run `dart pub get` to produce
   `.dart_tool/package_config.json` first.
-- `analyze --format=human` is a convenience view, not a differential
+- `analyze --format text` is a convenience view, not a differential
   face — its layout may change freely.
 
 ## Publication
