@@ -228,7 +228,10 @@ fn enable_twice_changes_nothing_the_second_time() {
         text.contains("config: ide.enabled is already true"),
         "{text}"
     );
-    assert!(text.contains("next: nothing"), "{text}");
+    // Code - Insiders lacks the Dart extension: its skip line says what
+    // to do, so no `next: nothing` follows.
+    assert!(text.contains("Code - Insiders: skipped"), "{text}");
+    assert!(!text.contains("next: nothing"), "{text}");
     assert_eq!(home.tree(), once);
 }
 
@@ -244,6 +247,12 @@ fn a_different_analyzer_path_is_kept_unless_forced_and_comes_back() {
         lines(&report).contains(
             "Code: skipped: dart.analyzerPath is already set to \"/mine/analyzer.dart\"; use --force to replace it"
         ),
+        "{}",
+        lines(&report)
+    );
+    // The skip line says what to do; no `next: nothing` contradicts it.
+    assert!(
+        !lines(&report).contains("next: nothing"),
         "{}",
         lines(&report)
     );

@@ -1030,10 +1030,14 @@ pub fn enable(
     }
     let mut state = State::load(&paths);
     let mut restart = Vec::new();
+    let mut skipped = false;
     for target in &targets {
         let verdict = match plan(target, trampoline, force) {
             Plan::Configured => Ok("already configured".to_owned()),
-            Plan::Skip(reason) => Ok(format!("skipped: {reason}")),
+            Plan::Skip(reason) => {
+                skipped = true;
+                Ok(format!("skipped: {reason}"))
+            }
             Plan::Write { .. } if dry_run => Ok("would configure".to_owned()),
             Plan::Write {
                 text,
@@ -1061,7 +1065,7 @@ pub fn enable(
             "next: restart {} once (JetBrains reads vmoptions only at startup)",
             restart.join(", ")
         ));
-    } else if !dry_run && !report.failed {
+    } else if !dry_run && !report.failed && !skipped {
         report
             .lines
             .push("next: nothing; `dartq ide status` shows the live IDE sessions".into());
