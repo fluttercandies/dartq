@@ -446,12 +446,14 @@ pub(crate) fn walk_analyzes(dir: &Path, path: &Path) -> bool {
 /// counts unless a glob in force proves to match the file itself and
 /// not the root (a glob that matches the included folder applies to
 /// nothing below it); a dot-named folder holds nothing, as `isAnalyzed`
-/// checks every folder's name.
+/// checks every folder's name. A root that is the file itself (a
+/// single-file target) is not one the file lies below: the server
+/// analyzes a named file, so an edit of it is no shadowed overlay.
 pub(crate) fn shadowed(roots: &[PathBuf], files: &[&Path]) -> FxHashSet<PathBuf> {
     let root_of = |file: &Path| {
         roots
             .iter()
-            .filter(|root| file.starts_with(root))
+            .filter(|root| file.starts_with(root) && file != root.as_path())
             .max_by_key(|root| root.components().count())
     };
     let mut dirs: Vec<(&PathBuf, &Path)> = files
@@ -2606,6 +2608,29 @@ mod tests {
             found,
             [root.join("lib/both/c.dart"), root.join("lib/g2/x/h.dart")]
         );
+    }
+
+    /// A single-file target is not below itself: its edits are not
+    /// shadowed, whether it is the only root or sits beside the folder
+    /// root, while a file below the folder that a glob over a folder
+    /// above it drops still is.
+    #[test]
+    fn a_file_target_is_not_shadowed_by_itself() {
+        let (_dir, root) = tree(&[
+            ("pubspec.yaml", "name: x\n"),
+            (".dart_tool/package_config.json", "{}"),
+            (
+                "analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - lib/both\n",
+            ),
+            ("lib/a.dart", ""),
+            ("lib/both/c.dart", ""),
+        ]);
+        let (a, c) = (root.join("lib/a.dart"), root.join("lib/both/c.dart"));
+        assert!(shadowed(std::slice::from_ref(&a), &[a.as_path()]).is_empty());
+        assert!(shadowed(std::slice::from_ref(&c), &[c.as_path()]).is_empty());
+        let found = shadowed(&[root.clone(), a.clone()], &[a.as_path(), c.as_path()]);
+        assert_eq!(found, std::iter::once(c).collect());
     }
 
     /// Where the context root's collection (0.3.14) and the targets' own
