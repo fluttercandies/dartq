@@ -197,6 +197,20 @@ final _dartqPending = <Future<void>>{};
 /// Events the listener dispatched, markers aside.
 int _dartqDispatched = 0;
 
+/// The stores of the results computed since the last drain, put off
+/// until the analysis is done: a settle drains them past its answer
+/// ([_DartqSettle._dartqDrainLater]), a change request or a new context
+/// collection before it applies ([_DartqSettle._dartqDrain]). A store
+/// reads the files, the key legs and the closure as they are when it
+/// runs, so one whose result predates a change request or another input
+/// generation is dropped — the drains before a change keep that from
+/// happening but for a fault. On a cold 23,000-library workspace the
+/// stores took 8 of the host's 125 s before the answer.
+final _dartqDeferred = dartq_collection.Queue<void Function()>();
+
+/// Whether a [_DartqSettle._dartqDrainLater] batch is scheduled.
+bool _dartqDraining = false;
+
 /// Change requests (and context collections) seen so far, and the count
 /// the last settle covered.
 int _dartqChanges = 0;
@@ -386,6 +400,7 @@ extension _DartqSettle on PluginServer {
   /// A new context collection: every result is the new contexts' to
   /// compute.
   void _dartqReset() {
+    _dartqDrain();
     for (var marker in [..._dartqMarkers]) {
       marker.reach();
     }
@@ -407,6 +422,7 @@ extension _DartqSettle on PluginServer {
     List<String> modified,
     List<String> removed,
   ) {
+    _dartqDrain();
     _dartqChanges++;
     if (added.isNotEmpty || removed.isNotEmpty) _dartqMoved = true;
     for (var context in collection.contexts) {
@@ -421,7 +437,7 @@ extension _DartqSettle on PluginServer {
   }
 
   /// Records the result [_analyzeAndSendDiagnostics] just pushed, and
-  /// stores it.
+  /// stores it once the analysis is done ([_dartqDeferred]).
   void _dartqRecord(
     AnalysisContext analysisContext,
     AnalysisOptionsImpl analysisOptions,
@@ -461,17 +477,49 @@ extension _DartqSettle on PluginServer {
     _dartqServed.remove(library);
     if (_dartqCacheOn && analysisContext is DriverBasedAnalysisContext) {
       _dartqReport(served: false);
-      _dartqStore(
-        analysisContext,
-        analysisOptions,
-        library,
-        units,
-        resolved: resolved,
-        rules: rules,
-        resolution: resolution,
-        errors: errors,
-      );
+      var changes = _dartqChanges;
+      var generation = _dartqInputs.generation;
+      var inputFree = _dartqInputs.none;
+      _dartqDeferred.add(() {
+        if (changes != _dartqChanges ||
+            generation != _dartqInputs.generation ||
+            !_dartqCacheOn) {
+          return;
+        }
+        _dartqStore(
+          analysisContext,
+          analysisOptions,
+          library,
+          units,
+          resolved: resolved,
+          rules: rules,
+          resolution: resolution,
+          errors: errors,
+          inputFree: inputFree,
+        );
+      });
     }
+  }
+
+  /// Runs the stores [_dartqRecord] put off, [count] of them (all when
+  /// `null`), oldest first.
+  void _dartqDrain([int? count]) {
+    for (var n = count ?? _dartqDeferred.length; n > 0; n--) {
+      if (_dartqDeferred.isEmpty) return;
+      _dartqDeferred.removeFirst()();
+    }
+  }
+
+  /// Runs the put-off stores a batch per event-loop turn, so requests and
+  /// their responses interleave with them.
+  void _dartqDrainLater() {
+    if (_dartqDraining || _dartqDeferred.isEmpty) return;
+    _dartqDraining = true;
+    Timer.run(() {
+      _dartqDraining = false;
+      _dartqDrain(64);
+      _dartqDrainLater();
+    });
   }
 
   /// [result] becomes [library]'s; the units its older one covered and
@@ -887,8 +935,9 @@ extension _DartqSettle on PluginServer {
     }
   }
 
-  /// Stores the result just computed for [library] from [units] (see the
-  /// top of this file); nothing when a leg cannot be stated.
+  /// Stores the result computed for [library] from [units] (see the top
+  /// of this file), while this process had read no input when
+  /// [inputFree]; nothing when a leg cannot be stated.
   void _dartqStore(
     DriverBasedAnalysisContext context,
     AnalysisOptionsImpl options,
@@ -898,6 +947,7 @@ extension _DartqSettle on PluginServer {
     required dartq_fine.RequirementsManifest? rules,
     required dartq_typed.Uint8List? resolution,
     required Map<String, List<protocol.AnalysisError>> errors,
+    required bool inputFree,
   }) {
     var kind = context.driver.fsState.getFileForPath(library).kind;
     if (kind is! LibraryFileKind) return;
@@ -928,7 +978,7 @@ extension _DartqSettle on PluginServer {
         path: [for (var error in errors) error.toJson()],
     };
     var portable =
-        _dartqInputs.none &&
+        inputFree &&
         _dartqPortableRoot(root) &&
         !_dartqNamesFile(resolution) &&
         !_dartqNamesFile(rulesBytes);
@@ -1066,14 +1116,15 @@ extension _DartqSettle on PluginServer {
     while (true) {
       var changes = _dartqChanges;
       await _dartqQuiet();
-      if (changes == _dartqSettled) return;
+      if (changes == _dartqSettled) break;
       await _dartqRevalidate();
       await _dartqQuiet();
       if (changes == _dartqChanges) {
         _dartqSettled = changes;
-        return;
+        break;
       }
     }
+    _dartqDrainLater();
   }
 
   /// Sends a marker through [scheduler]'s events and waits for it (or

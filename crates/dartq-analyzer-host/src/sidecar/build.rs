@@ -442,7 +442,8 @@ const SETTLE_HOOKS: &[(&str, usize, &str)] = &[
 /// The code the settle hooks call, appended after the byte-store tail,
 /// followed by the input recorder the result cache's tail ends with.
 const SETTLE_TAIL: &str = include_str!("settle.dart");
-const SETTLE_IMPORTS: &str = "import 'dart:convert' as dartq_convert;
+const SETTLE_IMPORTS: &str = "import 'dart:collection' as dartq_collection;
+import 'dart:convert' as dartq_convert;
 import 'dart:math' as dartq_math;
 import 'dart:typed_data' as dartq_typed;
 import 'package:analyzer/file_system/physical_file_system.dart' as dartq_physical;
@@ -486,12 +487,13 @@ const SETTLE_CACHE_HOOKS: &[(&str, usize, &str)] = &[
         1,
         "  void _zoneOnErrorHandler(Object error, StackTrace stackTrace) {\n    _dartqFaulted = true;\n",
     ),
-    // The file store writes in the background: a shutdown lands every
-    // entry before it answers (the process exits right after).
+    // The stores run past the analysis and the file store writes in the
+    // background: a shutdown lands every entry before it answers (the
+    // process exits right after).
     (
         "          _plugins.map((p) => p.shutDown()).whereType<Future<Object?>>(),\n        );\n",
         1,
-        "          _plugins.map((p) => p.shutDown()).whereType<Future<Object?>>(),\n        );\n        await _dartqFileStore?.flush();\n",
+        "          _plugins.map((p) => p.shutDown()).whereType<Future<Object?>>(),\n        );\n        _dartqDrain();\n        await _dartqFileStore?.flush();\n",
     ),
 ];
 /// Where the input recorder starts in the result cache's tail.
