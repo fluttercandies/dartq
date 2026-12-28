@@ -18,7 +18,10 @@
 //!
 //! Every Dart file under the analysis roots carries an overlay from the
 //! first roots assignment's answer on (`Server::protect`; pushed after
-//! it, not before, for the overlay file system's sake). The reason is the
+//! it, not before, for the overlay file system's sake) — every one but
+//! those below a folder an exclude glob drops, which an overlay would
+//! put into the analysis (`crate::sidecar::admit::shadowed`): a change
+//! to one restarts the server. The reason is the
 //! server's own file watcher: a deletion it sees for a file without an
 //! overlay runs `AnalysisDriver.removeFile`, which drops every
 //! `FileState` and the linked library context — seconds of re-linking on
@@ -703,11 +706,18 @@ impl Server {
                 if !protect {
                     return Vec::new();
                 }
-                let files = crate::snapshot::dart_files(&walked)
+                let files: Vec<(PathBuf, Stat)> = crate::snapshot::dart_files(&walked)
                     .into_iter()
                     .filter(|(path, _)| !overlaid.contains(path))
                     .collect();
-                read_stable(files)
+                let paths: Vec<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+                let shadowed = crate::sidecar::admit::shadowed(&walked, &paths);
+                read_stable(
+                    files
+                        .into_iter()
+                        .filter(|(path, _)| !shadowed.contains(path))
+                        .collect(),
+                )
             });
             let answered = self.call(
                 "analysis.setAnalysisRoots",
@@ -822,11 +832,16 @@ impl Server {
     }
 
     /// Whether [`Server::changed`] can take `overlays` in place: the
-    /// server runs no analyzer plugins itself, and every vanished file
-    /// under the included roots carries an overlay (see the module docs).
+    /// server runs no analyzer plugins itself, every vanished file
+    /// under the included roots carries an overlay (see the module docs),
+    /// and no file is one the server's walk skips but an overlay would
+    /// have it analyze ([`crate::sidecar::admit::shadowed`]) — no overlay
+    /// may name such a file, and a fresh server leaves it out.
     #[must_use]
     pub fn absorbs(&self, overlays: &[(PathBuf, Option<String>)]) -> bool {
+        let paths: Vec<&Path> = overlays.iter().map(|(path, _)| path.as_path()).collect();
         absorbable(overlays, self.protecting, &self.overlaid, &self.included)
+            && crate::sidecar::admit::shadowed(&self.included, &paths).is_empty()
     }
 
     /// Whether the server runs analyzer plugins itself: its first roots

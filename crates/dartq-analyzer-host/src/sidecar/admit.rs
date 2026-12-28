@@ -430,11 +430,74 @@ pub(crate) fn file_context(paths: &[PathBuf], rooted: bool) -> Option<PathBuf> {
 /// unproven pattern matches everything). `false` when anything is not
 /// proven — a Blaze or GN workspace, an unreadable options file.
 pub(crate) fn walk_analyzes(dir: &Path, path: &Path) -> bool {
+    matches!(walk_to(dir, path), Walk::Analyzed)
+}
+
+/// The Dart files among `files`, each under one of the analysis roots
+/// `roots`, that the server analyzes once an overlay or a watcher event
+/// names one although its walk skips it: the walk drops a folder an
+/// exclude glob matches with everything below it
+/// (`ContextRootImpl._includedFilesInFolder`), while the `isAnalyzed`
+/// check that `LegacyAnalysisServer.updateContent` and the watcher's
+/// `addFile` go by reads the globs against the file's own path alone
+/// (`_isExcluded`). So `exclude: [lib/gen]` leaves `lib/gen/a.dart` out
+/// of `dart analyze`, and an overlay of it reports its rows. Read as a
+/// superset: a file below a folder the walk is not proven to take
+/// counts unless a glob in force proves to match the file itself and
+/// not the root (a glob that matches the included folder applies to
+/// nothing below it); a dot-named folder holds nothing, as `isAnalyzed`
+/// checks every folder's name.
+pub(crate) fn shadowed(roots: &[PathBuf], files: &[&Path]) -> FxHashSet<PathBuf> {
+    let root_of = |file: &Path| {
+        roots
+            .iter()
+            .filter(|root| file.starts_with(root))
+            .max_by_key(|root| root.components().count())
+    };
+    let mut dirs: Vec<(&PathBuf, &Path)> = files
+        .iter()
+        .filter_map(|file| Some((root_of(file)?, file.parent()?)))
+        .collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    let walks: rustc_hash::FxHashMap<&Path, Walk> = dirs
+        .into_par_iter()
+        .map(|(root, dir)| (dir, walk_to(root, dir)))
+        .collect();
+    files
+        .iter()
+        .filter(|file| {
+            let (Some(root), Some(dir)) = (root_of(file), file.parent()) else {
+                return false;
+            };
+            match &walks[dir] {
+                Walk::Analyzed | Walk::Dotted => false,
+                Walk::Unproven => true,
+                Walk::Globbed(globs) => !globs.proves(root, file),
+            }
+        })
+        .map(|file| file.to_path_buf())
+        .collect()
+}
+
+/// How a context's walk from the folder `dir` reaches a path below it
+/// ([`walk_analyzes`]).
+enum Walk {
+    Analyzed,
+    /// A dot-named folder, or the path itself, lies on the way.
+    Dotted,
+    /// An exclude glob of these in force matches a folder on the way, or
+    /// the path itself.
+    Globbed(Superset),
+    Unproven,
+}
+
+fn walk_to(dir: &Path, path: &Path) -> Walk {
     let Ok(below) = path.strip_prefix(dir) else {
-        return false;
+        return Walk::Unproven;
     };
     let Some((options, config)) = location(dir) else {
-        return false;
+        return Walk::Unproven;
     };
     let Some(root) = [
         options.as_deref().and_then(Path::parent),
@@ -446,10 +509,14 @@ pub(crate) fn walk_analyzes(dir: &Path, path: &Path) -> bool {
     .min_by_key(|root| root.components().count()) else {
         // No options file and no package config: the context is the
         // folder's own, with no globs.
-        return !below.components().any(dotted);
+        return if below.components().any(dotted) {
+            Walk::Dotted
+        } else {
+            Walk::Analyzed
+        };
     };
     let Ok(rel) = path.strip_prefix(root) else {
-        return false;
+        return Walk::Unproven;
     };
     let mut globs = Superset(Vec::new());
     let options_at = |folder: &Path, globs: &mut Superset| {
@@ -458,18 +525,21 @@ pub(crate) fn walk_analyzes(dir: &Path, path: &Path) -> bool {
     };
     let mut at = root.to_path_buf();
     if !options_at(&at, &mut globs) {
-        return false;
+        return Walk::Unproven;
     }
     for component in rel.components() {
         at.push(component);
-        if dotted(component) || globs.matches(&at) {
-            return false;
+        if dotted(component) {
+            return Walk::Dotted;
+        }
+        if globs.matches(&at) {
+            return Walk::Globbed(globs);
         }
         if at.is_dir() && !options_at(&at, &mut globs) {
-            return false;
+            return Walk::Unproven;
         }
     }
-    true
+    Walk::Analyzed
 }
 
 fn dotted(component: Component<'_>) -> bool {
@@ -619,6 +689,24 @@ impl Superset {
                 .is_some_and(|rel| {
                     !rel.is_empty() && glob.as_ref().is_none_or(|glob| glob.matches(rel))
                 })
+        })
+    }
+
+    /// Whether a parsed glob matches `file` but not the included folder
+    /// `root` (`_isExcluded` skips a glob that matches the included path).
+    fn proves(&self, root: &Path, file: &Path) -> bool {
+        let rel = |base: &Path, path: &Path| {
+            path.strip_prefix(base)
+                .ok()
+                .and_then(Path::to_str)
+                .filter(|rel| !rel.is_empty())
+                .map(str::to_owned)
+        };
+        self.0.iter().any(|(base, glob)| {
+            glob.as_ref().is_some_and(|glob| {
+                rel(base, file).is_some_and(|rel| glob.matches(&rel))
+                    && !rel(base, root).is_some_and(|rel| glob.matches(&rel))
+            })
         })
     }
 }
@@ -2476,6 +2564,48 @@ mod tests {
         ] {
             assert!(!walks(dir, path), "{dir} {path}");
         }
+    }
+
+    /// A file the walk drops for a glob over a folder above it, which no
+    /// glob names itself, is shadowed: an overlay would have the server
+    /// analyze it. A file a glob names, one below a dot-named folder, and
+    /// one the walk takes are not.
+    #[test]
+    fn a_file_below_a_globbed_folder_no_glob_names_is_shadowed() {
+        let (_dir, root) = tree(&[
+            ("pubspec.yaml", "name: x\n"),
+            (".dart_tool/package_config.json", "{}"),
+            (
+                "analysis_options.yaml",
+                "analyzer:\n  exclude:\n    - lib/g2*\n    - lib/gen/**\n    - lib/both\n    - lib/both/b.dart\n",
+            ),
+            ("lib/a.dart", ""),
+            ("lib/g2/x/h.dart", ""),
+            ("lib/gen/x/g.dart", ""),
+            ("lib/both/b.dart", ""),
+            ("lib/both/c.dart", ""),
+            ("lib/.dot/d.dart", ""),
+        ]);
+        let files: Vec<PathBuf> = [
+            "lib/a.dart",
+            "lib/g2/x/h.dart",
+            "lib/gen/x/g.dart",
+            "lib/both/b.dart",
+            "lib/both/c.dart",
+            "lib/.dot/d.dart",
+        ]
+        .iter()
+        .map(|rel| root.join(rel))
+        .collect();
+        let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        let mut found: Vec<PathBuf> = shadowed(std::slice::from_ref(&root), &paths)
+            .into_iter()
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [root.join("lib/both/c.dart"), root.join("lib/g2/x/h.dart")]
+        );
     }
 
     /// Where the context root's collection (0.3.14) and the targets' own

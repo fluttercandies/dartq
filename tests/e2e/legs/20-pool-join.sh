@@ -86,6 +86,26 @@ int _unused() => 0;
   join_check dot-pkg "$app" "the package after them" .
   rm -rf "$app/.hidden" "$app/lib/.dot"
 
+  # A glob that matches a folder but no file below it: the walk drops
+  # the folder, and an overlay of a file there would have the server
+  # analyze it (`isAnalyzed` reads the globs against the file alone).
+  # Edits, additions and deletions there leave it out.
+  wf "$app/analysis_options.yaml" "analyzer:
+  exclude:
+    - lib/g2*
+"
+  wf "$app/lib/g2/x/h.dart" "void h() { int z = 1; }
+"
+  join_check glob-pkg "$app" "the package beside a globbed folder" .
+  wf "$app/lib/g2/x/h.dart" "void h() { int y = 1; }
+"
+  wf "$app/lib/g2/x/n.dart" "void n() { int x = 1; }
+"
+  join_check glob-edit "$app" "an edit and an addition in a globbed folder" .
+  rm "$app/lib/g2/x/n.dart"
+  join_check glob-rm "$app" "a deletion in a globbed folder" .
+  rm -rf "$app/analysis_options.yaml" "$app/lib/g2"
+
   # Edits alternating with the package, the nested root and one file.
   local round
   for round in 1 2; do
