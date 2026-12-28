@@ -1400,6 +1400,9 @@ impl Host {
         // runs now — after the reply, still on this worker, so the next
         // ask queues behind it exactly as it did before.
         self.flush_record();
+        if self.waiting.load(Ordering::SeqCst) == 0 {
+            self.push_overlays();
+        }
         if let Some(lease) = &self.lease {
             lease.touch();
         }
@@ -1416,6 +1419,26 @@ impl Host {
         // now names a successor's socket leaves the successor's state be.
         if Inode::of(&self.files.socket) == Some(self.socket) {
             self.touch_state();
+        }
+    }
+
+    /// The start overlays the server's first analysis answered without
+    /// ([`Server::push_overlays`]): pushed past the cold reply, or by the
+    /// next ask before it diffs, verifies or edits. A server that cannot
+    /// take them restarts on that ask.
+    fn push_overlays(&mut self) {
+        let Some(server) = self.server.as_mut() else {
+            return;
+        };
+        let disk = &self.disk;
+        if server
+            .push_overlays(&mut || {
+                disk.tick();
+                incremental_settle_yields()
+            })
+            .is_err()
+        {
+            self.stop(Stop::Fault);
         }
     }
 
@@ -2293,6 +2316,7 @@ impl Host {
         let Some(launch) = self.launch.clone() else {
             return Err(self.fail("the SDK changed under the daemon".into()));
         };
+        self.push_overlays();
         let roots = self.roots();
         // A server that runs analyzer plugins itself serves only the tree
         // its plugins read: what they open is no file the freshness walk

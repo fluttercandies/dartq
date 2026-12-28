@@ -437,6 +437,9 @@ pub struct Server {
     /// bytes were read under, until [`Server::verify_overlays`] checks
     /// them against the freshness baseline.
     unverified: Vec<(PathBuf, Stat)>,
+    /// The first roots assignment's overlays, read beside it and not
+    /// pushed yet ([`Server::push_overlays`]).
+    unpushed: Option<Vec<(PathBuf, Stat, String)>>,
 }
 
 impl Server {
@@ -522,6 +525,7 @@ impl Server {
             overlaid: FxHashSet::default(),
             protecting: false,
             unverified: Vec::new(),
+            unpushed: None,
         };
         server.await_connected(launch.sdk.version)?;
         server.spawn_ms = u64::try_from(spawned.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -640,7 +644,7 @@ impl Server {
                 json!({"files": {path.display().to_string(): {"type": "add", "content": content}}}),
             )?;
         }
-        self.assign_roots(roots, brake)
+        self.assign_roots(roots, true, brake)
     }
 
     /// Replaces the server's analysis roots — the pooled daemon's
@@ -655,7 +659,8 @@ impl Server {
         roots: &[PathBuf],
         mut brake: impl FnMut() -> bool,
     ) -> Result<(), Fault> {
-        self.assign_roots(roots, &mut brake)?;
+        self.push_overlays(&mut brake)?;
+        self.assign_roots(roots, false, &mut brake)?;
         // The served set changed (a join or an eviction): the pushed
         // notifications during the re-analysis already bumped the epoch,
         // and this drop is the belt to that suspender — a line rendered
@@ -678,9 +683,18 @@ impl Server {
     /// from here on, and under a root the new set adds it is read again,
     /// so a root that returns is analyzed as its files stand now, never
     /// under bytes pushed before it left.
+    ///
+    /// The first assignment (`first`) answers without the push: the roots'
+    /// analysis read the files from disk as `dart analyze` does, and the
+    /// push — a `changeFile` of unchanged bytes per file, 0.4–1 s past the
+    /// analysis of a 1,800-file folder — waits for
+    /// [`Server::push_overlays`], which runs before the server takes
+    /// anything else. Its overlays are what later asks diff against;
+    /// none is needed to answer this one.
     fn assign_roots(
         &mut self,
         roots: &[PathBuf],
+        first: bool,
         brake: &mut dyn FnMut() -> bool,
     ) -> Result<(), Fault> {
         let kept_roots = std::mem::replace(&mut self.included, analysis_included(roots));
@@ -730,8 +744,11 @@ impl Server {
         let roots_ms = u64::try_from(called.elapsed().as_millis()).unwrap_or(u64::MAX);
         // The push's response is the settle's baseline
         // ([`Server::update`]): the roots' analysis and the overlays'
-        // changes end at one idle past it.
-        if let Some(pushed) = self.protect(read, &dropped)? {
+        // changes end at one idle past it. A fresh server has no overlay
+        // to drop.
+        if first && dropped.is_empty() {
+            self.unpushed = protect.then_some(read);
+        } else if let Some(pushed) = self.protect(read, &dropped)? {
             mark = pushed;
         }
         let settling = Instant::now();
@@ -809,6 +826,24 @@ impl Server {
     /// notifies, or a `_pumpEventQueue` timer, which is a task of its own.
     fn update(&mut self, changes: serde_json::Map<String, Value>) -> Result<Mark, Fault> {
         self.call("analysis.updateContent", json!({ "files": changes }))
+    }
+
+    /// Pushes the overlays the first roots assignment read and left for
+    /// later ([`Server::assign_roots`]) and waits for the analysis they
+    /// cause; nothing when none are pending. Every ask that may change,
+    /// verify or re-root the server runs it first.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault`] as in [`Server::start`].
+    pub(crate) fn push_overlays(&mut self, brake: &mut dyn FnMut() -> bool) -> Result<(), Fault> {
+        let Some(read) = self.unpushed.take() else {
+            return Ok(());
+        };
+        match self.protect(read, &[])? {
+            Some(mark) => self.settle(mark, brake),
+            None => Ok(()),
+        }
     }
 
     /// The overlays [`Server::protect`] pushed whose bytes the freshness
