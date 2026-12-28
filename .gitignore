@@ -6,6 +6,10 @@
 
 # Dart / Flutter build artifacts
 /.dart_tool/
+# the resident session's state (`dartq analyze --engine`, `dartq session`,
+# `dartq mcp`), which dartq keeps in the workspace root it serves — any
+# folder of this tree a dartq face is run in
+**/.dart_tool/dartq/
 # test-face parity fixtures (test-face-matrix workflow +
 # scripts/test-face-parity.sh): pub-get artifacts, the dartq probe/recipe
 # trees and the tool's build outputs are regenerated per matrix job
