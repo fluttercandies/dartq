@@ -100,20 +100,229 @@ enum Hooks {
 const PATCH_ANCHOR: &str = "    NullByteStore(),\n    1024 * 1024 * 256,";
 const PATCH_WITH: &str = "    _dartqByteStore(),\n    1024 * 1024 * 256,";
 const PATCH_IMPORT_ANCHOR: &str = "import 'package:analyzer/src/dart/analysis/byte_store.dart';\n";
-const PATCH_TAIL: &str = "
+const PATCH_TAIL: &str = r#"
 // dartq: the plugin process's byte store, a file store when the host
 // names one (DARTQ_PLUGIN_BYTE_STORE), upstream's null store otherwise.
 ByteStore _dartqByteStore() {
   var path = dartq_io.Platform.environment['DARTQ_PLUGIN_BYTE_STORE'];
   if (path == null) return NullByteStore();
-  return _dartqFileStore = EvictingFileByteStore(path, 1024 * 1024 * 1024);
+  return _dartqFileStore = _DartqFileStore(path, 1024 * 1024 * 1024);
 }
 
 /// The file store, whose writes land asynchronously: a shutdown waits
 /// for them.
-EvictingFileByteStore? _dartqFileStore;
-";
-const PATCH_IMPORTS: &str = "import 'dart:io' as dartq_io;\nimport 'package:analyzer/src/dart/analysis/file_byte_store.dart';\n";
+_DartqFileStore? _dartqFileStore;
+
+/// A file byte store in upstream's `FileByteStore` layout and format (a
+/// file per key in a shard named by its first two characters, the data
+/// followed by a version and a checksum), shared with every process of
+/// the artifact. The writes and the eviction run on an isolate of their
+/// own, handed over in batches: upstream's store wraps and checksums each
+/// entry and queues its file operations on the analyzing isolate, which
+/// on a cold 23,000-library workspace (180,000 entries) cost the
+/// host 94 of its 213 CPU seconds and made it 30 s slower than `dart
+/// analyze`. A key on its way to disk reads from memory, and a missing
+/// file is a miss without an exception.
+class _DartqFileStore implements ByteStore {
+  final String _path;
+  final _validator = FileByteStoreValidator();
+  final _replies = dartq_store_isolate.RawReceivePort();
+
+  /// Each key on its way to disk, under the number of its latest write.
+  final _pending = <String, (int, dartq_store_typed.Uint8List)>{};
+
+  /// The writes not handed to the writer yet, and their bytes.
+  var _batch = <(int, String, dartq_store_typed.Uint8List)>[];
+  int _batchBytes = 0;
+  dartq_store_isolate.SendPort? _writer;
+  int _writes = 0;
+  bool _sendScheduled = false;
+  Completer<void>? _flushed;
+
+  _DartqFileStore(this._path, int cap) {
+    _replies.handler = _reply;
+    dartq_store_isolate.Isolate.spawn(_dartqStoreWriter, <Object>[
+      _replies.sendPort,
+      _path,
+      cap,
+    ]);
+  }
+
+  @override
+  dartq_store_typed.Uint8List? get(String key) {
+    if (!_dartqShardable(key)) return null;
+    var pending = _pending[key];
+    if (pending != null) return pending.$2;
+    var file = dartq_io.File(_dartqStorePath(_path, key));
+    if (!file.existsSync()) return null;
+    try {
+      return _validator.getData(file.readAsBytesSync());
+    } on dartq_io.FileSystemException {
+      return null;
+    }
+  }
+
+  @override
+  dartq_store_typed.Uint8List putGet(
+    String key,
+    dartq_store_typed.Uint8List bytes,
+  ) {
+    if (!_dartqShardable(key)) return bytes;
+    var write = ++_writes;
+    _pending[key] = (write, bytes);
+    _batch.add((write, key, bytes));
+    _batchBytes += bytes.length;
+    if (_batch.length >= 512 || _batchBytes >= 8 << 20) {
+      _send();
+    } else if (!_sendScheduled) {
+      _sendScheduled = true;
+      Timer.run(_send);
+    }
+    return bytes;
+  }
+
+  @override
+  void release(Iterable<String> keys) {}
+
+  /// Completes once every write made so far is on disk.
+  Future<void> flush() {
+    if (_pending.isEmpty) return Future.value();
+    return (_flushed ??= Completer<void>()).future;
+  }
+
+  /// Hands the batch to the writer once its port arrived.
+  void _send() {
+    _sendScheduled = false;
+    var writer = _writer;
+    if (writer == null || _batch.isEmpty) return;
+    var batch = _batch;
+    _batch = [];
+    _batchBytes = 0;
+    writer.send(<Object>[
+      [for (var (write, _, _) in batch) write],
+      [for (var (_, key, _) in batch) key],
+      [for (var (_, _, bytes) in batch) bytes.length],
+      dartq_store_isolate.TransferableTypedData.fromList([
+        for (var (_, _, bytes) in batch) bytes,
+      ]),
+    ]);
+  }
+
+  void _reply(Object? message) {
+    if (message is dartq_store_isolate.SendPort) {
+      _writer = message;
+      _send();
+      return;
+    }
+    var [writes as List<Object?>, keys as List<Object?>] =
+        message as List<Object?>;
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i] as String;
+      if (_pending[key]?.$1 == writes[i]) _pending.remove(key);
+    }
+    if (_pending.isEmpty) {
+      _flushed?.complete();
+      _flushed = null;
+    }
+  }
+}
+
+bool _dartqShardable(String key) =>
+    key.length > 2 && !key.startsWith('.') && key[1] != '.';
+
+String _dartqStorePath(String store, String key) {
+  var separator = dartq_io.Platform.pathSeparator;
+  return '$store$separator${key.substring(0, 2)}$separator$key';
+}
+
+/// The writer isolate of a [_DartqFileStore]: each batch's entries
+/// written to temp files renamed into place, answered with the batch's
+/// write numbers and keys. `EvictingFileByteStore`'s eviction — the files
+/// least recently accessed deleted until the rest is under the cap,
+/// scanned after every eighth of the cap written — but no scan while the
+/// last one's size plus what was written since stays under the cap.
+void _dartqStoreWriter(List<Object> arguments) {
+  var replies = arguments[0] as dartq_store_isolate.SendPort;
+  var store = arguments[1] as String;
+  var cap = arguments[2] as int;
+  var validator = FileByteStoreValidator();
+  var separator = dartq_io.Platform.pathSeparator;
+  var temp = '-temp-${dartq_io.pid}-dartq';
+  var shards = <String>{};
+  var size = _dartqEvict(store, cap);
+  var sinceScan = 0;
+  var requests = dartq_store_isolate.RawReceivePort();
+  requests.handler = (Object? message) {
+    var [writes, keys as List<Object?>, lengths as List<Object?>, data] =
+        message as List<Object?>;
+    var bytes = (data as dartq_store_isolate.TransferableTypedData)
+        .materialize()
+        .asUint8List();
+    var at = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var key = keys[i] as String;
+      var length = lengths[i] as int;
+      var entry = dartq_store_typed.Uint8List.sublistView(
+        bytes,
+        at,
+        at + length,
+      );
+      at += length;
+      try {
+        var shard = '$store$separator${key.substring(0, 2)}';
+        if (shards.add(shard)) {
+          dartq_io.Directory(shard).createSync(recursive: true);
+        }
+        var file = dartq_io.File('$store$separator$key$temp')
+          ..writeAsBytesSync(validator.wrapData(entry));
+        file.renameSync('$shard$separator$key');
+        sinceScan += length + 4;
+      } on dartq_io.FileSystemException {
+        // Upstream's store ignores a failed write too: the entry is a miss.
+      }
+    }
+    replies.send([writes, keys]);
+    if (sinceScan > cap ~/ 8 && size + sinceScan > cap) {
+      size = _dartqEvict(store, cap);
+      sinceScan = 0;
+    }
+  };
+  replies.send(requests.sendPort);
+}
+
+/// Deletes the files under [store] least recently accessed first until
+/// the rest is under [cap]; returns the size left.
+int _dartqEvict(String store, int cap) {
+  List<dartq_io.FileSystemEntity> entries;
+  try {
+    entries = dartq_io.Directory(store).listSync(recursive: true);
+  } on dartq_io.FileSystemException {
+    return 0;
+  }
+  var files = <(dartq_io.File, dartq_io.FileStat)>[];
+  var size = 0;
+  for (var entry in entries) {
+    if (entry is! dartq_io.File) continue;
+    var stat = entry.statSync();
+    if (stat.type != dartq_io.FileSystemEntityType.file) continue;
+    files.add((entry, stat));
+    size += stat.size;
+  }
+  if (size < cap) return size;
+  files.sort((a, b) => a.$2.accessed.compareTo(b.$2.accessed));
+  for (var (file, stat) in files) {
+    if (size < cap) break;
+    try {
+      file.deleteSync();
+      size -= stat.size;
+    } on dartq_io.FileSystemException {
+      // Another process deleted it first.
+    }
+  }
+  return size;
+}
+"#;
+const PATCH_IMPORTS: &str = "import 'dart:io' as dartq_io;\nimport 'dart:isolate' as dartq_store_isolate;\nimport 'dart:typed_data' as dartq_store_typed;\nimport 'package:analyzer/src/dart/analysis/file_byte_store.dart';\n";
 /// The result cache's hooks in the byte-store-patched text: each anchor,
 /// the times it occurs, and its replacement. The rules run under the
 /// input recorder with their requirements recorded (the begin and end
