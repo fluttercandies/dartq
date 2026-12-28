@@ -1000,6 +1000,19 @@ fn an_edit_undone_moves_the_proof() {
 }
 
 #[test]
+fn the_base_of_a_file_root_outside_a_repository_is_its_folder() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let root = dir.path().canonicalize().expect("canonical");
+    std::fs::write(root.join("a.dart"), "").expect("write");
+    assert_eq!(super::base(&[root.join("a.dart")]), Some(root.clone()));
+    assert_eq!(super::base(std::slice::from_ref(&root)), Some(root.clone()));
+    std::fs::create_dir(root.join(".git")).expect("git");
+    std::fs::create_dir(root.join("lib")).expect("lib");
+    std::fs::write(root.join("lib/b.dart"), "").expect("write");
+    assert_eq!(super::base(&[root.join("lib/b.dart")]), Some(root));
+}
+
+#[test]
 fn the_base_is_respelled_only_where_a_path_starts() {
     let base = "/tmp/pb";
     let rebased = |text: &str| super::rebased(text, base);

@@ -75,14 +75,15 @@ history_wait_saved() {
 }
 
 # history_check ID DESCRIPTION — one daemon-less run over the tree as it
-# stands: restored from the history, the oracle's rows.
+# stands (over HISTORY_AIM, default `.`): restored from the history, the
+# oracle's rows.
 history_check() {
   local id="$1" what="$2"
   history_stop
   history_clear
-  run_dartq_in "r15-$id" "$HISTORY_PKG" analyze --format json . >/dev/null
+  run_dartq_in "r15-$id" "$HISTORY_PKG" analyze --format json "${HISTORY_AIM:-.}" >/dev/null
   local rc=$DQ_RC
-  ( cd "$HISTORY_PKG" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json . ) \
+  ( cd "$HISTORY_PKG" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json "${HISTORY_AIM:-.}" ) \
     >"$EVIDENCE/r15-$id-oracle.out" 2>/dev/null
   local oracle_rc=$?
   if history_has 'tree restored from its event history'; then
@@ -233,6 +234,18 @@ int app() => f0() + f1() + missing;
   history_check checkout-back "a checkout back over a rewrite of most files"
   git -C "$HISTORY_PKG" checkout -q rewrite
   history_check checkout "a checkout rewriting most files"
+
+  # A file aim outside any repository: the cache's base is the file's
+  # folder, so a row in the file itself is cached like any other.
+  HISTORY_PKG="$E2E_WORK/history/plain"
+  make_pkg "$HISTORY_PKG" plain 3.5
+  wf "$HISTORY_PKG/lib/a.dart" "void a() { int x = 1; }
+"
+  HISTORY_AIM=lib/a.dart
+  history_check plain-file "a file aim outside a repository"
+  history_check plain-file-again "a file aim outside a repository, again"
+  history_hit plain-file-again "a file aim outside a repository, again"
+  unset HISTORY_AIM
   history_stop
   for log in "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log; do
     echo "== $log"; cat "$log"; cat "$(dirname "$log")/spec.json"; echo

@@ -696,17 +696,22 @@ fn files(root: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
 }
 
 /// The repository root `roots` live in — the nearest ancestor of the
-/// first root holding `.git` — else the first root itself: the base the
-/// keys' paths are relative to.
+/// first root holding `.git` — else the first root's folder (the root
+/// itself, or a file root's parent): the base the keys' paths are
+/// relative to. A base is a folder: a file as the base would make every
+/// row in that file name the base itself, which no key can spell
+/// ([`unbase`]).
 pub(crate) fn base(roots: &[PathBuf]) -> Option<PathBuf> {
     let first = roots.first()?;
-    Some(
-        first
-            .ancestors()
-            .find(|dir| dir.join(".git").exists())
-            .unwrap_or(first)
-            .to_path_buf(),
-    )
+    let repository = first.ancestors().find(|dir| dir.join(".git").exists());
+    let folder = || {
+        if first.is_file() {
+            first.parent().unwrap_or(first)
+        } else {
+            first
+        }
+    };
+    Some(repository.unwrap_or_else(folder).to_path_buf())
 }
 
 /// The env switch of the cache.
