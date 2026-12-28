@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-28
+
+### Fixed
+
+- `dartq analyze <folder>` over a dot-named folder, or a folder below
+  one, inside a package a pooled resident daemon already serves (for
+  example `dartq analyze .hidden` after `dartq analyze .`) printed no
+  diagnostics and exited 0: the pooled server over the package, whose
+  walk skips dot-named folders, answered for it. `dart analyze .hidden`
+  analyzes the folder it is named; such a target now runs its own
+  analyzer, as one an exclude glob of the package matches does.
+- `dartq ide enable` no longer ends with `next: nothing` when it left an
+  IDE alone (a `dart.analyzerPath` of the user's own, a missing Dart
+  extension): the skipped line above it says what to do.
+
+### Changed
+
+- A daemon-less `dartq analyze <folder>` over a folder never asked
+  before no longer loads the whole tree for a library-cache lookup that
+  cannot hit. Single-root targets share one pack of the library cache,
+  so the missing-pack shortcut never applied to them; a tree with no
+  facts table now takes the same shortcut, and the daemon loads the tree
+  beside the analysis. On a 23k-library workspace the first run over a
+  feature package's `lib` takes 9.2 s (was 10.1–13.2 s; `dart analyze`
+  8.2 s).
+
+### Documentation
+
+- The README describes the analyze face the CLI ships: the `lon`,
+  `json` and `text` formats (no `machine` or `human`), no
+  `-v`/`--verbosity` on `analyze`, `check` and `compatibility` as hidden
+  spellings, and the SDK discovery chain.
+
 ## [0.1.40] - 2026-12-27
 
 ### Fixed
