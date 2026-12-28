@@ -504,6 +504,12 @@ impl Table {
         table
     }
 
+    /// Whether the cache at `root` holds a table of the tree at `base`:
+    /// whether any load of that tree saved one.
+    pub(crate) fn exists(root: &Path, base: &Path) -> bool {
+        Self::path(root, base).is_file()
+    }
+
     /// Persists the table when a load changed it.
     pub(crate) fn save(&mut self, root: &Path, base: &Path) {
         self.save_under(root, base, &table_header());

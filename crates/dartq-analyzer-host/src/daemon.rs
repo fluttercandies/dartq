@@ -3663,17 +3663,27 @@ impl Probe<'_> {
                 crate::libcache::workspace::shape(&base, self.roots, self.spec.packages.as_deref());
             (base, shape)
         });
-        // Without a pack of the shape the load is filed under, the lookup
-        // misses whatever the load finds: the load is the capture alone,
-        // which a client does not keep and a daemon's cold arm takes
-        // beside the analysis — off the answer's path.
-        if filed
-            .as_ref()
-            .is_some_and(|(_, shape)| !crate::libcache::Pack::exists(&root, shape))
+        // Without a pack of the shape the load is filed under, or without
+        // a facts table of its base — which every load that keyed an entry
+        // there saved — the lookup misses whatever the load finds: the
+        // load is the capture alone, which a client does not keep and a
+        // daemon's cold arm takes beside the analysis — off the answer's
+        // path. Single-root shapes share one pack, so a base never asked
+        // before is known by its table.
+        let unfiled = filed.as_ref().and_then(|(base, shape)| {
+            if !crate::libcache::Pack::exists(&root, shape) {
+                Some("no pack")
+            } else if !crate::libcache::workspace::Table::exists(&root, base) {
+                Some("no facts of the tree")
+            } else {
+                None
+            }
+        });
+        if let Some(why) = unfiled
             && (!self.capture || probed.tree.mark.is_some())
         {
             self.event(&format!(
-                "dartq analyze: library cache miss (no pack; walk {} ms, load {})",
+                "dartq analyze: library cache miss ({why}; walk {} ms, load {})",
                 walked.as_millis(),
                 if self.capture {
                     "beside the analysis"

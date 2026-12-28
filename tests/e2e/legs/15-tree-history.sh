@@ -171,6 +171,20 @@ int app() => f0() + f1() + missing;
   history_check same "an unchanged tree"
   history_hit same "an unchanged tree"
 
+  # A pack of the shape, but no facts table of the tree (as for a
+  # folder never asked before beside others filed under the same
+  # single-root shape): no entry can be keyed there, so the client skips
+  # the load and the daemon takes it beside the analysis.
+  rm -f "$XDG_CACHE_HOME"/dartq/analyzer/libraries/facts/*
+  history_check nofacts "a tree with no facts table"
+  if history_has 'no facts of the tree; walk [0-9]* ms, load skipped' \
+    && history_has 'no facts of the tree; walk [0-9]* ms, load beside the analysis'; then
+    ok "a tree with no facts table: the client skips the load"
+  else
+    bad "a tree with no facts table: the client skips the load" \
+      "$(history_events | grep 'library cache' | head -3)"
+  fi
+
   wf "$HISTORY_PKG/lib/src/f1.dart" "int f1() => 10;
 "
   history_check edit "an edit"
