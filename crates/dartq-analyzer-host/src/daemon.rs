@@ -578,10 +578,11 @@ struct Host {
     /// the served render's entries are written under, once a second
     /// load proves the tree held still through the analysis.
     library_capture: Option<crate::libcache::workspace::Workspace>,
-    /// That capture's load while the server analyzes, when the probe's
-    /// lookup could not hit ([`Probed::deferred`]); the facts table
-    /// travels with it.
+    /// That capture's load, when the probe's lookup could not hit
+    /// ([`Probed::deferred`]); the facts table travels with it.
     library_loading: Option<std::thread::JoinHandle<Captured>>,
+    /// Holds that load until the reply is out: dropped, it starts.
+    capture_gate: Option<std::sync::mpsc::Sender<()>>,
     /// That load's persist, beside the asks that follow its reply
     /// ([`Host::persist_cold_beside`]); the facts table and the tree's
     /// next mark come back with it.
@@ -760,6 +761,7 @@ impl Host {
             libraries: crate::libcache::enabled(&spec.roots),
             library_capture: None,
             library_loading: None,
+            capture_gate: None,
             cold_persisting: None,
             facts: None,
             tree: None,
@@ -1552,12 +1554,19 @@ impl Host {
         if probed.deferred {
             let (spec, snapshot) = (self.spec.clone(), probed.tree.snapshot.clone());
             let mut facts = self.facts.take();
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            self.capture_gate = Some(release);
             self.library_loading = std::thread::Builder::new()
                 .name("dartq-analyzer-cold-capture".into())
                 .spawn(move || {
+                    // Once the reply is out ([`Host::persist_cold_beside`]
+                    // drops the gate's sender): the load reads and parses
+                    // every library of the tree, and beside the analysis
+                    // it slowed the server — a folder's first ask spent
+                    // 8.8 s in the server where it spends 6.3 s alone.
+                    let _ = gate.recv();
                     // A pool of its own, half the cores: the daemon's
-                    // walks and stats keep the global pool, and the
-                    // analysis keeps cores to run on.
+                    // walks and stats keep the global pool.
                     let mut load = || load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
                     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
                     let loaded = match rayon::ThreadPoolBuilder::new()
@@ -1644,7 +1653,7 @@ impl Host {
         }
     }
 
-    /// Hands the cold arm's capture, still loading beside the analysis
+    /// Hands the cold arm's capture, loading past the reply
     /// ([`Probed::deferred`]), to a thread that waits for the load and
     /// writes its entries, so the asks after the reply never queue behind
     /// either. The server's error map is taken now — the settled render's
@@ -1655,6 +1664,7 @@ impl Host {
         let Some(loading) = self.library_loading.take() else {
             return;
         };
+        self.capture_gate = None;
         self.persist_due = false;
         let roots = self.roots();
         // A pool that joined or evicted roots since the capture serves
@@ -3510,7 +3520,7 @@ pub(crate) struct Probed {
     /// under.
     pub(crate) library_capture: Option<crate::libcache::workspace::Workspace>,
     /// Whether the lookup could not hit (no pack of the served shape) and
-    /// the capture is left to load beside the analysis: the restored tree
+    /// the capture is left to load past the reply: the restored tree
     /// carries an event-history mark, so the persist's proof that the
     /// tree held still covers the load wherever it falls after the mark.
     pub(crate) deferred: bool,
@@ -3671,8 +3681,8 @@ impl Probe<'_> {
         // a facts table or memo of its base — one of which every load
         // that keyed an entry there saved — the lookup misses whatever
         // the load finds: the load is the capture alone, which a client
-        // does not keep and a daemon's cold arm takes beside the
-        // analysis — off the answer's path. Single-root shapes share one
+        // does not keep and a daemon's cold arm takes past the reply —
+        // off the answer's path. Single-root shapes share one
         // pack, so a base never asked before is known by its facts.
         let unfiled = filed.as_ref().and_then(|(base, shape)| {
             if !crate::libcache::Pack::exists(&root, shape) {
@@ -3690,7 +3700,7 @@ impl Probe<'_> {
                 "dartq analyze: library cache miss ({why}; walk {} ms, load {})",
                 walked.as_millis(),
                 if self.capture {
-                    "beside the analysis"
+                    "past the reply"
                 } else {
                     "skipped"
                 }
