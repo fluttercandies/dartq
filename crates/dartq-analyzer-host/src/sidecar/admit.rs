@@ -1109,6 +1109,44 @@ pub(crate) struct Nested {
     pub contexts: Vec<PathBuf>,
 }
 
+/// Whether the context root holding the options file `context` holds
+/// more than `cap` Dart files: the files the main server's plugin isolate
+/// collects when it runs the plugins itself, read as a superset (dot-named
+/// folders skipped, as the analyzer skips them; exclude globs not read).
+/// Stops counting past `cap`; an unreadable folder counts nothing.
+pub(crate) fn context_exceeds(context: &Path, cap: usize) -> bool {
+    let Some(root) = context.parent() else {
+        return false;
+    };
+    let mut dirs = vec![root.to_path_buf()];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            if kind.is_dir() {
+                if !name.to_string_lossy().starts_with('.') {
+                    dirs.push(entry.path());
+                }
+            } else if Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "dart")
+            {
+                files += 1;
+                if files > cap {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// [`Nested`] under `roots`, through the directories the analyzer's walk
 /// enters (dot-prefixed names skipped, but a folder's `.dart_tool`
 /// looked into for its package config) and symlinked directories
@@ -1663,6 +1701,24 @@ fn contexts_of(paths: &[PathBuf]) -> Option<Vec<Context>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The context count reads the Dart files below the options file's
+    /// folder, dot-named folders skipped, and stops past the cap.
+    #[test]
+    fn a_context_counts_its_dart_files_below_the_options_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for file in ["lib/a.dart", "lib/src/b.dart", "test/c.dart", "lib/d.txt"] {
+            std::fs::create_dir_all(root.join(file).parent().expect("parent")).expect("mkdir");
+            std::fs::write(root.join(file), "").expect("write");
+        }
+        std::fs::create_dir_all(root.join(".dart_tool")).expect("mkdir");
+        std::fs::write(root.join(".dart_tool/e.dart"), "").expect("write");
+        let options = root.join("analysis_options.yaml");
+        assert!(!context_exceeds(&options, 3), "three Dart files");
+        assert!(context_exceeds(&options, 2));
+        assert!(!context_exceeds(&root.join("lib/analysis_options.yaml"), 2));
+    }
 
     fn utf16_lines(text: &str) -> Vec<usize> {
         text.split('\n')

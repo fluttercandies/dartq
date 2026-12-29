@@ -66,6 +66,13 @@ pub const ENV: &str = "DARTQ_PLUGIN_SIDECAR";
 /// How long a transient fault (a timeout, a crash, a build still
 /// running) keeps its key on the main server's plugins.
 pub(crate) const RETRY_AFTER: Duration = Duration::from_mins(10);
+/// The most Dart files a context may hold for a start that finds its
+/// host unbuilt to run the plugins in the main server rather than wait for
+/// the build. The plugin isolate collects the whole context root, with no
+/// byte store, while the build takes 12–15 s: a 47-file context's first
+/// ask took 4.5 s that way against 17.0 s waiting, a 26,200-file
+/// context's 33.2 s against 28.3 s.
+const PLUGIN_RUN_FILES: usize = 2_000;
 /// What a job's backstop adds to the host's own request bounds: the
 /// spawn, the stdio hand-offs.
 const SLACK: Duration = Duration::from_secs(5);
@@ -598,11 +605,11 @@ impl Sidecar {
     /// Decides the mode of a main-server start over `roots` and sets the
     /// host going in the background: a live host of the same key absorbs
     /// `diff` (moves as watch events, edits as overlays), a built one
-    /// starts fresh, and one not built yet builds and starts beside a
-    /// main server that runs the plugins meanwhile ([`Pending`]) — the
-    /// first start that finds it up takes it over with every change
-    /// handed over since. Returns the overlay the main server starts
-    /// under; `None` runs the plugins in the main server.
+    /// starts fresh, and one not built yet over a small context builds
+    /// and starts beside a main server that runs the plugins meanwhile
+    /// ([`Pending`]) — the first start that finds it up takes it over
+    /// with every change handed over since. Returns the overlay the main
+    /// server starts under; `None` runs the plugins in the main server.
     pub(crate) fn begin(&mut self, roots: &[PathBuf], sdk: &Sdk, diff: &Diff) -> Option<Overlay> {
         // A job no settle took (its server's start failed) is superseded.
         self.abandon();
@@ -665,11 +672,14 @@ impl Sidecar {
                 }
             }
         }
-        // A host not built yet is no start's to wait for: this start's
-        // server runs the plugins itself, as `dart analyze` does, while
-        // the host builds and analyzes beside it. A first build took 17 s
-        // past a 4 s analysis.
-        if self.live.is_none() && !build::ready(&self.hosts, &key) {
+        // A host not built yet is no start's to wait for where the main
+        // server's own plugin run is short ([`PLUGIN_RUN_FILES`]): this
+        // start's server runs the plugins itself, as `dart analyze` does,
+        // while the host builds and analyzes beside it.
+        if self.live.is_none()
+            && !build::ready(&self.hosts, &key)
+            && !admit::context_exceeds(&plan.context, PLUGIN_RUN_FILES)
+        {
             self.stop();
             self.pending = Some(Pending {
                 job: self.fresh(&plan, &key, sdk, included.clone()),
@@ -1564,6 +1574,27 @@ mod tests {
             sidecar.decide(&roots, &sdk, None),
             Decision::Main(reason) if reason.contains("host faulted earlier")
         ));
+    }
+
+    /// Over a context past [`PLUGIN_RUN_FILES`] Dart files the main
+    /// server's own plugin run would outlast the build: the start waits
+    /// for the host under the overlay.
+    #[test]
+    fn a_large_context_waits_for_its_unbuilt_host() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        for index in 0..=PLUGIN_RUN_FILES {
+            std::fs::write(root.join(format!("ws/lib/f{index}.dart")), "").expect("write");
+        }
+        let roots = [root.join("ws")];
+        let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
+        assert!(
+            sidecar
+                .begin(&roots, &sdk(&root, "3.12.2"), &Diff::default())
+                .is_some()
+        );
+        assert!(sidecar.pending.is_none() && sidecar.serving());
+        assert!(sidecar.job.as_ref().is_some_and(|job| job.fresh));
+        sidecar.stop();
     }
 
     /// Stopping calls a build-and-start off without waiting; the daemon's
