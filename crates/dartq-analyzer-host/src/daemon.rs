@@ -3965,6 +3965,9 @@ pub(crate) fn answer_cold(
         root: spec.sdk_root.clone(),
         version: parsed,
     };
+    if !(records && any_record(&spec.cache_dir())) && !(libraries && filed(spec)) {
+        return None;
+    }
     let (tree, pinned, walked) = restore(spec, &spec.roots, libraries);
     // The archive is written while the mode is decided.
     let mode = std::thread::scope(|scope| {
@@ -4019,6 +4022,30 @@ pub(crate) fn answer_cold(
         kept.save(&crate::libcache::root(), base);
     }
     probed.wire
+}
+
+/// Whether the cache at `cache` holds any answered-turn record. With none,
+/// and no pack the library cache files a load under ([`filed`]), no cold
+/// probe can answer, and the client leaves the walk to the daemon: the
+/// archive it would write saves the daemon about what its own walk costs.
+fn any_record(cache: &Path) -> bool {
+    std::fs::read_dir(cache.join(RECORDS_DIR)).is_ok_and(|mut entries| {
+        entries.any(|entry| {
+            entry.is_ok_and(|entry| entry.file_name().to_string_lossy().ends_with(RECORD_SUFFIX))
+        })
+    })
+}
+
+/// Whether a load of `spec`'s roots is filed where a lookup may hit: a
+/// pack of its shape, beside the facts of its base
+/// ([`Probe::library_probe`] misses without either).
+fn filed(spec: &Spec) -> bool {
+    let root = crate::libcache::root();
+    crate::libcache::base(&spec.roots).is_some_and(|base| {
+        let shape = crate::libcache::workspace::shape(&base, &spec.roots, spec.packages.as_deref());
+        crate::libcache::Pack::exists(&root, &shape)
+            && crate::libcache::workspace::Kept::exists(&root, &base, &shape)
+    })
 }
 
 /// Loads the tree `snapshot` holds under `spec`'s legs, through the facts
@@ -6426,6 +6453,38 @@ mod tests {
         host.save_tree();
         assert!(own.exists(), "a tree of the served roots is saved");
         let _ = std::fs::remove_file(own);
+    }
+
+    /// With no answered-turn record under the spec's cache and no pack to
+    /// look a load up in, no cold probe can answer: the client walks and
+    /// archives nothing, leaving the walk to the daemon. Any record there
+    /// sends it through the probe again.
+    #[test]
+    fn a_cold_probe_with_nothing_to_answer_from_walks_nothing() {
+        let dir = tempfile::tempdir().expect("workspace");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        let (root, sdk) = (base.join("w"), base.join("sdk"));
+        std::fs::create_dir_all(root.join("lib")).expect("lib");
+        std::fs::write(root.join("lib/a.dart"), "int a = 0;\n").expect("write");
+        std::fs::create_dir_all(&sdk).expect("sdk");
+        std::fs::write(sdk.join("version"), "3.13.7\n").expect("version");
+        let spec = Spec {
+            sdk_root: sdk,
+            ..record_spec("3.13.7", &[root.to_str().expect("utf-8")], None)
+        };
+        let renderer: FaceRenderer = |_, _| unreachable!("nothing renders");
+        let archive = crate::archive::path(&spec.roots, None);
+
+        assert!(answer_cold(&spec, &[], None, renderer).is_none());
+        assert!(!archive.exists(), "nothing walked, nothing archived");
+
+        let records = spec.cache_dir().join(RECORDS_DIR);
+        std::fs::create_dir_all(&records).expect("records");
+        std::fs::write(records.join(format!("other{RECORD_SUFFIX}")), b"").expect("record");
+        assert!(answer_cold(&spec, &[], None, renderer).is_none(), "a miss");
+        assert!(archive.exists(), "the probe walked and archived the tree");
+        let _ = std::fs::remove_file(archive);
+        let _ = std::fs::remove_dir_all(spec.cache_dir());
     }
 
     /// A one-library tree, its loaded workspace, and a store holding its

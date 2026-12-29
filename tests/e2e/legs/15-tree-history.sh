@@ -159,9 +159,10 @@ int app() => f0() + f1() + missing;
   run_dartq_in r15-seed "$HISTORY_PKG" analyze --format json . >/dev/null
   history_wait_saved 0 || bad "the first run's entries are saved" \
     "$(history_events | grep -E 'library cache|gate' | tail -2)"
-  # No pack to look up: the client skips the load, and the daemon takes
-  # its capture past the analysis — the entries above came from it.
-  if history_has 'no pack; walk [0-9]* ms, load skipped' \
+  # No pack to look up and no record: the client leaves the walk to the
+  # daemon, which takes its capture past the analysis — the entries above
+  # came from it.
+  if ! history_has 'load skipped' \
     && history_has 'no pack; walk [0-9]* ms, load past the analysis'; then
     ok "the first run's capture loads past the analysis"
   else
@@ -174,11 +175,11 @@ int app() => f0() + f1() + missing;
 
   # A pack of the shape, but no facts table of the tree (as for a
   # folder never asked before beside others filed under the same
-  # single-root shape): no entry can be keyed there, so the client skips
-  # the load and the daemon takes it past the analysis.
+  # single-root shape): no entry can be keyed there, so the client leaves
+  # the walk to the daemon, which takes the load past the analysis.
   rm -f "$XDG_CACHE_HOME"/dartq/analyzer/libraries/facts/*
   history_check nofacts "a tree with no facts table"
-  if history_has 'no facts of the tree; walk [0-9]* ms, load skipped' \
+  if ! history_has 'load skipped' \
     && history_has 'no facts of the tree; walk [0-9]* ms, load past the analysis'; then
     ok "a tree with no facts table: the client skips the load"
   else
