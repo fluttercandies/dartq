@@ -304,6 +304,23 @@ for i in range(count):
 PYEOF
 }
 
+# await_host_build ERR — when the run whose stderr ERR holds found its
+# plugin host unbuilt ("the plugin host <key> is building"; its server ran
+# the plugins), waits for the build its daemon starts once idle to land
+# or fail; 1 when the run named no build. Callers stop the daemons after it, so
+# the next run starts on the host.
+await_host_build() {
+  local key
+  key="$(sed -n 's/.*the plugin host \([0-9a-f]*\) is building.*/\1/p' "$1" | head -1)"
+  [ -n "$key" ] || return 1
+  for _ in $(seq 1200); do
+    ls "$XDG_CACHE_HOME"/dartq/plugin-host/"$key"*-*/bin/host.aot >/dev/null 2>&1 && return 0
+    ls "$XDG_CACHE_HOME"/dartq/plugin-host/"$key"*.failed >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 0
+}
+
 # ----------------------------------------------------------------------
 # Session helpers
 # ----------------------------------------------------------------------

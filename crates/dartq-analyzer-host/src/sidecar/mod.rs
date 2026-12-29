@@ -343,6 +343,10 @@ pub(crate) struct Sidecar {
     /// The result cache's `(served, analyzed)` libraries of the last
     /// settle, when it served or analyzed any.
     results: Option<(u64, u64)>,
+    /// The host a start found unbuilt, built at the daemon's next idle
+    /// moment ([`Sidecar::idle`]).
+    unbuilt: Option<(Plan, String, Sdk)>,
+    building: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sidecar {
@@ -363,6 +367,38 @@ impl Sidecar {
             broken: None,
             status: None,
             results: None,
+            unbuilt: None,
+            building: None,
+        }
+    }
+
+    /// Builds the host a start found unbuilt ([`Sidecar::begin`]) on a
+    /// thread of its own, one build at a time: called while the daemon is
+    /// idle, so a build never shares the machine with an ask's analysis.
+    /// A later start finds the artifact landed.
+    pub(crate) fn idle(&mut self) {
+        if self
+            .building
+            .as_ref()
+            .is_some_and(|build| !build.is_finished())
+        {
+            return;
+        }
+        let Some((plan, key, sdk)) = self.unbuilt.take() else {
+            return;
+        };
+        let hosts = self.hosts.clone();
+        self.building = Some(std::thread::spawn(move || {
+            let _ = build::ensure(&hosts, &plan, &sdk, &key);
+        }));
+    }
+
+    /// Waits out the build [`Sidecar::idle`] started, so a daemon that
+    /// exits leaves no build step running unowned: the artifact lands, or
+    /// its failure is recorded, before the process goes.
+    pub(crate) fn join_build(&mut self) {
+        if let Some(build) = self.building.take() {
+            let _ = build.join();
         }
     }
 
@@ -494,9 +530,10 @@ impl Sidecar {
 
     /// Decides the mode of a main-server start over `roots` and sets the
     /// host going in the background: a live host of the same key absorbs
-    /// `diff` (moves as watch events, edits as overlays), anything else
-    /// builds and starts one. Returns the overlay the main server starts
-    /// under; `None` runs the plugins in the main server.
+    /// `diff` (moves as watch events, edits as overlays), a built one
+    /// starts fresh, and one not built yet is left to [`Sidecar::idle`].
+    /// Returns the overlay the main server starts under; `None` runs the
+    /// plugins in the main server.
     pub(crate) fn begin(&mut self, roots: &[PathBuf], sdk: &Sdk, diff: &Diff) -> Option<Overlay> {
         // A job no settle took (its server's start failed) is superseded.
         self.abandon();
@@ -515,6 +552,16 @@ impl Sidecar {
             }
             Decision::Host { plan, key, inputs } => (plan, key, inputs),
         };
+        // A host not built yet is no start's to wait for: this start's
+        // server runs the plugins itself, as `dart analyze` does, and the
+        // build runs once the daemon is idle. A first build took 17 s
+        // past a 5 s analysis.
+        if !build::ready(&self.hosts, &key) {
+            self.stop();
+            self.status = Some(format!("off (the plugin host {} is building)", &key[..8]));
+            self.unbuilt = Some((plan, key, sdk.clone()));
+            return None;
+        }
         let included = crate::server::analysis_included(roots);
         // A host whose plugin inputs moved may hold their old content in
         // its statics: it dies at once rather than store what it ran.
@@ -1304,6 +1351,43 @@ mod tests {
         );
         assert!(sidecar.served_tag().is_some(), "no host serves");
         assert!(sidecar.replayable());
+    }
+
+    /// A start that finds its host unbuilt runs the plugins in the main
+    /// server — no overlay, no job — and leaves the build to the daemon's
+    /// idle moment: one build thread, which the daemon's exit joins. A
+    /// transient failure records nothing, so the next start tries again.
+    #[test]
+    fn an_unbuilt_host_builds_while_the_daemon_is_idle() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        assert!(sidecar.job.is_none() && !sidecar.serving());
+        let key = sidecar
+            .unbuilt
+            .as_ref()
+            .expect("left to the idle moment")
+            .1
+            .clone();
+        assert_eq!(
+            sidecar.status().as_deref(),
+            Some(format!("off (the plugin host {} is building)", &key[..8]).as_str())
+        );
+
+        sidecar.idle();
+        assert!(sidecar.unbuilt.is_none() && sidecar.building.is_some());
+        sidecar.join_build();
+        assert!(sidecar.building.is_none());
+        // This SDK has no `dart`: the build failed transiently.
+        assert!(!build::ready(&hosts, &key) && build::failed(&hosts, &key).is_none());
+        sidecar.idle();
+        assert!(sidecar.building.is_none(), "nothing left to build");
+
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        assert!(sidecar.unbuilt.is_some(), "the next start tries again");
     }
 
     /// #6: an edit while serving with no host to take it is never

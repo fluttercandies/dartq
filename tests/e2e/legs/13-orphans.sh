@@ -234,7 +234,7 @@ environment:
 environment:
   sdk: ^3.12.0
 dependencies:
-  analysis_server_plugin: ^0.3.14
+  analysis_server_plugin: 0.3.14
 '
         wf "$ws/tools/probe/lib/main.dart" "import 'package:analysis_server_plugin/plugin.dart';
 import 'package:analysis_server_plugin/registry.dart';
@@ -256,6 +256,14 @@ class _Probe extends Plugin {
         else
           # Calm injected memory: the resident must outlive the run for
           # the kill to find it, whatever pressure the host reads.
+          # The first run builds the host once its daemon is idle; the
+          # run under test starts on it.
+          ( cd "$ws" && DARTQ_DART="$dart" "$DARTQ" analyze --stats . ) \
+            >"$EVIDENCE/orphans-build.out" 2>"$EVIDENCE/orphans-build.err"
+          if await_host_build "$EVIDENCE/orphans-build.err"; then
+            pkill -f "resident-serve $XDG_CACHE_HOME" 2>/dev/null
+            while pgrep -f "resident-serve $XDG_CACHE_HOME" >/dev/null; do sleep 0.1; done
+          fi
           ( cd "$ws" && DARTQ_DART="$dart" DARTQ_MEMORY_PRESSURE=normal DARTQ_MEMORY_AVAILABLE_BYTES=$((64 << 30)) \
               "$DARTQ" analyze --stats . ) >"$EVIDENCE/orphans-analyze.out" 2>"$EVIDENCE/orphans-analyze.err"
           assert_contains "$(err_of orphans-analyze)" "plugin sidecar on" "the run hosts its plugin"

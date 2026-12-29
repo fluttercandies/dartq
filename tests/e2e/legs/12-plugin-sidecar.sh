@@ -353,6 +353,12 @@ var plain = 2;
     ( cd "$ws" && "$@" "$DARTQ" analyze --stats --format json . ) >"$EVIDENCE/$id.out" 2>"$EVIDENCE/$id.err"
   }
 
+  # A first run builds the host once its daemon is idle (its own server
+  # runs the plugins meanwhile); the cold run below starts on it.
+  dq sc-build "${env_dart[@]}"
+  if await_host_build "$EVIDENCE/sc-build.err"; then
+    sidecar_stop_daemons
+  fi
   oracle sc-oracle-cold
   dq sc-cold "${env_dart[@]}"
   assert_contains "$(err_of sc-cold)" "plugin sidecar on" "--stats names the sidecar"
@@ -546,6 +552,10 @@ var foo3 = 3;
   # result cache, and still answers the oracle's set.
   printf '// DateTime.now() would make the rules time-dependent.\n' >>"$ws/tools/probe_lints/lib/main.dart"
   sidecar_stop_daemons
+  dq sc-clock-build "${env_dart[@]}"
+  if await_host_build "$EVIDENCE/sc-clock-build.err"; then
+    sidecar_stop_daemons
+  fi
   oracle sc-oracle-clock
   dq sc-clock "${env_dart[@]}"
   sidecar_same sc-oracle-clock sc-clock "a plugin reading the clock: the same set"
@@ -657,6 +667,10 @@ analyzer:
       ( cd "$members" && "${env_dart[@]}" "$DARTQ" analyze --stats --scope workspace --format json . ) \
         >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"
     }
+    dq_members sc-members-build
+    if await_host_build "$EVIDENCE/sc-members-build.err"; then
+      sidecar_stop_daemons
+    fi
     oracle_members sc-oracle-members
     dq_members sc-members
     assert_contains "$(err_of sc-members)" "plugin sidecar on" "a member inheriting the root's plugins keeps the sidecar"
@@ -722,6 +736,8 @@ var fooAgain = 4;
 '
   oracle sc-oracle-broken
   dq sc-broken "${env_dart[@]}"
+  # The build runs once the daemon is idle; its failure is recorded then.
+  await_host_build "$EVIDENCE/sc-broken.err" || true
   if ls "$XDG_CACHE_HOME"/dartq/plugin-host/*.failed >/dev/null 2>&1; then
     ok "the failed build is recorded"
   else

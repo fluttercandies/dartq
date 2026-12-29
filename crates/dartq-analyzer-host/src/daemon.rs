@@ -412,6 +412,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 // ask's path.
                 host.join_cold(false);
                 host.disk.idle();
+                host.sidecar.idle();
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
@@ -438,6 +439,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         if Inode::of(&files.socket) != Some(socket) {
             host.stop(Stop::Successor);
             host.stop_standby("successor");
+            host.sidecar.join_build();
             crate::sidecar::host::join_retired();
             return 0;
         }
@@ -474,6 +476,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     host.retire();
     host.stop(Stop::IdleEvict);
     host.stop_standby("warm-evict");
+    host.sidecar.join_build();
     // A plugin host stopped this life lands its pending result entries
     // before the daemon goes (the guard would take it down with it).
     crate::sidecar::host::join_retired();
@@ -483,6 +486,19 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
 extern "C" fn kill_group(_: libc::c_int) {
     // SAFETY: kill(2) is async-signal-safe; pid 0 is this process group.
     unsafe { libc::kill(0, libc::SIGKILL) };
+}
+
+/// What lies below `roots` per a restored tree taken over them
+/// ([`crate::sidecar::admit::nested_in`]); `None` for a tree of other
+/// roots, or one that does not cover them.
+fn restored_nested(
+    tree: &crate::archive::Restored,
+    roots: &[PathBuf],
+) -> Option<crate::sidecar::admit::Nested> {
+    if tree.plan.roots() != roots {
+        return None;
+    }
+    crate::sidecar::admit::nested_in(&tree.snapshot, roots, &tree.plan.links)
 }
 
 struct Host {
@@ -1172,16 +1188,8 @@ impl Host {
             .as_ref()
             .is_some_and(|(at, told, _)| at == roots && (*told || !primed));
         if !kept {
-            let nested = primed
-                .then(|| {
-                    admit::nested_in(
-                        self.freshness.snapshot(),
-                        roots,
-                        &self.freshness.plan().links,
-                    )
-                })
-                .flatten();
-            let told = nested.is_some();
+            let nested = self.nested(roots);
+            let told = primed && nested.is_some();
             let nested = nested.unwrap_or_else(|| admit::nested_options(roots));
             self.plugins = Some((roots.to_vec(), told, admit::plugins(roots, &nested)));
         }
@@ -1192,6 +1200,38 @@ impl Host {
         self.files.event(&line);
         note(client, line);
         true
+    }
+
+    /// What lies below `roots` per the tree this daemon holds — the
+    /// freshness baseline once primed, else the tree the cold probe
+    /// restored, a full take's snapshot — when it covers them
+    /// ([`crate::sidecar::admit::nested_in`]); `None` where only a walk
+    /// tells. A cold start's walk of a 1,800-file folder took 70–100 ms
+    /// ahead of the server. The restored tree is the disk as the cold
+    /// probe found it; until the baseline installs (the next ask's check)
+    /// it decides only what the server started over it decided, and a
+    /// pool that moved its roots since walks.
+    fn nested(&self, roots: &[PathBuf]) -> Option<crate::sidecar::admit::Nested> {
+        if self.freshness.primed() {
+            return crate::sidecar::admit::nested_in(
+                self.freshness.snapshot(),
+                roots,
+                &self.freshness.plan().links,
+            );
+        }
+        restored_nested(self.tree.as_ref()?, roots)
+    }
+
+    /// The cache tag of the rows the current server serves
+    /// ([`crate::sidecar::Sidecar::served_tag`]); `None` when no entry or
+    /// record may hold them: the sidecar's host does not pin them, or the
+    /// server runs the plugins itself (what they read is no file any stamp
+    /// pins) — a start that found its plugin host unbuilt.
+    fn served_mode(&self) -> Option<Vec<u8>> {
+        if self.server.as_ref().is_some_and(Server::runs_plugins) {
+            return None;
+        }
+        self.sidecar.served_tag()
     }
 
     /// [`crate::sidecar::admit::same_plugins`] of an ask's roots and the
@@ -1707,7 +1747,7 @@ impl Host {
             .as_ref()
             .and_then(|tree| Some((tree.mark.clone()?, tree.plan.clone(), tree.snapshot.clone())));
         let rows = self.server.as_ref().map(crate::server::Server::error_files);
-        let mode = self.sidecar.served_tag();
+        let mode = self.served_mode();
         let (spec, files) = (self.spec.clone(), self.files.clone());
         let spawned = std::thread::Builder::new()
             .name("dartq-analyzer-cold-persist".into())
@@ -1858,7 +1898,7 @@ impl Host {
             return;
         }
         // A host whose rows its tag does not pin: no entry to write.
-        let Some(mode) = self.sidecar.served_tag() else {
+        let Some(mode) = self.served_mode() else {
             return;
         };
         let snapshot = self.freshness.snapshot().clone();
@@ -1920,7 +1960,7 @@ impl Host {
         let Ok(client) = client.try_clone() else {
             return;
         };
-        let Some(mode) = self.sidecar.served_tag() else {
+        let Some(mode) = self.served_mode() else {
             return;
         };
         let (aims, face) = ask;
@@ -2070,7 +2110,7 @@ impl Host {
                 );
             }
             Some((digest, _, Ok(captured))) => {
-                let Some(mode) = self.sidecar.served_tag() else {
+                let Some(mode) = self.served_mode() else {
                     self.files.event(UNPINNED);
                     return;
                 };
@@ -2143,7 +2183,7 @@ impl Host {
         workspace: &crate::libcache::workspace::Workspace,
         files: Vec<crate::server::CachedFile>,
     ) -> bool {
-        let Some(mode) = self.sidecar.served_tag() else {
+        let Some(mode) = self.served_mode() else {
             self.files.event(UNPINNED);
             return false;
         };
@@ -2276,7 +2316,7 @@ impl Host {
         let Some(stamps) = self.record_capture.take() else {
             return;
         };
-        let Some(mode) = self.sidecar.served_tag() else {
+        let Some(mode) = self.served_mode() else {
             return;
         };
         let key = record_key(&self.spec, &self.roots(), aims, face, &mode);
@@ -2325,7 +2365,7 @@ impl Host {
         // Taken before the server reads anything, so an edit racing this
         // ask moves the next one's digest.
         let plugin_tree = (self.server.as_ref().is_none_or(Server::runs_plugins)
-            && !crate::sidecar::admit::plugin_free(&roots))
+            && !crate::sidecar::admit::plugin_free_with(&roots, self.nested(&roots)))
         .then(|| crate::snapshot::tree_digest(&roots));
         // The cold arm: with no live server and no baseline installed
         // yet, no answer observes the check's diff — any diff starts a
@@ -2715,7 +2755,8 @@ impl Host {
         // A server that runs analyzer plugins itself is never protected
         // (see `crate::server`): only the sidecar's overlay, or no
         // plugins anywhere, keeps them out of it.
-        let protect = overlay.is_some() || crate::sidecar::admit::plugin_free(&roots);
+        let protect = overlay.is_some()
+            || crate::sidecar::admit::plugin_free_with(&roots, self.nested(&roots));
         let overlay = overlay
             .as_ref()
             .map(|overlay| (overlay.path.as_path(), overlay.text.as_str()));
@@ -4719,6 +4760,33 @@ fn records_enabled_with(env: Option<&str>, global: Option<&str>, project: Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A restored tree answers what lies below the roots it was taken
+    /// over — the nested options file the walk would find — and nothing
+    /// for other roots, which walk.
+    #[test]
+    fn a_restored_tree_tells_what_lies_below_its_own_roots_only() {
+        let dir = tempfile::tempdir().expect("tree");
+        let base = dir.path().canonicalize().expect("canonical");
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("tool/lib")).expect("mkdir");
+        std::fs::write(app.join("pubspec.yaml"), "name: app\n").expect("pubspec");
+        std::fs::write(app.join("tool/analysis_options.yaml"), "").expect("options");
+        std::fs::write(app.join("tool/lib/a.dart"), "var a;\n").expect("source");
+        let roots = vec![app.clone()];
+        let tree = crate::archive::restore(
+            &base.join("tree.bin"),
+            &roots,
+            None,
+            &base.join("sdk"),
+            false,
+        );
+        let nested = restored_nested(&tree, &roots).expect("the tree covers its roots");
+        assert_eq!(nested, crate::sidecar::admit::nested_options(&roots));
+        assert_eq!(nested.options, vec![app.join("tool/analysis_options.yaml")]);
+        assert!(restored_nested(&tree, &[app.join("tool")]).is_none());
+        assert!(restored_nested(&tree, &[app.clone(), base.join("other")]).is_none());
+    }
 
     /// [`stamps_digest`] of a stamp set spelled out.
     fn digest_of(stamps: &Stamps) -> StampsDigest {
