@@ -5,8 +5,8 @@
 # `dart analyze` reports — cold, after an edit, after a file is added,
 # after one is deleted, after a part file is added, after one round of
 # mixed additions, deletions and edits, after a directory is deleted
-# (all of those on the live servers, no restart), after a deletion the
-# live server cannot take in place (the restart fallback), and after the
+# (all of those on the live servers, no restart), after a deletion of a
+# file the server reads from disk (in place too), and after the
 # plugin's own source changed (the host rebuilds under its new key) —
 # and the switch's off arm reports it too, through the main server's own
 # plugin — and over a pub workspace whose member package's options
@@ -166,7 +166,7 @@ sidecar_cold() {
 }
 
 legs_12_run() {
-  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, restart fallback, plugin edit, unobservable input, off, inherited member plugins, member plugins refused, failed build)"
+  leg_begin plugin-sidecar "analyze: the plugin sidecar answers dart analyze's set (cold, result cache, edit, add, delete, part, mixed, rmdir, disk-read delete, plugin edit, unobservable input, off, inherited member plugins, member plugins refused, failed build)"
   local dart="$DARTQ_DART_SDK/bin/dart"
   if [ ! -x "$dart" ]; then
     skip "real Dart SDK not found at $DARTQ_DART_SDK (set DARTQ_DART_SDK)"
@@ -501,19 +501,15 @@ var foo3 = 3;
   sidecar_kept "parts, mixed rounds and directory deletes keep the analyzer"
 
   # A file the server never got as an overlay (not UTF-8, so it reads it
-  # from disk): its deletion restarts the server, and the answer is still
-  # dart analyze's.
+  # from disk): its deletion is the server's own file watcher's too, and
+  # the live server still answers dart analyze's set.
   printf 'var latin = 1; // caf\xe9\n' >"$ws/lib/latin.dart"
   dq sc-latin "${env_dart[@]}"
   rm "$ws/lib/latin.dart"
   oracle sc-oracle-latin
   dq sc-latin-del "${env_dart[@]}"
-  sidecar_same sc-oracle-latin sc-latin-del "a deletion the server cannot take in place: the same set"
-  if [ "$(sidecar_rebuilds)" -gt 0 ]; then
-    ok "that deletion restarted the analyzer"
-  else
-    bad "that deletion restarted the analyzer" "no rebuild restart logged"
-  fi
+  sidecar_same sc-oracle-latin sc-latin-del "a deletion of a file read from disk: the same set"
+  sidecar_kept "a deletion of a file read from disk keeps the analyzer"
 
   # A plugin source edit: the live host's key moves, so it is rebuilt and
   # re-runs the whole analysis (its rule's message changes) while the

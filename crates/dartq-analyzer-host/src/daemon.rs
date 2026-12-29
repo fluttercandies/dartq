@@ -1440,9 +1440,6 @@ impl Host {
         // runs now — after the reply, still on this worker, so the next
         // ask queues behind it exactly as it did before.
         self.flush_record();
-        if self.waiting.load(Ordering::SeqCst) == 0 {
-            self.push_overlays();
-        }
         if let Some(lease) = &self.lease {
             lease.touch();
         }
@@ -1459,26 +1456,6 @@ impl Host {
         // now names a successor's socket leaves the successor's state be.
         if Inode::of(&self.files.socket) == Some(self.socket) {
             self.touch_state();
-        }
-    }
-
-    /// The start overlays the server's first analysis answered without
-    /// ([`Server::push_overlays`]): pushed past the cold reply, or by the
-    /// next ask before it diffs, verifies or edits. A server that cannot
-    /// take them restarts on that ask.
-    fn push_overlays(&mut self) {
-        let Some(server) = self.server.as_mut() else {
-            return;
-        };
-        let disk = &self.disk;
-        if server
-            .push_overlays(&mut || {
-                disk.tick();
-                incremental_settle_yields()
-            })
-            .is_err()
-        {
-            self.stop(Stop::Fault);
         }
     }
 
@@ -2356,7 +2333,6 @@ impl Host {
         let Some(launch) = self.launch.clone() else {
             return Err(self.fail("the SDK changed under the daemon".into()));
         };
-        self.push_overlays();
         let roots = self.roots();
         // A server that runs analyzer plugins itself serves only the tree
         // its plugins read: what they open is no file the freshness walk
@@ -2459,11 +2435,11 @@ impl Host {
         self.source_bytes = self.freshness.dart_bytes().or(self.source_bytes);
         self.note_degradation(client);
         // The live server's share of this ask: the edited files, the Dart
-        // files that appeared or vanished, and any start overlay the
-        // baseline does not vouch for — one overlay push. An analyzer
-        // input, a vanished file the server cannot take in place, or any
-        // Dart change to a server that runs analyzer plugins itself
-        // ([`Server::absorbs`]) still restarts it.
+        // files that appeared or vanished, and any file the server read
+        // at its roots assignment that the baseline does not vouch for —
+        // one overlay push. An analyzer input, a file the server's walk
+        // skips, or any Dart change to a server that runs analyzer
+        // plugins itself ([`Server::absorbs`]) still restarts it.
         let mut moved = diff.moved.clone();
         moved.sort();
         moved.dedup();
@@ -2475,8 +2451,9 @@ impl Host {
             plan,
             &diff,
         );
-        // The start overlays are checked against this ask's baseline; the
-        // check holds until the replacements it names reach the server.
+        // The files the server read at its roots assignment are checked
+        // against this ask's baseline; the check holds until the overlays
+        // it names reach the server.
         let verified = self.freshness.primed();
         let (mut edits, moves) = match self.server.as_ref() {
             Some(server) if !diff.inputs && !linked => {
@@ -2512,7 +2489,7 @@ impl Host {
                 && let Err(message) = self.run_slot(client)
             {
                 // Nothing reached the server: the next ask hands it this
-                // diff beside its own, and checks the start overlays again.
+                // diff beside its own, and checks the server's reads again.
                 self.undelivered = Some((diff, self.freshness.serial(), roots));
                 return Err(Answer::Budget(message));
             }
@@ -2752,24 +2729,24 @@ impl Host {
             .source_bytes
             .or_else(|| snapshot.map(crate::snapshot::Snapshot::dart_bytes));
         let overlay = self.sidecar.begin(&roots, &launch.sdk, diff);
-        // A server that runs analyzer plugins itself is never protected
-        // (see `crate::server`): only the sidecar's overlay, or no
+        // A server that runs analyzer plugins itself takes no change in
+        // place (see `crate::server`): only the sidecar's overlay, or no
         // plugins anywhere, keeps them out of it.
-        let protect = overlay.is_some()
+        let in_place = overlay.is_some()
             || crate::sidecar::admit::plugin_free_with(&roots, self.nested(&roots));
         let overlay = overlay
             .as_ref()
             .map(|overlay| (overlay.path.as_path(), overlay.text.as_str()));
         let started =
             match standby_admit(self.warm, self.standby.is_some(), self.sdk_facts_current()) {
-                None => self.start_fresh(launch, client, why, overlay, protect),
-                Some(Adopt::Adopt) => self.start_by_adoption(launch, client, overlay, protect),
+                None => self.start_fresh(launch, client, why, overlay, in_place),
+                Some(Adopt::Adopt) => self.start_by_adoption(launch, client, overlay, in_place),
                 Some(Adopt::Miss) => {
-                    self.start_fresh(launch, client, "warm-miss", overlay, protect)
+                    self.start_fresh(launch, client, "warm-miss", overlay, in_place)
                 }
                 Some(Adopt::StaleSdk) => {
                     self.stop_standby("warm-stale-sdk");
-                    self.start_fresh(launch, client, "warm-miss", overlay, protect)
+                    self.start_fresh(launch, client, "warm-miss", overlay, in_place)
                 }
             };
         if started.is_ok()
@@ -2841,7 +2818,7 @@ impl Host {
         client: &UnixStream,
         why: &'static str,
         overlay: Option<(&Path, &str)>,
-        protect: bool,
+        in_place: bool,
     ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         // Under the disk floor even after a budget pass: the server still
@@ -2859,7 +2836,7 @@ impl Host {
         }
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        let started = Server::start(launch, &roots, overlay, protect, self.budget, || {
+        let started = Server::start(launch, &roots, overlay, in_place, self.budget, || {
             sample(disk, brake)
         });
         let server = started?;
@@ -2893,7 +2870,7 @@ impl Host {
         launch: &Launch,
         client: &UnixStream,
         overlay: Option<(&Path, &str)>,
-        protect: bool,
+        in_place: bool,
     ) -> Result<(), Fault> {
         let lease = self.lease_slot(client)?;
         let standby = self.standby.take().expect("the admit checked a standby");
@@ -2903,7 +2880,7 @@ impl Host {
         self.standby_lease = None;
         let roots = self.roots();
         let (brake, disk) = (&mut self.brake, &self.disk);
-        match Server::adopt(standby, launch, &roots, overlay, protect, || {
+        match Server::adopt(standby, launch, &roots, overlay, in_place, || {
             sample(disk, brake)
         }) {
             Ok(server) => {
@@ -2933,7 +2910,7 @@ impl Host {
                     "dartq analyze: analyzer pid {pid} stopped (warm-fault)"
                 ));
                 drop(lease);
-                self.start_fresh(launch, client, "warm-miss", overlay, protect)
+                self.start_fresh(launch, client, "warm-miss", overlay, in_place)
             }
         }
     }

@@ -1835,8 +1835,8 @@ impl Freshness {
     }
 
     /// The maintained snapshot — the daemon diffs against it only
-    /// through `check`, and checks the server's start overlays against
-    /// it once the baseline is installed.
+    /// through `check`, and checks the files the server read at its roots
+    /// assignment against it once the baseline is installed.
     pub(crate) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
