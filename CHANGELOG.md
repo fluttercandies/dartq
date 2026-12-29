@@ -83,6 +83,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between the server's read and the next ask's check is overlaid then,
   and the deletion of a file without an overlay is taken in place.
 
+- A daemon's first ask whose analyzer-plugin host is not built yet no
+  longer waits for the build where the plugins run quickly in its own
+  server: over a context of up to 2,000 Dart files the server runs them
+  itself, as `dart analyze` does, while the host builds and runs its
+  first analysis beside it (the build steps at the lowest CPU priority).
+  Once the host is up and the daemon idle, a server under the sidecar's
+  overlay takes the host over with every change since, and writes the
+  library-cache entries of the tree it settled. On a fresh cache the
+  first ask of a file in a 47-file package takes 4.5 s (was 17.0 s;
+  `dart analyze` 4.3 s), and an edit after the switch 0.17 s. An edit
+  made while the host still builds restarts the server that runs the
+  plugins, as `dart analyze` would. A larger context's first ask still
+  waits for the host: its plugins take longer in the server (33.2 s
+  against 28.3 s on a 26,200-file context).
+- A daemon-less ask with no answered-turn record under its cache and no
+  library-cache pack to look a load up in no longer walks the tree in
+  the client: no lookup can hit, and the daemon walks it once.
+
 ### Documentation
 
 - The README describes the analyze face the CLI ships: the `lon`,
