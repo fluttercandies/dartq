@@ -65,12 +65,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   alone), the disk budget pass (360,000 stats on a large workspace) runs
   at the daemon's next idle moment, and the overlays of a fresh server's
   files go in past the reply (0.4–1 s on a 1,800-file folder).
-- A reply no longer waits for the library-cache capture of the live
-  server's tree to finish loading. A daemon's first capture of a
-  23,000-library workspace took 4.6 s, and an ask right after an edit
-  and its revert waited that long for it; a capture still loading at the
-  reply now lands, and writes its entries, at the daemon's next idle
-  moment.
 - A start whose plugin host is not built yet no longer waits for the
   build (17 s past a 5 s analysis on first use): its server runs the
   plugins itself, as `dart analyze` does, and the host builds at the
