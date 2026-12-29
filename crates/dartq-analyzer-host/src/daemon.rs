@@ -411,6 +411,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 // facts table and the tree's mark are saved off the next
                 // ask's path.
                 host.join_cold(false);
+                host.reap_capture();
                 host.disk.idle();
                 host.sidecar.idle();
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
@@ -658,6 +659,10 @@ struct Host {
     /// The live server's capture, loading beside its analysis
     /// ([`Host::live_capture`]).
     capturing: Option<Capturing>,
+    /// A capture still loading when its reply went out: it holds the
+    /// facts table until it lands, and its entries are written at the
+    /// daemon's next idle moment ([`Host::reap_capture`]).
+    reaping: Option<Capturing>,
     /// The live server's entries being written after a reply
     /// ([`Host::live_persist`]): the digest of the tree they were written
     /// for, when they were.
@@ -799,6 +804,7 @@ impl Host {
             plugins: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
+            reaping: None,
             persisting: None,
             asked: (Instant::now(), false),
             early: None,
@@ -1688,7 +1694,7 @@ impl Host {
         }
         self.join_cold(false);
         let Some(captured) = self.library_capture.take() else {
-            self.live_persist();
+            self.live_persist(false);
             return;
         };
         self.persist_due = false;
@@ -1830,6 +1836,17 @@ impl Host {
         self.save_tree();
     }
 
+    /// The idle moment's share of a capture [`Host::live_persist`] left
+    /// loading: once it landed, its entries are written as the reply's
+    /// would have been. No ask ran since that reply, so the server and
+    /// the freshness baseline are the ones it captured.
+    fn reap_capture(&mut self) {
+        if let Some(reaping) = self.reaping.take_if(|reaping| reaping.finished()) {
+            self.capturing = Some(reaping);
+            self.live_persist(false);
+        }
+    }
+
     /// Whether the cold capture still holds the facts table.
     fn cold_pending(&self) -> bool {
         self.library_loading.is_some() || self.cold_persisting.is_some()
@@ -1885,10 +1902,16 @@ impl Host {
     fn live_capture(&mut self, roots: &[PathBuf], pinned: Option<Pinned>) {
         self.capturing = None;
         self.join_cold(false);
-        // The cold capture's persist still holds the facts table: this
-        // settle writes no entries, rather than load the table again
-        // beside it.
-        if self.cold_pending() {
+        // A landed capture of an earlier reply hands its facts table
+        // back; its load is no longer this tree's.
+        if let Some(reaping) = self.reaping.take_if(|reaping| reaping.finished()) {
+            let (_, _, (_, facts)) = reaping.join();
+            self.facts = facts;
+        }
+        // The cold capture's persist, or an earlier capture still
+        // loading, holds the facts table: this settle writes no entries,
+        // rather than load the table again beside it.
+        if self.cold_pending() || self.reaping.is_some() {
             return;
         }
         let Some(server) = self.server.as_ref() else {
@@ -2035,13 +2058,26 @@ impl Host {
     /// next ask does not queue behind that write (the save and its
     /// barrier run on the ask's worker). A tree whose entries are to be
     /// dropped waits for it — the write must not put them back.
-    fn live_persist(&mut self) {
+    ///
+    /// Unless `wait`, a capture still loading is not waited for: no
+    /// request is answered while the daemon waits, and a first load of a
+    /// 23,000-library workspace took 4.6 s past the reply. It is reaped
+    /// at the next idle moment ([`Host::reap_capture`]).
+    fn live_persist(&mut self, wait: bool) {
         let writing = self
             .persisting
             .as_ref()
             .is_some_and(|handle| !handle.is_finished());
         if !writing || self.contradicted.is_some() {
             self.join_persisting();
+        }
+        if !wait
+            && self.contradicted.is_none()
+            && let Some(capturing) = self.capturing.take_if(|capturing| !capturing.finished())
+        {
+            capturing.early.close();
+            self.reaping = Some(capturing);
+            return;
         }
         let due = std::mem::take(&mut self.persist_due);
         let captured = self.capturing.take().map(|capturing| {
@@ -2241,7 +2277,10 @@ impl Host {
         // The last word is no ask's to wait for: the write in flight
         // first, so this one is not skipped.
         self.join_persisting();
-        self.live_persist();
+        if let Some(reaping) = self.reaping.take() {
+            self.capturing = Some(reaping);
+        }
+        self.live_persist(true);
         self.join_persisting();
         if self.server.is_none()
             && let Some(tree) = self.tree.as_mut()
@@ -4097,6 +4136,12 @@ type Captured = (
 );
 
 impl Capturing {
+    fn finished(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+
     /// Closes the gate and waits for the thread.
     fn join(mut self) -> ([u8; 32], u64, Captured) {
         self.early.close();
