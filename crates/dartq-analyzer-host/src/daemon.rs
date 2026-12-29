@@ -600,7 +600,8 @@ struct Host {
     /// That capture's load, when the probe's lookup could not hit
     /// ([`Probed::deferred`]); the facts table travels with it.
     library_loading: Option<std::thread::JoinHandle<Captured>>,
-    /// Holds that load until the reply is out: dropped, it starts.
+    /// Holds that load until the main server settled: dropped, it
+    /// starts.
     capture_gate: Option<std::sync::mpsc::Sender<()>>,
     /// That load's persist, beside the asks that follow its reply
     /// ([`Host::persist_cold_beside`]); the facts table and the tree's
@@ -655,6 +656,10 @@ struct Host {
     /// The live server's capture, loading beside its analysis
     /// ([`Host::live_capture`]).
     capturing: Option<Capturing>,
+    /// The last ask took no capture while the cold capture held the
+    /// facts table: its reply takes one once that is done
+    /// ([`Host::live_persist`]).
+    uncaptured: bool,
     /// The live server's entries being written after a reply
     /// ([`Host::live_persist`]): the digest of the tree they were written
     /// for, when they were.
@@ -796,6 +801,7 @@ impl Host {
             plugins: None,
             pinned_listings: crate::pinned::Listings::default(),
             capturing: None,
+            uncaptured: false,
             persisting: None,
             asked: (Instant::now(), false),
             early: None,
@@ -1602,24 +1608,37 @@ impl Host {
             self.library_loading = std::thread::Builder::new()
                 .name("dartq-analyzer-cold-capture".into())
                 .spawn(move || {
-                    // Once the reply is out ([`Host::persist_cold_beside`]
-                    // drops the gate's sender): the load reads and parses
-                    // every library of the tree, and beside the analysis
-                    // it slowed the server — a folder's first ask spent
-                    // 8.8 s in the server where it spends 6.3 s alone.
-                    let _ = gate.recv();
                     // A pool of its own, half the cores: the daemon's
                     // walks and stats keep the global pool.
-                    let mut load = || load_workspace(&spec, &roots, &snapshot, &pinned, &mut facts);
                     let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
-                    let loaded = match rayon::ThreadPoolBuilder::new()
+                    let pool = rayon::ThreadPoolBuilder::new()
                         .num_threads(threads.max(1))
-                        .build()
-                    {
-                        Ok(pool) => pool.install(load),
-                        Err(_) => load(),
+                        .build();
+                    let run = |job: &mut (dyn FnMut() + Send)| match &pool {
+                        Ok(pool) => pool.install(job),
+                        Err(_) => job(),
                     };
-                    (loaded, facts)
+                    // The tree's own Dart files are read beside the
+                    // analysis, while they still hold the bytes the server
+                    // reads: past the reply, an edit made at once moved a
+                    // file under the load's read, and the edit undone found
+                    // no entry of the cold tree to answer it.
+                    run(&mut || learn_workspace(&spec, &roots, &snapshot, &pinned, &mut facts));
+                    // The rest once the main server settled
+                    // ([`Host::settle_sidecar`] drops the gate's sender,
+                    // else [`Host::persist_cold_beside`] at the reply):
+                    // the load hashes every pinned file, and beside the
+                    // analysis it slowed the server — a folder's first
+                    // ask spent 8.8 s in the server where it spends 4.4 s
+                    // alone.
+                    let _ = gate.recv();
+                    let mut loaded = None;
+                    run(&mut || {
+                        loaded = Some(load_workspace(
+                            &spec, &roots, &snapshot, &pinned, &mut facts,
+                        ));
+                    });
+                    (loaded.expect("the load ran"), facts)
                 })
                 .ok();
         }
@@ -1860,9 +1879,10 @@ impl Host {
         self.capturing = None;
         self.join_cold(false);
         // The cold capture's persist still holds the facts table: this
-        // settle writes no entries, rather than load the table again
-        // beside it.
-        if self.cold_pending() {
+        // settle loads no capture beside it, rather than load the table
+        // again; its reply does, once the persist is done.
+        self.uncaptured = self.cold_pending();
+        if self.uncaptured {
             return;
         }
         let Some(server) = self.server.as_ref() else {
@@ -2016,6 +2036,17 @@ impl Host {
             .is_some_and(|handle| !handle.is_finished());
         if !writing || self.contradicted.is_some() {
             self.join_persisting();
+        }
+        // An ask the cold capture kept from loading its own: the load is
+        // derived from the cold one's, and the tree the ask settled may
+        // otherwise go unwritten — the first edit after a cold start,
+        // which the next daemon's first ask over it then missed.
+        if std::mem::take(&mut self.uncaptured) && self.capturing.is_none() {
+            self.join_cold(false);
+            if !self.cold_pending() {
+                let roots = self.roots();
+                self.live_capture(&roots, None);
+            }
         }
         let due = std::mem::take(&mut self.persist_due);
         let captured = self.capturing.take().map(|capturing| {
@@ -2782,6 +2813,12 @@ impl Host {
         full: bool,
     ) -> Result<(), Fault> {
         let server = self.server.as_ref().expect("a live server");
+        // The main server is done: a cold capture's load runs beside the
+        // plugin host's rest (the host of a 26,000-file workspace settled
+        // 50 s past the server), so the asks after the reply find it in.
+        if full {
+            self.capture_gate = None;
+        }
         let waiting = Instant::now();
         let settled = self.sidecar.settle(server, full);
         // The early answer's window ends with the host's: what follows
@@ -3936,6 +3973,35 @@ fn load_workspace(
     kept.load(&crate::libcache::root(), &inputs, snapshot, &|bug| {
         Files::of(&spec.dir()).event(bug);
     })
+}
+
+/// [`crate::libcache::workspace::Kept::learn`] of the tree `snapshot`
+/// holds, as [`load_workspace`] would load it.
+fn learn_workspace(
+    spec: &Spec,
+    roots: &[PathBuf],
+    snapshot: &crate::snapshot::Snapshot,
+    pinned: &Pinned,
+    facts: &mut Option<(PathBuf, crate::libcache::workspace::Kept)>,
+) {
+    let Some(base) = crate::libcache::base(roots) else {
+        return;
+    };
+    let sdk_home = spec.sdk_home();
+    let inputs = crate::libcache::workspace::Inputs {
+        base: &base,
+        roots,
+        packages: spec.packages.as_deref(),
+        sdk_root: &spec.sdk_root,
+        sdk_version: &spec.sdk_version,
+        sdk_home: &sdk_home,
+        pinned,
+    };
+    if facts.as_ref().is_none_or(|(kept, _)| *kept != base) {
+        *facts = Some((base.clone(), crate::libcache::workspace::Kept::default()));
+    }
+    let (_, kept) = facts.as_mut().expect("kept above");
+    kept.learn(&crate::libcache::root(), &inputs, snapshot);
 }
 
 /// What the live persist keys its elision on: the tree's every path and

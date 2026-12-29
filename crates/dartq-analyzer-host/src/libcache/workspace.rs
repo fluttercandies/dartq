@@ -340,6 +340,24 @@ impl Kept {
         Ok(workspace)
     }
 
+    /// Reads the facts of the Dart files of `snapshot` the table does not
+    /// know under the identity the snapshot recorded, ahead of a load of
+    /// the same tree: that load reads only the files that moved since.
+    /// A daemon's cold start learns its tree beside the analysis and loads
+    /// it past the reply, where an edit made at once would have moved a
+    /// file under the load's read and failed it. A tree the table mostly
+    /// does not know (past [`LEARN_CAP`] files) is left to the load: read
+    /// beside the analysis, its 26,000 files took 3.8 s of CPU and a
+    /// 4 s analysis 2 s longer.
+    pub(crate) fn learn(&mut self, root: &Path, inputs: &Inputs<'_>, snapshot: &Snapshot) {
+        let table = self
+            .table
+            .get_or_insert_with(|| Table::open(root, inputs.base));
+        if let Ok(configs) = Configs::read(snapshot, inputs.packages) {
+            table.learn(snapshot, &configs);
+        }
+    }
+
     /// Whether the cache at `root` holds what a load of the tree at
     /// `base` reads its facts through: the table a full load saved, or
     /// the memo of the `shape` a derived load saved — which, deriving,
@@ -493,6 +511,44 @@ impl Table {
         self.entries.contains_key(path)
     }
 
+    /// [`Kept::learn`]'s read: each Dart file the table does not know
+    /// under its identity in `snapshot`, kept when the read held — none
+    /// when more than [`LEARN_CAP`] are unknown.
+    fn learn(&mut self, snapshot: &Snapshot, configs: &Configs) {
+        let identities = snapshot.identities();
+        let unknown: Vec<(&Path, [u64; 5], Option<(u32, u32)>)> = snapshot
+            .entries()
+            .zip(&identities)
+            .filter(|((path, _), _)| path.extension().is_some_and(|ext| ext == "dart"))
+            .map(|((path, _), &before)| (path, before, configs.version(path)))
+            .filter(|&(path, before, version)| {
+                self.entries.get(path).is_none_or(|known| {
+                    known.identity != before
+                        || known.facts.as_ref().is_none_or(|(at, _)| *at != version)
+                })
+            })
+            .collect();
+        if unknown.len() > LEARN_CAP {
+            return;
+        }
+        let learned: Vec<(PathBuf, Known)> = unknown
+            .into_par_iter()
+            .filter_map(|(path, before, version)| {
+                let (hash, facts, _) = read_file(path, before, Some(version)).ok()?;
+                let known = Known {
+                    identity: before,
+                    hash,
+                    facts,
+                };
+                Some((path.to_path_buf(), known))
+            })
+            .collect();
+        for (path, known) in learned {
+            self.entries.insert(path, known);
+            self.dirty = true;
+        }
+    }
+
     /// The table the cache at `root` keeps for `base`, empty when there
     /// is none or another dartq wrote it ([`table_header`]).
     pub(crate) fn open(root: &Path, base: &Path) -> Self {
@@ -539,8 +595,10 @@ impl Table {
         }
     }
 
+    /// The table of `base` lives under its [`table_home`].
     fn path(root: &Path, base: &Path) -> PathBuf {
-        let name = hex::encode(super::hash_of(base.as_os_str().as_encoded_bytes()));
+        let home = table_home(base);
+        let name = hex::encode(super::hash_of(home.as_os_str().as_encoded_bytes()));
         root.join("facts").join(format!("{name}.bin"))
     }
 
@@ -606,6 +664,25 @@ impl Table {
         Ok(finish(&hasher))
     }
 }
+
+/// The folder whose facts table a load under `base` shares: `base` when
+/// it is a repository root, else the nearest folder holding a package
+/// config — the pub workspace or package the roots resolve through. A
+/// file's facts are its own whatever base keys its libraries, and a
+/// folder outside a repository is its own base: each folder of a pub
+/// workspace kept a table of all 26,000 files of the workspace, and
+/// read and parsed them all on its first ask.
+pub(super) fn table_home(base: &Path) -> &Path {
+    if base.join(".git").exists() {
+        return base;
+    }
+    base.ancestors()
+        .find(|dir| dir.join(".dart_tool/package_config.json").is_file())
+        .unwrap_or(base)
+}
+
+/// The most Dart files [`Kept::learn`] reads: 0.15 s of CPU.
+const LEARN_CAP: usize = 1_000;
 
 /// The version of what computes a file's facts: the scanner, the parser,
 /// the language feature table and [`super::signature::facts`] (the

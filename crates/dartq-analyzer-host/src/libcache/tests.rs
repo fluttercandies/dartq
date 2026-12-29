@@ -435,8 +435,50 @@ fn a_failed_load_keeps_what_it_read() {
     let why = failed.expect_err("c.dart moved under the read");
     assert!(why.0.contains("moved under the read"), "{}", why.0);
     assert!(!table.knows(&moved), "the moved file stays unknown");
-    assert!(table.knows(&base.join("pkg/lib/a.dart")), "a read that held stays");
+    assert!(
+        table.knows(&base.join("pkg/lib/a.dart")),
+        "a read that held stays"
+    );
     assert!(table.dirty);
+}
+
+/// A tree learned ahead of its load loads after an edit moved one of its
+/// files: the load keys the tree as learned, reading nothing it knows.
+#[test]
+fn a_learned_tree_loads_past_an_edit() {
+    let fixture = Fixture::new();
+    let cache = tempfile::tempdir().expect("cache");
+    let mut kept = super::workspace::Kept::default();
+    let loaded = fixture.with_inputs(|inputs, snapshot| {
+        kept.learn(cache.path(), inputs, snapshot);
+        fixture.write("pkg/lib/c.dart", "int c() { return 10; }\n");
+        kept.load(cache.path(), inputs, snapshot, &|bug| panic!("{bug}"))
+            .map(|_| ())
+    });
+    assert!(loaded.is_ok(), "{:?}", loaded.err().map(|why| why.0));
+}
+
+/// Every folder of a pub workspace outside a repository shares one facts
+/// table; a repository root keeps its own.
+#[test]
+fn the_folders_of_a_workspace_share_a_facts_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = std::fs::canonicalize(dir.path()).expect("canonical");
+    let ws = base.join("ws");
+    std::fs::create_dir_all(ws.join(".dart_tool")).expect("dart_tool");
+    std::fs::write(ws.join(".dart_tool/package_config.json"), "{}").expect("config");
+    std::fs::create_dir_all(ws.join("packages/a/lib")).expect("a");
+    std::fs::create_dir_all(base.join("repo/.git")).expect("repo");
+    assert_eq!(super::workspace::table_home(&ws.join("packages/a/lib")), ws);
+    assert_eq!(super::workspace::table_home(&ws), ws);
+    assert_eq!(
+        super::workspace::table_home(&base.join("repo")),
+        base.join("repo")
+    );
+    assert_eq!(
+        super::workspace::table_home(&base.join("loose")),
+        base.join("loose")
+    );
 }
 
 /// A load derived from the last one is the full load, field for field,
