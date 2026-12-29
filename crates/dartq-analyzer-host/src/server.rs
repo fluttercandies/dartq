@@ -870,7 +870,7 @@ impl Server {
     /// server runs no analyzer plugins itself, every vanished file
     /// under the included roots carries an overlay (see the module docs),
     /// and no file is one the server's walk skips but an overlay would
-    /// have it analyze ([`crate::sidecar::admit::shadowed`]) — no overlay
+    /// have it analyze (`sidecar::admit::shadowed`) — no overlay
     /// may name such a file, and a fresh server leaves it out.
     #[must_use]
     pub fn absorbs(&self, overlays: &[(PathBuf, Option<String>)]) -> bool {
