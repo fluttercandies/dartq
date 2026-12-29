@@ -1810,7 +1810,11 @@ mod tests {
                             Value::Null
                         };
                         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
-                        write(&mut *answer.lock(), reply.to_string().as_bytes()).expect("reply");
+                        // A server that exits mid-request leaves no one to
+                        // answer: the test reads what it sent before.
+                        if write(&mut *answer.lock(), reply.to_string().as_bytes()).is_err() {
+                            return;
+                        }
                     }
                     if send.send(message).is_err() {
                         return;
