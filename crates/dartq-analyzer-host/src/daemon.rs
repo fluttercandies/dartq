@@ -412,7 +412,6 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 // ask's path.
                 host.join_cold(false);
                 host.disk.idle();
-                host.sidecar.idle();
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
@@ -439,7 +438,6 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         if Inode::of(&files.socket) != Some(socket) {
             host.stop(Stop::Successor);
             host.stop_standby("successor");
-            host.sidecar.join_build();
             crate::sidecar::host::join_retired();
             return 0;
         }
@@ -476,7 +474,6 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     host.retire();
     host.stop(Stop::IdleEvict);
     host.stop_standby("warm-evict");
-    host.sidecar.join_build();
     // A plugin host stopped this life lands its pending result entries
     // before the daemon goes (the guard would take it down with it).
     crate::sidecar::host::join_retired();

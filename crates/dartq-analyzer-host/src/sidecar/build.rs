@@ -1475,19 +1475,8 @@ pub(crate) fn runtime(sdk: &Sdk) -> PathBuf {
     sdk.root.join("bin").join("dartaotruntime")
 }
 
-/// A build step's `dart`, at the lowest CPU priority: a build runs
-/// beside the analyses of the asks that arrive while it does, and gives
-/// way to them.
 fn dart(sdk: &Sdk) -> Command {
-    let mut command = Command::new(sdk.root.join("bin").join("dart"));
-    // SAFETY: setpriority(2) is a plain syscall, safe between fork and exec.
-    unsafe {
-        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
-            libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-            Ok(())
-        });
-    }
-    command
+    Command::new(sdk.root.join("bin").join("dart"))
 }
 
 /// `dart pub get`, offline first (the pub cache usually holds every
