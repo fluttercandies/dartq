@@ -36,6 +36,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   base is now the file's folder.
 - An edit of a single-file target with analyzer plugins counted as an
   overlay the server's walk skips, and restarted the server.
+- A library-cache load that one file moving under its read failed kept
+  none of the facts and hashes it had read, so the next load read every
+  file again: an ask right after an edit and its revert waited 4.4 s for
+  it on a 26,000-file workspace. Every read that held is kept.
+- Each folder of a pub workspace outside a git repository kept a
+  library-cache facts table of its own over the whole workspace, and
+  read and parsed all of its files on the folder's first ask. The
+  folders of one workspace share one table.
 - A plugin host stopped right after a cold analysis of a large workspace
   was killed by a 2 s shutdown grace before its result entries and byte
   store reached disk, so the next cold start recomputed them. The grace
@@ -60,17 +68,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workspace with an analyzer plugin took 158 s where `dart analyze .`
   takes 130 s; the two stores cost the host 94 and 8 of its CPU seconds.
 - A daemon's first ask over a folder no longer competes with work that
-  can wait: the library-cache load that keys its entries starts once the
-  reply is out (a 90-file folder's server time was 8.8 s beside it, 4.4 s
-  alone), the disk budget pass (360,000 stats on a large workspace) runs
-  at the daemon's next idle moment, and the overlays of a fresh server's
-  files go in past the reply (0.4–1 s on a 1,800-file folder).
-- A start whose plugin host is not built yet no longer waits for the
-  build (17 s past a 5 s analysis on first use): its server runs the
-  plugins itself, as `dart analyze` does, and the host builds at the
-  daemon's next idle moment at the lowest CPU priority. Rows of a server
-  that runs the plugins itself are never stored in the library cache or
-  the answered-turn record.
+  can wait. The library-cache load that keys its entries reads beside the
+  analysis only the Dart files its facts table does not know (up to
+  1,000), and does the rest once the main server settled (a 90-file
+  folder's server time was 8.8 s beside the whole load, 4.4 s alone); the
+  disk budget pass (360,000 stats on a large workspace) runs at the
+  daemon's next idle moment.
+- A resident server no longer overlays the files it reads at its start:
+  it reads them from disk, as `dart analyze` does, and a file gets an
+  overlay once an edit hands it over. Overlaying them cost a second
+  analysis of every file (`changeFile` on unchanged bytes): 0.4–1 s of a
+  1,800-file folder's first ask, or 62 s of the next ask on a
+  26,000-file workspace when pushed past the reply. A file that moved
+  between the server's read and the next ask's check is overlaid then,
+  and the deletion of a file without an overlay is taken in place.
 
 ### Documentation
 
