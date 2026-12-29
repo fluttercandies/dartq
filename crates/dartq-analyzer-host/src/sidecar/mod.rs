@@ -274,6 +274,33 @@ impl Job {
         }
     }
 
+    /// Whether the job's host spawned: its build is done.
+    fn spawned(&self) -> bool {
+        self.control.host.lock().is_some()
+    }
+
+    /// The job's result if it is in, without waiting: a host past its
+    /// bound from its spawn is killed, as [`Job::wait`] kills it. A build
+    /// has no bound here — no ask waits for it.
+    fn poll(&self) -> Option<Result<Live, Failure>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Failure::Transient(
+                "the plugin host job panicked".into(),
+            ))),
+            Err(mpsc::TryRecvError::Empty) => {
+                let (_, at) = (*self.control.host.lock())?;
+                (at.elapsed() >= self.host_limit).then(|| {
+                    self.control.cancel();
+                    Err(Failure::Transient(format!(
+                        "the plugin host did not answer within {} s",
+                        at.elapsed().as_secs()
+                    )))
+                })
+            }
+        }
+    }
+
     /// The job's result within its bounds: a build until `build_until`,
     /// the host for `host_limit` from its spawn. Past a bound the job is
     /// cancelled and its host's tree killed — a hung host or a blocked
@@ -343,6 +370,47 @@ pub(crate) struct Sidecar {
     /// The result cache's `(served, analyzed)` libraries of the last
     /// settle, when it served or analyzed any.
     results: Option<(u64, u64)>,
+    /// The host a start found unbuilt, building and starting beside the
+    /// main server that runs the plugins meanwhile.
+    pending: Option<Pending>,
+}
+
+/// A host that was not built when a start came for it ([`Sidecar::begin`]):
+/// the main server runs the plugins itself meanwhile, as `dart analyze`
+/// does, and `job` builds the host and runs its first analysis beside it.
+/// The host reads the tree at some moment after the job began, so every
+/// change a start hands over from then on is kept for it: a path it read
+/// before the change is overlaid with the bytes as they are when it takes
+/// over, a path it read after is overlaid with the same bytes again.
+struct Pending {
+    serving: Serving,
+    job: Job,
+    began: Instant,
+    /// The job's result, once it came in.
+    done: Option<Result<Live, Failure>>,
+    /// The Dart files that appeared or vanished since the job began.
+    moved: Vec<PathBuf>,
+    /// The files edited since the job began.
+    changed: Vec<PathBuf>,
+}
+
+impl Pending {
+    /// Whether the job is done, taking its result in.
+    fn poll(&mut self) -> bool {
+        if self.done.is_none() {
+            self.done = self.job.poll();
+        }
+        self.done.is_some()
+    }
+
+    /// Kills the job's host, or the host it started; a build in flight
+    /// lands in the background.
+    fn cancel(self) {
+        self.job.control.cancel();
+        if let Some(Ok(live)) = self.done {
+            retire(live);
+        }
+    }
 }
 
 impl Sidecar {
@@ -363,6 +431,41 @@ impl Sidecar {
             broken: None,
             status: None,
             results: None,
+            pending: None,
+        }
+    }
+
+    /// How long the host a start found unbuilt took to build and analyze,
+    /// once it is up ([`Pending`]): the main server that runs the plugins
+    /// meanwhile may give way to one under the overlay, whose start takes
+    /// the host over ([`Sidecar::begin`]). A host that failed is this
+    /// daemon's fault for its key, and the main server keeps the plugins.
+    pub(crate) fn landed(&mut self) -> Option<Duration> {
+        let pending = self.pending.as_mut()?;
+        if !pending.poll() {
+            return None;
+        }
+        if matches!(pending.done, Some(Ok(_))) {
+            return Some(pending.began.elapsed());
+        }
+        let pending = self.pending.take().expect("checked above");
+        if let Some(Err(failure)) = &pending.done {
+            self.fault_of(&pending.serving.key, failure);
+        }
+        None
+    }
+
+    /// Waits for the build of a host a start found unbuilt, so a daemon
+    /// that exits leaves no build step running unowned: the artifact
+    /// lands, or its failure is recorded, before the process goes. No
+    /// host starts past the build.
+    pub(crate) fn join_build(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.job.control.cancel();
+            let _ = pending.job.done.recv_timeout(self.limits.build);
+            if let Some(Ok(live)) = pending.done {
+                retire(live);
+            }
         }
     }
 
@@ -494,8 +597,11 @@ impl Sidecar {
 
     /// Decides the mode of a main-server start over `roots` and sets the
     /// host going in the background: a live host of the same key absorbs
-    /// `diff` (moves as watch events, edits as overlays), anything else
-    /// builds and starts one. Returns the overlay the main server starts
+    /// `diff` (moves as watch events, edits as overlays), a built one
+    /// starts fresh, and one not built yet builds and starts beside a
+    /// main server that runs the plugins meanwhile ([`Pending`]) — the
+    /// first start that finds it up takes it over with every change
+    /// handed over since. Returns the overlay the main server starts
     /// under; `None` runs the plugins in the main server.
     pub(crate) fn begin(&mut self, roots: &[PathBuf], sdk: &Sdk, diff: &Diff) -> Option<Overlay> {
         // A job no settle took (its server's start failed) is superseded.
@@ -516,6 +622,71 @@ impl Sidecar {
             Decision::Host { plan, key, inputs } => (plan, key, inputs),
         };
         let included = crate::server::analysis_included(roots);
+        let building = format!("off (the plugin host {} is building)", &key[..8]);
+        let mut moved = diff.moved.clone();
+        let mut changed = diff.changed.clone();
+        if let Some(mut pending) = self.pending.take() {
+            // An analyzer input that moved may change what the host's
+            // plugins read: it starts again rather than serve what it ran.
+            let same = pending.serving.key == key
+                && pending.serving.roots == included
+                && pending.serving.plan.options == plan.options
+                && !diff.inputs;
+            if !same {
+                pending.cancel();
+            } else {
+                pending.moved.append(&mut moved);
+                pending.changed.append(&mut changed);
+                // A host that spawned is past its build: the rest is its
+                // first analysis, which the main server's plugins would
+                // redo from scratch beside it.
+                pending.poll();
+                let done = match pending.done.take() {
+                    Some(done) => done,
+                    None if pending.job.spawned() => pending.job.wait(),
+                    None => {
+                        self.status = Some(building);
+                        self.pending = Some(pending);
+                        return None;
+                    }
+                };
+                match done {
+                    Ok(live) => {
+                        if let Some(earlier) = self.live.replace(live) {
+                            retire(earlier);
+                        }
+                        moved = pending.moved;
+                        changed = pending.changed;
+                    }
+                    Err(failure) => {
+                        self.fault_of(&key, &failure);
+                        return None;
+                    }
+                }
+            }
+        }
+        // A host not built yet is no start's to wait for: this start's
+        // server runs the plugins itself, as `dart analyze` does, while
+        // the host builds and analyzes beside it. A first build took 17 s
+        // past a 4 s analysis.
+        if self.live.is_none() && !build::ready(&self.hosts, &key) {
+            self.stop();
+            self.pending = Some(Pending {
+                job: self.fresh(&plan, &key, sdk, included.clone()),
+                began: Instant::now(),
+                serving: Serving {
+                    plan,
+                    key,
+                    inputs,
+                    roots: included,
+                },
+                done: None,
+                moved: Vec::new(),
+                changed: Vec::new(),
+            });
+            self.status = Some(building);
+            return None;
+        }
         // A host whose plugin inputs moved may hold their old content in
         // its statics: it dies at once rather than store what it ran.
         let reuse = match self.live.take() {
@@ -532,10 +703,11 @@ impl Sidecar {
         };
         self.job = Some(match reuse {
             Some(live) => {
-                let mut moved = diff.moved.clone();
                 moved.sort();
                 moved.dedup();
-                let overlays = crate::server::read_overlays(&diff.changed);
+                changed.sort();
+                changed.dedup();
+                let overlays = crate::server::read_overlays(&changed);
                 self.incremental(live, moved, overlays)
             }
             None => self.fresh(&plan, &key, sdk, included.clone()),
@@ -707,21 +879,32 @@ impl Sidecar {
     /// fixed, for [`RETRY_AFTER`] when transient, until the build lands
     /// when it is still building — and returns its reason.
     fn fault(&mut self, failure: &Failure) -> String {
-        let reason = failure.to_string();
-        if let Some(serving) = &self.serving {
-            let until = match failure {
-                Failure::Fixed(_) => None,
-                Failure::Transient(_) | Failure::Building => Some(Instant::now() + RETRY_AFTER),
-            };
-            self.faults.insert(
-                serving.key.clone(),
-                Fault {
-                    reason: reason.clone(),
-                    until,
-                    building: *failure == Failure::Building,
-                },
-            );
+        match self.serving.as_ref().map(|serving| serving.key.clone()) {
+            Some(key) => self.fault_of(&key, failure),
+            None => {
+                let reason = failure.to_string();
+                self.decision = None;
+                self.status = Some(format!("off (host failed: {reason})"));
+                reason
+            }
         }
+    }
+
+    /// [`Sidecar::fault`] of the host of `key`.
+    fn fault_of(&mut self, key: &str, failure: &Failure) -> String {
+        let reason = failure.to_string();
+        let until = match failure {
+            Failure::Fixed(_) => None,
+            Failure::Transient(_) | Failure::Building => Some(Instant::now() + RETRY_AFTER),
+        };
+        self.faults.insert(
+            key.to_owned(),
+            Fault {
+                reason: reason.clone(),
+                until,
+                building: *failure == Failure::Building,
+            },
+        );
         self.decision = None;
         self.status = Some(format!("off (host failed: {reason})"));
         reason
@@ -791,6 +974,9 @@ impl Sidecar {
     /// or on the host's pending writes ([`retire`]).
     pub(crate) fn stop(&mut self) {
         self.abandon();
+        if let Some(pending) = self.pending.take() {
+            pending.cancel();
+        }
         if let Some(live) = self.live.take() {
             retire(live);
         }
@@ -1304,6 +1490,127 @@ mod tests {
         );
         assert!(sidecar.served_tag().is_some(), "no host serves");
         assert!(sidecar.replayable());
+    }
+
+    /// A start that finds its host unbuilt runs the plugins in the main
+    /// server — no overlay — while the host builds beside it: the starts
+    /// that follow keep that build and gather their changes for the host,
+    /// and a start over another options file starts over. A build that
+    /// fails is its key's fault, so the next start runs the main server's
+    /// plugins for that reason; the daemon's exit waits for the build
+    /// alone, stopping for nothing.
+    #[test]
+    fn an_unbuilt_host_builds_beside_the_main_servers_plugins() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk, None) else {
+            panic!("the admitted shape runs the host");
+        };
+        sidecar.reset();
+        // A peer holds the key's build lock: the build waits on it.
+        std::fs::create_dir_all(&hosts).expect("mkdir");
+        let peer = Flock::lock(File::create(hosts.join(format!("{key}.lock"))).expect("lock"))
+            .expect("lock");
+        let building = format!("off (the plugin host {} is building)", &key[..8]);
+
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        assert!(sidecar.job.is_none() && !sidecar.serving());
+        assert!(sidecar.pending.is_some());
+        assert_eq!(sidecar.status().as_deref(), Some(building.as_str()));
+        let edited = root.join("ws/lib/a.dart");
+        let added = root.join("ws/lib/b.dart");
+        let diff = Diff {
+            changed: vec![edited.clone()],
+            moved: vec![added.clone()],
+            ..Diff::default()
+        };
+        sidecar.reset();
+        assert!(sidecar.begin(&roots, &sdk, &diff).is_none());
+        let pending = sidecar.pending.as_ref().expect("the build is kept");
+        assert_eq!(pending.changed, vec![edited]);
+        assert_eq!(pending.moved, vec![added]);
+        assert_eq!(sidecar.status().as_deref(), Some(building.as_str()));
+        assert!(sidecar.landed().is_none(), "still building");
+
+        // An analyzer input moved: the build starts over, its changes
+        // with it — the new host reads the tree itself.
+        let inputs = Diff {
+            inputs: true,
+            ..Diff::default()
+        };
+        sidecar.reset();
+        assert!(sidecar.begin(&roots, &sdk, &inputs).is_none());
+        let pending = sidecar.pending.as_ref().expect("a build again");
+        assert!(pending.changed.is_empty() && pending.moved.is_empty());
+
+        // This SDK has no `dart`: once the lock is free, the build fails.
+        drop(peer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sidecar.pending.is_some() && Instant::now() < deadline {
+            assert!(sidecar.landed().is_none(), "a failed build lands no host");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sidecar.pending.is_none(), "the failure is taken in");
+        assert!(
+            sidecar
+                .status()
+                .is_some_and(|status| status.starts_with("off (host failed"))
+        );
+        sidecar.reset();
+        assert!(matches!(
+            sidecar.decide(&roots, &sdk, None),
+            Decision::Main(reason) if reason.contains("host faulted earlier")
+        ));
+    }
+
+    /// Stopping calls a build-and-start off without waiting; the daemon's
+    /// exit waits for the build (it lands for the next daemon) and starts
+    /// no host past it.
+    #[test]
+    fn stopping_never_waits_on_an_unbuilt_host_and_the_exit_waits_for_its_build() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let hosts = dir.path().join("hosts");
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk, None) else {
+            panic!("the admitted shape runs the host");
+        };
+        sidecar.reset();
+        std::fs::create_dir_all(&hosts).expect("mkdir");
+        let peer = Flock::lock(File::create(hosts.join(format!("{key}.lock"))).expect("lock"))
+            .expect("lock");
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        let stopping = Instant::now();
+        sidecar.stop();
+        assert!(
+            stopping.elapsed() < Duration::from_millis(500),
+            "stop never joins"
+        );
+        assert!(sidecar.pending.is_none());
+
+        sidecar.reset();
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        let control = Arc::clone(&sidecar.pending.as_ref().expect("building").job.control);
+        let released = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(peer);
+        });
+        let exiting = Instant::now();
+        sidecar.join_build();
+        assert!(
+            exiting.elapsed() >= Duration::from_millis(150),
+            "the exit waits for the build"
+        );
+        assert!(sidecar.pending.is_none() && control.cancelled());
+        assert!(
+            control.host.lock().is_none(),
+            "no host starts past the build"
+        );
+        released.join().expect("released");
     }
 
     /// #6: an edit while serving with no host to take it is never

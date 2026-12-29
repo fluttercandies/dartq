@@ -169,6 +169,9 @@ enum Stop {
     Start,
     /// The plugin host failed: the server restarts with its plugins.
     SidecarFault,
+    /// The plugin host a start found unbuilt is up: the server that ran
+    /// the plugins meanwhile restarts under the sidecar's overlay.
+    Switch,
 }
 
 impl Stop {
@@ -182,13 +185,17 @@ impl Stop {
             Self::Rebuild => "rebuild",
             Self::Start => "start",
             Self::SidecarFault => "sidecar-fault",
+            Self::Switch => "sidecar-ready",
         }
     }
 
     /// Whether the server comes straight back over the same roots, so
     /// the plugin host lives on and absorbs the change itself.
     fn keeps_host(self) -> bool {
-        matches!(self, Self::Rebuild | Self::Fault | Self::Start)
+        matches!(
+            self,
+            Self::Rebuild | Self::Fault | Self::Start | Self::Switch
+        )
     }
 }
 
@@ -412,6 +419,9 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
                 // ask's path.
                 host.join_cold(false);
                 host.disk.idle();
+                if waiting.load(Ordering::SeqCst) == 0 {
+                    host.switch_sidecar();
+                }
                 for victim in pressure.tick(std::process::id(), spec.max_percent, true) {
                     // The daemon's stderr is `/dev/null` (the client spawns
                     // it detached): the events file is the only surface that
@@ -436,6 +446,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
         // server is dead weight, and the files at its paths are not its
         // own to remove.
         if Inode::of(&files.socket) != Some(socket) {
+            host.sidecar.join_build();
             host.stop(Stop::Successor);
             host.stop_standby("successor");
             crate::sidecar::host::join_retired();
@@ -472,6 +483,7 @@ pub fn serve(dir: &Path, renderer: FaceRenderer) -> u8 {
     // The exit takes down whichever resident lives: the serving server
     // (`idle-evict`) or the standby whose TTL ran out (`warm-evict`).
     host.retire();
+    host.sidecar.join_build();
     host.stop(Stop::IdleEvict);
     host.stop_standby("warm-evict");
     // A plugin host stopped this life lands its pending result entries
@@ -601,8 +613,8 @@ struct Host {
     /// ([`Probed::deferred`]); the facts table travels with it.
     library_loading: Option<std::thread::JoinHandle<Captured>>,
     /// Holds that load until the main server settled: dropped, it
-    /// starts.
-    capture_gate: Option<std::sync::mpsc::Sender<()>>,
+    /// starts; `false` sent, it is called off.
+    capture_gate: Option<std::sync::mpsc::Sender<bool>>,
     /// That load's persist, beside the asks that follow its reply
     /// ([`Host::persist_cold_beside`]); the facts table and the tree's
     /// next mark come back with it.
@@ -1462,6 +1474,59 @@ impl Host {
         }
     }
 
+    /// Hands the plugins to the sidecar once the host a start found
+    /// unbuilt is up ([`crate::sidecar::Sidecar::landed`]): the server
+    /// that runs them itself meanwhile takes no change in place and
+    /// stores no entry, so the next edit would restart it and the next
+    /// daemon would analyze again. Called while the daemon is idle, so
+    /// the one restart is no ask's: a fresh server under the overlay
+    /// takes the host over with every change since it began, then an
+    /// unchanged pass captures the tree it settled and its entries are
+    /// written as an ask's are. Held to the gate a start is; an ask that
+    /// arrives meanwhile waits behind it.
+    fn switch_sidecar(&mut self) {
+        if !self.server.as_ref().is_some_and(Server::runs_plugins) {
+            return;
+        }
+        let Some(took) = self.sidecar.landed() else {
+            return;
+        };
+        self.files.event(&format!(
+            "dartq analyze: plugin host built and analyzed beside the server ({} ms)",
+            took.as_millis()
+        ));
+        // No client reads the gate's notes: they go to a socket whose
+        // peer is gone.
+        let Ok((sink, _)) = UnixStream::pair() else {
+            return;
+        };
+        let busy = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.files.busy);
+        let _busy = busy.and_then(dartq_toolchain::flock::Flock::lock);
+        self.ungated = false;
+        self.ask_legs = crate::face::Legs::default();
+        self.sidecar.reset();
+        self.stop(Stop::Switch);
+        let switched = self
+            .analyze_result(&sink, None)
+            .and_then(|()| self.analyze_result(&sink, None));
+        if let Err(answer) = switched {
+            self.files.event(&format!(
+                "dartq analyze: the switch to the plugin sidecar did not settle ({answer:?})"
+            ));
+        }
+        if let Some(lease) = self.lease.as_mut() {
+            lease.leave_slot();
+        }
+        self.persist_due = true;
+        self.flush_record();
+        if let Some(lease) = &self.lease {
+            lease.touch();
+        }
+    }
+
     /// Refreshes the state file's last-answer mtime. The content — the
     /// daemon's pid — never changes after the bind wrote it, so a quiet
     /// turn touches the mtime instead of rewriting identical bytes; a
@@ -1603,7 +1668,7 @@ impl Host {
         if probed.deferred {
             let (spec, snapshot) = (self.spec.clone(), probed.tree.snapshot.clone());
             let mut facts = self.facts.take();
-            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let (release, gate) = std::sync::mpsc::channel::<bool>();
             self.capture_gate = Some(release);
             self.library_loading = std::thread::Builder::new()
                 .name("dartq-analyzer-cold-capture".into())
@@ -1631,7 +1696,12 @@ impl Host {
                     // analysis it slowed the server — a folder's first
                     // ask spent 8.8 s in the server where it spends 4.4 s
                     // alone.
-                    let _ = gate.recv();
+                    if !gate.recv().unwrap_or(true) {
+                        let off = crate::libcache::Uncacheable::new(
+                            "the main server runs the plugins itself",
+                        );
+                        return (Err(off), facts);
+                    }
                     let mut loaded = None;
                     run(&mut || {
                         loaded = Some(load_workspace(
@@ -2762,6 +2832,12 @@ impl Host {
         // plugins anywhere, keeps them out of it.
         let in_place = overlay.is_some()
             || crate::sidecar::admit::plugin_free_with(&roots, self.nested(&roots));
+        // A server that runs the plugins itself stores no entry: the cold
+        // capture's load would only take CPU from it and from the asks
+        // that follow.
+        if !in_place && let Some(gate) = self.capture_gate.take() {
+            let _ = gate.send(false);
+        }
         let overlay = overlay
             .as_ref()
             .map(|overlay| (overlay.path.as_path(), overlay.text.as_str()));

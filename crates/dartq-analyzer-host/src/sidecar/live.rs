@@ -445,6 +445,76 @@ fn cold_rows_are_dart_analyzes() {
     }
 }
 
+/// A host a start found unbuilt builds and analyzes beside the main
+/// server's own plugin run (`Sidecar::begin`): a change a start hands
+/// over during the build and one after the host is up both reach it when
+/// a start takes it over, and its rows are then a fresh host's over the
+/// files as they are.
+#[test]
+#[ignore = "drives a Dart 3.13 plugin host; see the module docs"]
+fn a_host_built_beside_the_plugin_run_takes_every_change_since() {
+    let Some(sdk) = sdk() else { return };
+    for fixture in fixtures() {
+        let root = workspace(fixture, &[("lib/a.dart", A), ("lib/b.dart", B)]);
+        let roots = vec![root.clone()];
+        // A cache of its own: the host is not built.
+        let hosts = std::fs::canonicalize(tempfile::tempdir().expect("tmp").keep())
+            .expect("real")
+            .join("plugin-host");
+        let mut sidecar = super::Sidecar::with(Ok(()), hosts, Limits::DEFAULT);
+        let changed = |path: &str| crate::snapshot::Diff {
+            changed: vec![root.join(path)],
+            ..crate::snapshot::Diff::default()
+        };
+        assert!(
+            sidecar
+                .begin(&roots, &sdk, &crate::snapshot::Diff::default())
+                .is_none()
+        );
+        write(
+            &root.join("lib/a.dart"),
+            "bool flag = true;\nint ten = 10;\nbool more = false;\n",
+        );
+        sidecar.reset();
+        assert!(
+            sidecar
+                .begin(&roots, &sdk, &changed("lib/a.dart"))
+                .is_none(),
+            "still building"
+        );
+        let deadline = Instant::now() + Duration::from_mins(5);
+        let took = loop {
+            if let Some(took) = sidecar.landed() {
+                break took;
+            }
+            assert!(Instant::now() < deadline, "the host lands");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        eprintln!("built and analyzed beside: {took:?}");
+        write(
+            &root.join("lib/b.dart"),
+            "import 'a.dart';\n\nint other() => 10;\n",
+        );
+        sidecar.reset();
+        assert!(
+            sidecar
+                .begin(&roots, &sdk, &changed("lib/b.dart"))
+                .is_some(),
+            "taken over"
+        );
+        let live = sidecar
+            .job
+            .take()
+            .expect("the host's hand-off")
+            .wait()
+            .expect("settled");
+        let ours = rows(&live.host);
+        assert_eq!(codes(&ours, &root.join("lib/b.dart")), ["no_tens"]);
+        assert_eq!(ours, fresh(&root, &sdk));
+        live.host.shutdown();
+    }
+}
+
 /// Edits landing back to back, with one settle after them all: the
 /// rows are the last content's.
 #[test]

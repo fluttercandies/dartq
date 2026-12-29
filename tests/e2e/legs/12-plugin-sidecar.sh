@@ -58,6 +58,24 @@ sidecar_stop_daemons() {
 
 # sidecar_served ID — the result cache's served count on one run's
 # `--stats` line (0 when it names none).
+# sidecar_events — the resident daemons' events logs.
+sidecar_events() {
+  cat "$XDG_CACHE_HOME"/dartq/analyzer/daemons/*/events.log 2>/dev/null
+}
+
+# await_sidecar_switch — waits for a daemon whose server ran the plugins
+# while its host built to hand them to the host ("stopped
+# (sidecar-ready)", then the host serving); 1 when that never happens.
+await_sidecar_switch() {
+  for _ in $(seq 1200); do
+    if sidecar_events | grep -A100 'stopped (sidecar-ready)' | grep -q 'plugin host pid .* serving'; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
 sidecar_served() {
   grep -o 'results: [0-9]* served' "$EVIDENCE/$1.err" | grep -o '[0-9][0-9]*' | tail -1 | grep . || echo 0
 }
@@ -353,7 +371,36 @@ var plain = 2;
     ( cd "$ws" && "$@" "$DARTQ" analyze --stats --format json . ) >"$EVIDENCE/$id.out" 2>"$EVIDENCE/$id.err"
   }
 
+  # A first run whose plugin host is not built does not wait for the
+  # build: its own server runs the plugins, as dart analyze does, while
+  # the host builds and analyzes beside it. Once the daemon is idle the
+  # plugins go to the host, and the next edit is taken in place.
   oracle sc-oracle-cold
+  dq sc-build "${env_dart[@]}"
+  assert_contains "$(err_of sc-build)" "is building" "a first run does not wait for the host build"
+  sidecar_same sc-oracle-cold sc-build "a first run beside the build: the same set as dart analyze"
+  assert_contains "$(sidecar_events)" "library cache off for this tree (the main server runs the plugins itself)" \
+    "a server running the plugins itself loads no capture to store"
+  if await_sidecar_switch; then
+    ok "the idle daemon hands the plugins to the host it built"
+  else
+    bad "the idle daemon hands the plugins to the host it built" "$(sidecar_events | tail -5)"
+  fi
+  local starts
+  starts="$(sidecar_events | grep -c 'analyzer pid .* started')"
+  wf "$ws/lib/v.dart" 'var fooListed = 1;
+var plain = 2;
+var fooSwitched = 3;
+'
+  oracle sc-oracle-switched
+  dq sc-switched "${env_dart[@]}"
+  assert_contains "$(err_of sc-switched)" "plugin sidecar on" "the edit after the switch runs on the host"
+  sidecar_same sc-oracle-switched sc-switched "the edit after the switch: the same set as dart analyze"
+  assert_eq "$(sidecar_events | grep -c 'analyzer pid .* started')" "$starts" "the edit after the switch is taken in place"
+  wf "$ws/lib/v.dart" 'var fooListed = 1;
+var plain = 2;
+'
+  sidecar_stop_daemons
   dq sc-cold "${env_dart[@]}"
   assert_contains "$(err_of sc-cold)" "plugin sidecar on" "--stats names the sidecar"
   sidecar_same sc-oracle-cold sc-cold "cold: the same set as dart analyze"
@@ -542,6 +589,10 @@ var foo3 = 3;
   # result cache, and still answers the oracle's set.
   printf '// DateTime.now() would make the rules time-dependent.\n' >>"$ws/tools/probe_lints/lib/main.dart"
   sidecar_stop_daemons
+  dq sc-clock-build "${env_dart[@]}"
+  if await_host_build "$EVIDENCE/sc-clock-build.err"; then
+    sidecar_stop_daemons
+  fi
   oracle sc-oracle-clock
   dq sc-clock "${env_dart[@]}"
   sidecar_same sc-oracle-clock sc-clock "a plugin reading the clock: the same set"
@@ -653,6 +704,10 @@ analyzer:
       ( cd "$members" && "${env_dart[@]}" "$DARTQ" analyze --stats --scope workspace --format json . ) \
         >"$EVIDENCE/$1.out" 2>"$EVIDENCE/$1.err"
     }
+    dq_members sc-members-build
+    if await_host_build "$EVIDENCE/sc-members-build.err"; then
+      sidecar_stop_daemons
+    fi
     oracle_members sc-oracle-members
     dq_members sc-members
     assert_contains "$(err_of sc-members)" "plugin sidecar on" "a member inheriting the root's plugins keeps the sidecar"
@@ -718,6 +773,8 @@ var fooAgain = 4;
 '
   oracle sc-oracle-broken
   dq sc-broken "${env_dart[@]}"
+  # The build runs beside the server; its failure is recorded when it lands.
+  await_host_build "$EVIDENCE/sc-broken.err" || true
   if ls "$XDG_CACHE_HOME"/dartq/plugin-host/*.failed >/dev/null 2>&1; then
     ok "the failed build is recorded"
   else
