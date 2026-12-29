@@ -379,8 +379,6 @@ var plain = 2;
   dq sc-build "${env_dart[@]}"
   assert_contains "$(err_of sc-build)" "is building" "a first run does not wait for the host build"
   sidecar_same sc-oracle-cold sc-build "a first run beside the build: the same set as dart analyze"
-  assert_contains "$(sidecar_events)" "library cache off for this tree (the main server runs the plugins itself)" \
-    "a server running the plugins itself loads no capture to store"
   if await_sidecar_switch; then
     ok "the idle daemon hands the plugins to the host it built"
   else

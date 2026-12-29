@@ -75,7 +75,8 @@ history_wait_saved() {
 }
 
 # history_check ID DESCRIPTION — one daemon-less run over the tree as it
-# stands (over HISTORY_AIM, default `.`): restored from the history, the
+# stands (over HISTORY_AIM, default `.`): restored from the history (walked
+# by the daemon under HISTORY_FIRST, a tree never asked before), the
 # oracle's rows.
 history_check() {
   local id="$1" what="$2"
@@ -86,7 +87,14 @@ history_check() {
   ( cd "$HISTORY_PKG" && "$DARTQ_DART_SDK/bin/dart" analyze --format=json "${HISTORY_AIM:-.}" ) \
     >"$EVIDENCE/r15-$id-oracle.out" 2>/dev/null
   local oracle_rc=$?
-  if history_has 'tree restored from its event history'; then
+  if [ -n "${HISTORY_FIRST:-}" ]; then
+    # A tree never asked before has no history: its daemon walks it.
+    if history_has 'tree walked (no archive' && ! history_has 'tree restored'; then
+      ok "$what: the daemon walked the tree"
+    else
+      bad "$what: the daemon walked the tree" "$(history_events | grep 'tree ' | tail -2)"
+    fi
+  elif history_has 'tree restored from its event history'; then
     ok "$what: the tree was restored from the event history"
   else
     bad "$what: the tree was restored from the event history" \
@@ -243,7 +251,7 @@ int app() => f0() + f1() + missing;
   wf "$HISTORY_PKG/lib/a.dart" "void a() { int x = 1; }
 "
   HISTORY_AIM=lib/a.dart
-  history_check plain-file "a file aim outside a repository"
+  HISTORY_FIRST=1 history_check plain-file "a file aim outside a repository"
   history_check plain-file-again "a file aim outside a repository, again"
   history_hit plain-file-again "a file aim outside a repository, again"
   unset HISTORY_AIM
