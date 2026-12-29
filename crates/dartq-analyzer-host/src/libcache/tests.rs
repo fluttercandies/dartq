@@ -420,6 +420,25 @@ fn bench_load() {
     }
 }
 
+/// A load that a file moving under its read fails keeps the facts of
+/// every read that held: the next load reads only what moved.
+#[test]
+fn a_failed_load_keeps_what_it_read() {
+    let fixture = Fixture::new();
+    let base = fixture.base();
+    let moved = base.join("pkg/lib/c.dart");
+    let mut table = Table::default();
+    let failed = fixture.with_inputs(|inputs, snapshot| {
+        std::fs::write(&moved, "int c() { return 10; }\n").expect("rewrite");
+        Workspace::load(inputs, snapshot, &mut table).map(|_| ())
+    });
+    let why = failed.expect_err("c.dart moved under the read");
+    assert!(why.0.contains("moved under the read"), "{}", why.0);
+    assert!(!table.knows(&moved), "the moved file stays unknown");
+    assert!(table.knows(&base.join("pkg/lib/a.dart")), "a read that held stays");
+    assert!(table.dirty);
+}
+
 /// A load derived from the last one is the full load, field for field,
 /// through every kind of edit: a body, an API, imports and exports
 /// added and removed, a cycle made and broken, a BOM, a language

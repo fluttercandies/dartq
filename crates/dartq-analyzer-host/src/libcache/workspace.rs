@@ -487,6 +487,12 @@ struct Known {
 }
 
 impl Table {
+    /// Whether the table holds `path`'s facts.
+    #[cfg(test)]
+    pub(crate) fn knows(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
     /// The table the cache at `root` keeps for `base`, empty when there
     /// is none or another dartq wrote it ([`table_header`]).
     pub(crate) fn open(root: &Path, base: &Path) -> Self {
@@ -541,7 +547,9 @@ impl Table {
     /// The content key of `pinned`: every file's path and content hash.
     /// A file is read only when the table does not know it under the
     /// identity the walk recorded; a read file must still carry that
-    /// identity after the read.
+    /// identity after the read. The hash of every read that held goes
+    /// into the table, even when another file moved: the next key reads
+    /// only what moved.
     fn pinned_key(&mut self, pinned: &Pinned) -> Result<Hash, Uncacheable> {
         if let Some(pubspec) = pinned.unparsed() {
             return Err(Uncacheable::new(format!(
@@ -553,7 +561,7 @@ impl Table {
             .entries()
             .map(|(path, stat)| (path, stat.identity()))
             .collect();
-        let hashes: Vec<Hash> = entries
+        let hashes: Vec<Result<Hash, Uncacheable>> = entries
             .par_iter()
             .map(|&(path, before)| {
                 if let Some((known, hash)) = self.pinned.get(path)
@@ -571,16 +579,21 @@ impl Table {
                 }
                 Ok(hash_of(&bytes))
             })
-            .collect::<Result<_, _>>()?;
-        let mut hasher = blake3::Hasher::new();
-        pinned.fold_reads(&mut hasher);
+            .collect();
         for (&(path, identity), hash) in entries.iter().zip(&hashes) {
-            add(&mut hasher, path.as_os_str().as_encoded_bytes());
-            add(&mut hasher, hash);
-            if self.pinned.get(path) != Some(&(identity, *hash)) {
+            if let Ok(hash) = hash
+                && self.pinned.get(path) != Some(&(identity, *hash))
+            {
                 self.pinned.insert(path.to_path_buf(), (identity, *hash));
                 self.dirty = true;
             }
+        }
+        let hashes: Vec<Hash> = hashes.into_iter().collect::<Result<_, _>>()?;
+        let mut hasher = blake3::Hasher::new();
+        pinned.fold_reads(&mut hasher);
+        for (&(path, _), hash) in entries.iter().zip(&hashes) {
+            add(&mut hasher, path.as_os_str().as_encoded_bytes());
+            add(&mut hasher, hash);
         }
         // Versions the configs moved away from leave the table.
         if self.pinned.len() > 2 * entries.len() + 1024 {
@@ -654,7 +667,12 @@ impl Workspace {
         let base = inputs.base.to_path_buf();
         let identities = snapshot.identities();
         let configs = Configs::read(snapshot, inputs.packages)?;
-        let seen: Vec<(Known, Option<Vec<u8>>)> = snapshot
+        // Every file is read, even past one that moved under its read:
+        // the facts of each read that held go into the table, so the next
+        // load reads only what moved. A load an edit made fail kept
+        // nothing, and the next one read every file again: 1.8 s for the
+        // 13,000 pinned files under one package of a 26,000-file workspace.
+        let seen: Vec<Result<(Known, Option<Vec<u8>>), Uncacheable>> = snapshot
             .entries()
             .collect::<Vec<_>>()
             .par_iter()
@@ -677,9 +695,10 @@ impl Workspace {
                 };
                 Ok((known, (!dart).then_some(bytes)))
             })
-            .collect::<Result<_, _>>()?;
-        for ((path, _), (known, _)) in snapshot.entries().zip(&seen) {
-            if known.facts.is_some()
+            .collect();
+        for ((path, _), seen) in snapshot.entries().zip(&seen) {
+            if let Ok((known, _)) = seen
+                && known.facts.is_some()
                 && table
                     .entries
                     .get(path)
@@ -689,6 +708,10 @@ impl Workspace {
                 table.dirty = true;
             }
         }
+        // The pinned files are hashed whatever the walk's reads found, for
+        // the same reason.
+        let pinned_key = table.pinned_key(inputs.pinned);
+        let seen: Vec<(Known, Option<Vec<u8>>)> = seen.into_iter().collect::<Result<_, _>>()?;
         let files = files_of(
             &base,
             snapshot,
@@ -713,7 +736,7 @@ impl Workspace {
             .map(|(at, file)| (file.path.as_path(), at))
             .collect();
         let external = External::new(inputs.sdk_home);
-        let pinned_key = table.pinned_key(inputs.pinned)?;
+        let pinned_key = pinned_key?;
         // The verdict is a function of the configs and the pinned
         // packages they name: kept in the table under the configs' bytes.
         let mut verdict = blake3::Hasher::new();
