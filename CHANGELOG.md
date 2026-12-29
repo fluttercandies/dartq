@@ -21,6 +21,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `dartq ide enable` no longer ends with `next: nothing` when it left an
   IDE alone (a `dart.analyzerPath` of the user's own, a missing Dart
   extension): the skipped line above it says what to do.
+- `dartq analyze .` printed the rows of files that an exclude glob
+  matching a folder (`lib/gen`, `lib/g*`) leaves out of `dart analyze .`:
+  the resident server overlaid every Dart file under its roots, and an
+  overlay makes the server analyze a file its walk skipped. Such files
+  get no overlay, and a change to one restarts the server.
+- A daemon-less ask over a tree whose library-cache memo outlived its
+  facts table (`dartq cache gc` evicts the older file first) missed every
+  time and started a daemon that never wrote the table back. The "no
+  facts of the tree" shortcut now fires only when neither file exists.
+- `dartq analyze <file>` outside a git repository never wrote its
+  library-cache pack (the cache's base was the file itself, which no row
+  can name), so every daemon-less ask of the file started a daemon. The
+  base is now the file's folder.
+- An edit of a single-file target with analyzer plugins counted as an
+  overlay the server's walk skips, and restarted the server.
+- A plugin host stopped right after a cold analysis of a large workspace
+  was killed by a 2 s shutdown grace before its result entries and byte
+  store reached disk, so the next cold start recomputed them. The grace
+  is 30 s, a host stopped mid-session shuts down on a thread of its own
+  so no ask waits for it, and the daemon and the IDE proxy wait for those
+  shutdowns before they exit.
 
 ### Changed
 
@@ -32,6 +53,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   beside the analysis. On a 23k-library workspace the first run over a
   feature package's `lib` takes 9.2 s (was 10.1–13.2 s; `dart analyze`
   8.2 s).
+- The plugin host's byte store hands its writes to an isolate of its
+  own and skips upstream's full store scan while the store cannot be over
+  its cap; result-cache stores run once the settle answered instead of
+  inside the analysis. A cold `dartq analyze .` of a 23,000-library
+  workspace with an analyzer plugin took 158 s where `dart analyze .`
+  takes 130 s; the two stores cost the host 94 and 8 of its CPU seconds.
+- A daemon's first ask over a folder no longer competes with work that
+  can wait: the library-cache load that keys its entries starts once the
+  reply is out (a 90-file folder's server time was 8.8 s beside it, 4.4 s
+  alone), the disk budget pass (360,000 stats on a large workspace) runs
+  at the daemon's next idle moment, and the overlays of a fresh server's
+  files go in past the reply (0.4–1 s on a 1,800-file folder).
+- A start whose plugin host is not built yet no longer waits for the
+  build (17 s past a 5 s analysis on first use): its server runs the
+  plugins itself, as `dart analyze` does, and the host builds at the
+  daemon's next idle moment at the lowest CPU priority. Rows of a server
+  that runs the plugins itself are never stored in the library cache or
+  the answered-turn record.
 
 ### Documentation
 
