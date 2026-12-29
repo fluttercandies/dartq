@@ -1715,7 +1715,7 @@ impl Host {
         }
     }
 
-    /// Hands the cold arm's capture, loading past the reply
+    /// Hands the cold arm's capture, loading past the analysis
     /// ([`Probed::deferred`]), to a thread that waits for the load and
     /// writes its entries, so the asks after the reply never queue behind
     /// either. The server's error map is taken now — the settled render's
@@ -3602,7 +3602,7 @@ pub(crate) struct Probed {
     /// under.
     pub(crate) library_capture: Option<crate::libcache::workspace::Workspace>,
     /// Whether the lookup could not hit (no pack of the served shape) and
-    /// the capture is left to load past the reply: the restored tree
+    /// the capture is left to load past the analysis: the restored tree
     /// carries an event-history mark, so the persist's proof that the
     /// tree held still covers the load wherever it falls after the mark.
     pub(crate) deferred: bool,
@@ -3763,7 +3763,7 @@ impl Probe<'_> {
         // a facts table or memo of its base — one of which every load
         // that keyed an entry there saved — the lookup misses whatever
         // the load finds: the load is the capture alone, which a client
-        // does not keep and a daemon's cold arm takes past the reply —
+        // does not keep and a daemon's cold arm takes past the analysis —
         // off the answer's path. Single-root shapes share one
         // pack, so a base never asked before is known by its facts.
         let unfiled = filed.as_ref().and_then(|(base, shape)| {
@@ -3782,7 +3782,7 @@ impl Probe<'_> {
                 "dartq analyze: library cache miss ({why}; walk {} ms, load {})",
                 walked.as_millis(),
                 if self.capture {
-                    "past the reply"
+                    "past the analysis"
                 } else {
                     "skipped"
                 }
