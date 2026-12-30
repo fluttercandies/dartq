@@ -1197,6 +1197,27 @@ fn aot_reusable(folder: &Path) -> bool {
     parse_depfile(&depfile).is_some_and(|paths| paths.iter().all(|path| fresh(Path::new(path))))
 }
 
+#[cfg(test)]
+/// A state location where `dart analyze` over `roots` holds a plugin
+/// snapshot it would reuse ([`admit::stock_plugins_compiled`]).
+pub(crate) fn seed_stock_snapshot(base: &Path, roots: &[PathBuf]) -> PathBuf {
+    let state = base.join("stock-state");
+    for root in roots {
+        let canonical = std::fs::canonicalize(root).expect("canonical");
+        let folder = state
+            .join(".plugin_manager")
+            .join(md5_hex(canonical.to_str().expect("utf-8").as_bytes()));
+        let bin = folder.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        std::fs::write(folder.join("pubspec.yaml"), "name: p\n").expect("pubspec");
+        std::fs::write(bin.join("plugin.dart"), "void main() {}\n").expect("entry");
+        std::fs::write(bin.join("depfile.txt"), "plugin.aot: \n").expect("depfile");
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        std::fs::write(bin.join("plugin.aot"), "aot").expect("aot");
+    }
+    state
+}
+
 /// Upstream `PluginManager.parseDepfile`: the space-separated paths past
 /// the first `": "`, newlines dropped, `\` escaping the next character;
 /// `None` without the separator.

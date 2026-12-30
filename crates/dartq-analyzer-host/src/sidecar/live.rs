@@ -462,6 +462,12 @@ fn a_host_built_beside_the_plugin_run_takes_every_change_since() {
             .expect("real")
             .join("plugin-host");
         let mut sidecar = super::Sidecar::with(Ok(()), hosts, Limits::DEFAULT);
+        // `dart analyze` holds a snapshot of the plugins, so the start
+        // runs beside the build.
+        sidecar.stock_state = Some(super::admit::seed_stock_snapshot(
+            &tempfile::tempdir().expect("tmp").keep(),
+            &roots,
+        ));
         let changed = |path: &str| crate::snapshot::Diff {
             changed: vec![root.join(path)],
             ..crate::snapshot::Diff::default()
