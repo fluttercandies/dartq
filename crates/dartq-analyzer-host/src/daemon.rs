@@ -3965,7 +3965,7 @@ pub(crate) fn answer_cold(
         root: spec.sdk_root.clone(),
         version: parsed,
     };
-    if !(records && any_record(&spec.cache_dir())) && !(libraries && filed(spec)) {
+    if !probe_can_answer(spec, records, libraries) {
         return None;
     }
     let (tree, pinned, walked) = restore(spec, &spec.roots, libraries);
@@ -4024,10 +4024,16 @@ pub(crate) fn answer_cold(
     probed.wire
 }
 
-/// Whether the cache at `cache` holds any answered-turn record. With none,
-/// and no pack the library cache files a load under ([`filed`]), no cold
-/// probe can answer, and the client leaves the walk to the daemon: the
-/// archive it would write saves the daemon about what its own walk costs.
+/// Whether a cold probe of `spec` can answer: an answered-turn record
+/// lies under its cache ([`any_record`], with records on) or a load of its
+/// roots is filed ([`filed`], with the library cache on). With neither,
+/// the client leaves the walk to the daemon: the archive it would write
+/// saves the daemon about what its own walk costs.
+fn probe_can_answer(spec: &Spec, records: bool, libraries: bool) -> bool {
+    (records && any_record(&spec.cache_dir())) || (libraries && filed(spec))
+}
+
+/// Whether any answered-turn record lies under `cache`.
 fn any_record(cache: &Path) -> bool {
     std::fs::read_dir(cache.join(RECORDS_DIR)).is_ok_and(|mut entries| {
         entries.any(|entry| {
@@ -6475,13 +6481,25 @@ mod tests {
         let renderer: FaceRenderer = |_, _| unreachable!("nothing renders");
         let archive = crate::archive::path(&spec.roots, None);
 
+        assert!(!probe_can_answer(&spec, true, true), "no record, no pack");
         assert!(answer_cold(&spec, &[], None, renderer).is_none());
         assert!(!archive.exists(), "nothing walked, nothing archived");
 
         let records = spec.cache_dir().join(RECORDS_DIR);
         std::fs::create_dir_all(&records).expect("records");
         std::fs::write(records.join(format!("other{RECORD_SUFFIX}")), b"").expect("record");
+        assert!(
+            probe_can_answer(&spec, true, false),
+            "a record sends it through"
+        );
+        assert!(
+            !probe_can_answer(&spec, false, true),
+            "records off: still no pack"
+        );
         assert!(answer_cold(&spec, &[], None, renderer).is_none(), "a miss");
+        // The walk leaves its archive only where an event history marks
+        // the tree (macOS): elsewhere the archive is never written.
+        #[cfg(target_os = "macos")]
         assert!(archive.exists(), "the probe walked and archived the tree");
         let _ = std::fs::remove_file(archive);
         let _ = std::fs::remove_dir_all(spec.cache_dir());
