@@ -124,6 +124,7 @@ pub mod official_yaml;
 mod pinned;
 mod pubspec_paths;
 pub mod report;
+#[cfg(unix)]
 pub mod server;
 #[cfg(unix)]
 pub mod sidecar;
