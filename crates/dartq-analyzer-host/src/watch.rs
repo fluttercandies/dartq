@@ -832,6 +832,12 @@ pub(crate) struct Freshness {
     /// on live delivery.
     #[cfg(test)]
     injected_journal: bool,
+    /// Test hook: the sync barrier treats its cookies as undelivered, so
+    /// a test can hold a barrier with its cookies in flight however fast
+    /// the platform delivers them (inotify lands one within the abandon
+    /// poll).
+    #[cfg(test)]
+    held_cookies: bool,
 }
 
 impl Freshness {
@@ -1000,6 +1006,8 @@ impl Freshness {
             first_walk: false,
             #[cfg(test)]
             injected_journal: false,
+            #[cfg(test)]
+            held_cookies: false,
         }
     }
 
@@ -1658,8 +1666,12 @@ impl Freshness {
         };
         let deadline = (self.shared.now)() + bound;
         let mut journal = self.shared.journal.lock();
+        #[cfg(test)]
+        let held_cookies = self.held_cookies;
+        #[cfg(not(test))]
+        let held_cookies = false;
         let held = loop {
-            if cookies.iter().all(|c| !journal.cookies.contains(c)) {
+            if !held_cookies && cookies.iter().all(|c| !journal.cookies.contains(c)) {
                 break true;
             }
             if abandon()
@@ -3634,9 +3646,13 @@ mod tests {
             asked.set(asked.get() + 1);
             asked.get() > 1
         };
+        // The cookies are held in flight: delivery that beats the abandon
+        // poll (inotify) would otherwise end the barrier first.
+        freshness.held_cookies = true;
         let started = Instant::now();
         assert_eq!(freshness.quiet(waiting).err(), Some("a request is waiting"));
         assert!(started.elapsed() < WAIT_MAX, "given up, not timed out");
+        freshness.held_cookies = false;
         assert_eq!(freshness.quiet(|| false).err(), None);
         // An edit in the tree ends the wait with the verdict it would end
         // in anyway.
