@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A small context's first ask runs beside its plugin host build only
+  where `dart analyze` already holds a reusable AOT snapshot of the
+  context's plugins; on a fresh machine it waits for its own host, as
+  0.1.40 did, so the edits after it stay in place instead of re-running
+  the whole analysis.
+
 - `dartq analyze <folder>` over a dot-named folder, or a folder below
   one, inside a package a pooled resident daemon already serves (for
   example `dartq analyze .hidden` after `dartq analyze .`) printed no
