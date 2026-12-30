@@ -1390,7 +1390,8 @@ def warm_plugin_hosts(args, cache):
     """Builds the corpus's plugin host before any run. A run's end stops its
     resident daemon, and with it a host build still going in the background,
     so a cold build longer than one run would start over in the next; this
-    session stays until the sidecar serves. A stamp in the shared directory
+    session stays, asking again while the host builds, until the sidecar
+    serves. A stamp in the shared directory
     (SDK, dartq binary, corpus) keeps a repeat invocation from warming again."""
     digest = hashlib.sha256()
     with open(args.dartq, "rb") as f:
@@ -1411,7 +1412,10 @@ def warm_plugin_hosts(args, cache):
             log("fuzz-parity: warm-up analyze rc=%s %.1fs %s" % (rc, secs, note.strip() or "(no sidecar note)"))
             if "plugin sidecar on" in note:
                 break
-            if "still building" not in note:
+            # A host not built yet: "is still building" while a start
+            # waits on it, "is building" while the main server runs the
+            # plugins beside the build (a small context's first ask).
+            if "still building" not in note and "is building" not in note:
                 raise SystemExit("fuzz-parity: the plugin sidecar does not serve this corpus: %s" % (note.strip() or err[-400:]))
             if time.monotonic() - started > args.warm_timeout:
                 raise SystemExit("fuzz-parity: the plugin host was not ready after %ds" % args.warm_timeout)
