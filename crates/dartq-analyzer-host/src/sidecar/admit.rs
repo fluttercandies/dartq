@@ -1114,6 +1114,119 @@ pub(crate) struct Nested {
 /// collects when it runs the plugins itself, read as a superset (dot-named
 /// folders skipped, as the analyzer skips them; exclude globs not read).
 /// Stops counting past `cap`; an unreadable folder counts nothing.
+/// Whether `dart analyze` over `roots` would start its analyzer plugins
+/// from an AOT snapshot it already compiled, so the main server's own
+/// plugin run costs no compile: every context root the run builds
+/// ([`contexts_of`]) that has a plugin state folder under the analysis
+/// server's state location holds a snapshot the server reuses, and at
+/// least one does. Mirrors upstream `PluginWatcher._addPlugins` (the
+/// folder is `pluginStateFolder(contextRoot.root.path)`, the md5 of the
+/// path's code units under `<state>/.plugin_manager`) and
+/// `PluginManager._existingAotSnapshot` (`bin/plugin.aot` no older, in
+/// milliseconds, than `bin/plugin.dart`, `pubspec.yaml` and every path
+/// `bin/depfile.txt` names, all present), under the server's state
+/// location `state` ([`state_location`]). `false` whenever any of it cannot be
+/// read, or a root's path is not ASCII (its code units would not be its
+/// UTF-8 bytes): a start then waits for its own host, which is never
+/// slower than a compile the main server would have to do.
+pub(crate) fn stock_plugins_compiled(state: &Path, roots: &[PathBuf]) -> bool {
+    let manager = state.join(".plugin_manager");
+    let Some(contexts) = contexts_of(roots) else {
+        return false;
+    };
+    let mut found = false;
+    for context in &contexts {
+        let Some(path) = context.root.to_str().filter(|path| path.is_ascii()) else {
+            return false;
+        };
+        let folder = manager.join(md5_hex(path.as_bytes()));
+        if !folder.exists() {
+            continue;
+        }
+        if !aot_reusable(&folder) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+/// The analysis server's state location: `$ANALYZER_STATE_LOCATION_OVERRIDE`,
+/// else `$HOME/.dartServer` (upstream `physical_file_system.dart`; dartq
+/// passes no `--cache`, as dartdev does not).
+pub(crate) fn state_location() -> Option<PathBuf> {
+    std::env::var_os("ANALYZER_STATE_LOCATION_OVERRIDE")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".dartServer")))
+}
+
+/// The lowercase hex md5 of `bytes` (`hex.encode(md5.convert(...))`).
+pub(crate) fn md5_hex(bytes: &[u8]) -> String {
+    use md5::{Digest, Md5};
+    use std::fmt::Write as _;
+    Md5::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// `PluginManager._existingAotSnapshot` over a plugin state `folder`.
+fn aot_reusable(folder: &Path) -> bool {
+    let millis = |path: &Path| -> Option<u128> {
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        Some(
+            modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis(),
+        )
+    };
+    let bin = folder.join("bin");
+    let Some(snapshot) = millis(&bin.join("plugin.aot")) else {
+        return false;
+    };
+    let fresh = |path: &Path| millis(path).is_some_and(|stamp| stamp <= snapshot);
+    if !fresh(&bin.join("plugin.dart")) || !fresh(&folder.join("pubspec.yaml")) {
+        return false;
+    }
+    let Ok(depfile) = std::fs::read_to_string(bin.join("depfile.txt")) else {
+        return false;
+    };
+    parse_depfile(&depfile).is_some_and(|paths| paths.iter().all(|path| fresh(Path::new(path))))
+}
+
+/// Upstream `PluginManager.parseDepfile`: the space-separated paths past
+/// the first `": "`, newlines dropped, `\` escaping the next character;
+/// `None` without the separator.
+fn parse_depfile(content: &str) -> Option<Vec<String>> {
+    let colon = content.find(": ")?;
+    let rest: String = content[colon + 1..]
+        .trim_start()
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    let chars: Vec<char> = rest.chars().collect();
+    let mut paths = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut index = start;
+        while index < chars.len() {
+            match chars[index] {
+                ' ' => break,
+                '\\' => index += 1,
+                _ => {}
+            }
+            index += 1;
+        }
+        let raw: String = chars[start..index.min(chars.len())].iter().collect();
+        paths.push(raw.replace("\\\\", "\\").replace("\\ ", " "));
+        start = index + 1;
+    }
+    Some(paths.into_iter().filter(|path| !path.is_empty()).collect())
+}
+
 pub(crate) fn context_exceeds(context: &Path, cap: usize) -> bool {
     let Some(root) = context.parent() else {
         return false;
@@ -1718,6 +1831,68 @@ mod tests {
         assert!(!context_exceeds(&options, 3), "three Dart files");
         assert!(context_exceeds(&options, 2));
         assert!(!context_exceeds(&root.join("lib/analysis_options.yaml"), 2));
+    }
+
+    #[test]
+    fn a_depfile_reads_as_upstream_parses_it() {
+        assert_eq!(parse_depfile("no separator"), None);
+        assert_eq!(
+            parse_depfile("out.aot: /a/b.dart /c\\ d/e.dart\n /f.dart\n").unwrap(),
+            ["/a/b.dart", "/c d/e.dart", "/f.dart"]
+        );
+        // `hex.encode(md5.convert('abc'.codeUnits).bytes)`.
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn a_stock_snapshot_counts_only_while_upstream_would_reuse_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let base = std::fs::canonicalize(dir.path()).expect("canonical");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("lib")).expect("lib");
+        std::fs::write(ws.join("pubspec.yaml"), "name: ws\n").expect("pubspec");
+        std::fs::write(ws.join("lib/a.dart"), "int a = 0;\n").expect("a");
+        let state = base.join("state");
+        let folder = state
+            .join(".plugin_manager")
+            .join(md5_hex(ws.to_str().expect("utf-8").as_bytes()));
+        let roots = [ws.clone()];
+        assert!(
+            !stock_plugins_compiled(&state, &roots),
+            "no state folder: a compile is due"
+        );
+
+        let bin = folder.join("bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let dep = base.join("dep.dart");
+        for path in [
+            folder.join("pubspec.yaml"),
+            bin.join("plugin.dart"),
+            dep.clone(),
+        ] {
+            std::fs::write(&path, "x").expect("input");
+        }
+        std::fs::write(bin.join("depfile.txt"), format!("out: {}\n", dep.display())).expect("dep");
+        assert!(!stock_plugins_compiled(&state, &roots), "no snapshot yet");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(bin.join("plugin.aot"), "aot").expect("aot");
+        assert!(
+            stock_plugins_compiled(&state, &roots),
+            "a snapshot newer than its inputs"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(&dep, "y").expect("touch");
+        assert!(
+            !stock_plugins_compiled(&state, &roots),
+            "a dependency moved past the snapshot"
+        );
+        std::fs::write(bin.join("plugin.aot"), "aot").expect("aot");
+        std::fs::remove_file(&dep).expect("rm");
+        assert!(
+            !stock_plugins_compiled(&state, &roots),
+            "a dependency is gone"
+        );
     }
 
     fn utf16_lines(text: &str) -> Vec<usize> {

@@ -340,6 +340,7 @@ dependencies = [
  "dartq-toolchain",
  "hex",
  "libc",
+ "md-5",
  "notify",
  "parking_lot",
  "rayon",

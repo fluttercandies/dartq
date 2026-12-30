@@ -377,6 +377,9 @@ pub(crate) struct Sidecar {
     /// The result cache's `(served, analyzed)` libraries of the last
     /// settle, when it served or analyzed any.
     results: Option<(u64, u64)>,
+    /// The analysis server's state location, where `dart analyze` keeps
+    /// the plugin snapshots it compiled ([`admit::state_location`]).
+    stock_state: Option<PathBuf>,
     /// The host a start found unbuilt, building and starting beside the
     /// main server that runs the plugins meanwhile.
     pending: Option<Pending>,
@@ -438,6 +441,7 @@ impl Sidecar {
             broken: None,
             status: None,
             results: None,
+            stock_state: admit::state_location(),
             pending: None,
         }
     }
@@ -673,12 +677,20 @@ impl Sidecar {
             }
         }
         // A host not built yet is no start's to wait for where the main
-        // server's own plugin run is short ([`PLUGIN_RUN_FILES`]): this
-        // start's server runs the plugins itself, as `dart analyze` does,
-        // while the host builds and analyzes beside it.
+        // server's own plugin run is short ([`PLUGIN_RUN_FILES`]) and
+        // starts from a snapshot it already compiled
+        // ([`admit::stock_plugins_compiled`] under [`Sidecar::stock_state`]): this start's server runs the
+        // plugins itself, as `dart analyze` does, while the host builds
+        // and analyzes beside it. Where the server would have to compile
+        // the plugins first, that compile costs what the host build does,
+        // so the start waits for the host.
         if self.live.is_none()
             && !build::ready(&self.hosts, &key)
             && !admit::context_exceeds(&plan.context, PLUGIN_RUN_FILES)
+            && self
+                .stock_state
+                .as_deref()
+                .is_some_and(|state| admit::stock_plugins_compiled(state, roots))
         {
             self.stop();
             self.pending = Some(Pending {
@@ -1126,6 +1138,26 @@ fn tree_rss(pid: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A state location where `dart analyze` over `roots` holds a plugin
+    /// snapshot it would reuse ([`admit::stock_plugins_compiled`]).
+    fn stock_snapshot(base: &Path, roots: &[PathBuf]) -> PathBuf {
+        let state = base.join("stock-state");
+        for root in roots {
+            let canonical = std::fs::canonicalize(root).expect("canonical");
+            let folder = state.join(".plugin_manager").join(admit::md5_hex(
+                canonical.to_str().expect("utf-8").as_bytes(),
+            ));
+            let bin = folder.join("bin");
+            std::fs::create_dir_all(&bin).expect("bin");
+            std::fs::write(folder.join("pubspec.yaml"), "name: p\n").expect("pubspec");
+            std::fs::write(bin.join("plugin.dart"), "void main() {}\n").expect("entry");
+            std::fs::write(bin.join("depfile.txt"), "plugin.aot: \n").expect("depfile");
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            std::fs::write(bin.join("plugin.aot"), "aot").expect("aot");
+        }
+        state
+    }
     use dartq_toolchain::flock::Flock;
     use std::fs::File;
 
@@ -1516,6 +1548,7 @@ mod tests {
         let hosts = dir.path().join("hosts");
         let sdk = sdk(&root, "3.12.2");
         let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        sidecar.stock_state = Some(stock_snapshot(dir.path(), &roots));
         let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk, None) else {
             panic!("the admitted shape runs the host");
         };
@@ -1597,6 +1630,32 @@ mod tests {
         sidecar.stop();
     }
 
+    /// A small context whose plugins `dart analyze` has no snapshot of
+    /// (a fresh machine) waits for its own host too: the main server would
+    /// first compile the plugins, which costs what the host build does.
+    /// With the snapshot there and fresh, the same start runs beside the
+    /// build.
+    #[test]
+    fn a_small_context_waits_for_its_host_where_the_plugins_are_uncompiled() {
+        let (dir, root) = workspace("plugins:\n  p: ^1.0.0\n");
+        let roots = [root.join("ws")];
+        let sdk = sdk(&root, "3.12.2");
+        let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts"), quick());
+        sidecar.stock_state = Some(dir.path().join("empty-state"));
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_some());
+        assert!(
+            sidecar.pending.is_none() && sidecar.serving(),
+            "no beside build"
+        );
+        sidecar.stop();
+
+        let mut sidecar = Sidecar::with(Ok(()), dir.path().join("hosts2"), quick());
+        sidecar.stock_state = Some(stock_snapshot(dir.path(), &roots));
+        assert!(sidecar.begin(&roots, &sdk, &Diff::default()).is_none());
+        assert!(sidecar.pending.is_some(), "the start runs beside the build");
+        sidecar.stop();
+    }
+
     /// Stopping calls a build-and-start off without waiting; the daemon's
     /// exit waits for the build (it lands for the next daemon) and starts
     /// no host past it.
@@ -1607,6 +1666,7 @@ mod tests {
         let hosts = dir.path().join("hosts");
         let sdk = sdk(&root, "3.12.2");
         let mut sidecar = Sidecar::with(Ok(()), hosts.clone(), quick());
+        sidecar.stock_state = Some(stock_snapshot(dir.path(), &roots));
         let Decision::Host { key, .. } = sidecar.decide(&roots, &sdk, None) else {
             panic!("the admitted shape runs the host");
         };
